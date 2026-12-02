@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -99,6 +100,7 @@ func main() {
 	}
 	_ = os.MkdirAll(resolvedMediaDir, 0o700)
 	_ = os.MkdirAll(filepath.Join(resolvedMediaDir, "stickers"), 0o700)
+	_ = os.MkdirAll(filepath.Join(resolvedMediaDir, "avatars"), 0o700)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -170,10 +172,8 @@ func newEngine(ctx context.Context, dataDir, mediaDir, apiKey string) (*Engine, 
 		wsClients: make(map[*websocket.Conn]struct{}),
 	}
 
-	// Migrate legacy cache data if engine-cache.db exists and v2 is empty
 	eng.migrateLegacyCacheIfNeeded()
 
-	// Discover existing sessions (preserve legacy engine-session.db as "default")
 	discovered := []string{"default"}
 	if entries, err := os.ReadDir(dataDir); err == nil {
 		for _, entry := range entries {
@@ -218,10 +218,14 @@ func (e *Engine) migrateLegacyCacheIfNeeded() {
 			var id, name, body string
 			var unread, ts int64
 			if rows.Scan(&id, &name, &unread, &ts, &body) == nil {
+				var isChan int64 = 0
+				if strings.HasSuffix(id, "@newsletter") {
+					isChan = 1
+				}
 				_, _ = e.cacheDB.Exec(`
-					INSERT OR IGNORE INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
-					VALUES ('default', ?, ?, ?, ?, ?)
-				`, id, name, unread, ts, body)
+					INSERT OR IGNORE INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
+					VALUES ('default', ?, ?, ?, ?, ?, ?)
+				`, id, name, unread, ts, body, isChan)
 			}
 		}
 		rows.Close()
@@ -251,6 +255,9 @@ func initCacheSchema(db *sql.DB) error {
 			unread_count INTEGER NOT NULL DEFAULT 0,
 			last_message_ts INTEGER NOT NULL DEFAULT 0,
 			last_message_body TEXT NOT NULL DEFAULT '',
+			is_archived INTEGER NOT NULL DEFAULT 0,
+			is_pinned INTEGER NOT NULL DEFAULT 0,
+			is_channel INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (session_name, chat_id)
 		);
 		CREATE TABLE IF NOT EXISTS messages (
@@ -266,6 +273,7 @@ func initCacheSchema(db *sql.DB) error {
 			media_filename TEXT NOT NULL DEFAULT '',
 			media_local_path TEXT NOT NULL DEFAULT '',
 			media_proto_b64 TEXT NOT NULL DEFAULT '',
+			media_thumb_b64 TEXT NOT NULL DEFAULT '',
 			timestamp INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (session_name, message_id)
 		);
@@ -280,7 +288,19 @@ func initCacheSchema(db *sql.DB) error {
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+	// Idempotent schema upgrades for existing engine-cache-v2.db files
+	for _, alter := range []string{
+		`ALTER TABLE chats ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE chats ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE chats ADD COLUMN is_channel INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN media_thumb_b64 TEXT NOT NULL DEFAULT ''`,
+	} {
+		_, _ = db.Exec(alter)
+	}
+	return nil
 }
 
 func (e *Engine) sessionDBPath(sessionName string) string {
@@ -421,8 +441,59 @@ func (e *Engine) startSessionWhatsApp(ctx context.Context, r *SessionRunner) {
 	}
 }
 
+/// Syncs real group names and subscribed WhatsApp Channels (@newsletter) after connecting.
+func (e *Engine) syncGroupsAndChannels(r *SessionRunner) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	updatedAny := false
+	if groups, err := r.client.GetJoinedGroups(ctx); err == nil {
+		for _, g := range groups {
+			gid := g.JID.ToNonAD().String()
+			gname := strings.TrimSpace(g.Name)
+			if gid != "" && gname != "" {
+				_, _ = e.cacheDB.Exec(`
+					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
+					VALUES (?, ?, ?, 0, 0, '')
+					ON CONFLICT(session_name, chat_id) DO UPDATE SET name = excluded.name
+				`, r.name, gid, gname)
+				updatedAny = true
+			}
+		}
+	}
+
+	if newsletters, err := r.client.GetSubscribedNewsletters(ctx); err == nil {
+		for _, nl := range newsletters {
+			nid := nl.ID.ToNonAD().String()
+			nname := strings.TrimSpace(nl.ThreadMeta.Name.Text)
+			if nname == "" {
+				nname = nid
+			}
+			if nid != "" {
+				_, _ = e.cacheDB.Exec(`
+					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
+					VALUES (?, ?, ?, 0, 0, '', 1)
+					ON CONFLICT(session_name, chat_id) DO UPDATE SET
+						name = excluded.name,
+						is_channel = 1
+				`, r.name, nid, nname)
+				updatedAny = true
+			}
+		}
+	}
+
+	if updatedAny {
+		e.broadcast(wsEnvelope{
+			ID:      fmt.Sprintf("groups-%s-%d", r.name, time.Now().UnixNano()),
+			Event:   "history.synced",
+			Session: r.name,
+			Payload: map[string]any{"status": "WORKING"},
+		})
+	}
+}
+
 func (e *Engine) resolveChatName(r *SessionRunner, chatID, fallback string) string {
-	if fallback != "" && fallback != chatID {
+	if fallback != "" && fallback != chatID && !strings.HasSuffix(fallback, "@g.us") && !strings.HasSuffix(fallback, "@s.whatsapp.net") {
 		return fallback
 	}
 	if r != nil && r.client != nil && r.client.Store != nil && r.client.Store.Contacts != nil {
@@ -452,6 +523,7 @@ type extractedMedia struct {
 	mime     string
 	filename string
 	protoB64 string
+	thumbB64 string
 }
 
 func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
@@ -468,13 +540,18 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 		b, _ := proto.Marshal(img)
 		body := "[Foto]"
 		if cap := img.GetCaption(); cap != "" {
-			body = "[Foto] " + cap
+			body = cap
+		}
+		thumb := ""
+		if len(img.GetJPEGThumbnail()) > 0 {
+			thumb = base64.StdEncoding.EncodeToString(img.GetJPEGThumbnail())
 		}
 		return extractedMedia{
 			msgType:  "image",
 			body:     body,
 			mime:     img.GetMimetype(),
 			protoB64: base64.StdEncoding.EncodeToString(b),
+			thumbB64: thumb,
 		}
 	}
 	if stk := m.GetStickerMessage(); stk != nil {
@@ -486,15 +563,39 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			protoB64: base64.StdEncoding.EncodeToString(b),
 		}
 	}
+	if vid := m.GetVideoMessage(); vid != nil {
+		b, _ := proto.Marshal(vid)
+		kind := "video"
+		label := "[Video]"
+		if vid.GetGifPlayback() {
+			kind = "gif"
+			label = "[GIF]"
+		}
+		body := label
+		if cap := vid.GetCaption(); cap != "" {
+			body = label + " " + cap
+		}
+		thumb := ""
+		if len(vid.GetJPEGThumbnail()) > 0 {
+			thumb = base64.StdEncoding.EncodeToString(vid.GetJPEGThumbnail())
+		}
+		return extractedMedia{
+			msgType:  kind,
+			body:     body,
+			mime:     vid.GetMimetype(),
+			protoB64: base64.StdEncoding.EncodeToString(b),
+			thumbB64: thumb,
+		}
+	}
 	if doc := m.GetDocumentMessage(); doc != nil {
 		b, _ := proto.Marshal(doc)
 		fname := doc.GetFileName()
 		if fname == "" {
 			fname = "dokumen"
 		}
-		body := "[Dokumen] " + fname
+		body := fname
 		if cap := doc.GetCaption(); cap != "" {
-			body = body + " — " + cap
+			body = fname + " — " + cap
 		}
 		return extractedMedia{
 			msgType:  "document",
@@ -517,13 +618,6 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			protoB64: base64.StdEncoding.EncodeToString(b),
 		}
 	}
-	if vid := m.GetVideoMessage(); vid != nil {
-		body := "[Video]"
-		if cap := vid.GetCaption(); cap != "" {
-			body = "[Video] " + cap
-		}
-		return extractedMedia{msgType: "video", body: body, mime: vid.GetMimetype()}
-	}
 	return extractedMedia{}
 }
 
@@ -531,6 +625,7 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		e.setSessionStatus(r, "WORKING")
+		go e.syncGroupsAndChannels(r)
 	case *events.Disconnected:
 		e.setSessionStatus(r, "STARTING")
 	case *events.LoggedOut:
@@ -556,9 +651,12 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			fallbackName = ""
 		}
 		name := e.resolveChatName(r, chatID, fallbackName)
-		e.saveMessage(r.name, msgID, chatID, name, fromJID, toJID, evt.Info.IsFromMe, em, ts, -1)
+		var isChan int64 = 0
+		if strings.HasSuffix(chatID, "@newsletter") {
+			isChan = 1
+		}
+		e.saveMessage(r.name, msgID, chatID, name, fromJID, toJID, evt.Info.IsFromMe, em, ts, -1, -1, -1, isChan)
 
-		// Auto-collect incoming/outgoing stickers into permanent sticker library
 		if em.msgType == "sticker" && em.protoB64 != "" {
 			go e.downloadAndStoreMedia(r, msgID, em.msgType, em.mime, em.protoB64, true)
 		}
@@ -597,6 +695,18 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			}
 			name := e.resolveChatName(r, chatID, rawName)
 			unread := int64(conv.GetUnreadCount())
+			var archived int64 = 0
+			if conv.GetArchived() {
+				archived = 1
+			}
+			var pinned int64 = 0
+			if conv.GetPinned() > 0 {
+				pinned = 1
+			}
+			var isChan int64 = 0
+			if strings.HasSuffix(chatID, "@newsletter") {
+				isChan = 1
+			}
 
 			var lastTS int64
 			var lastBody string
@@ -620,8 +730,8 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 					lastTS = ts
 					lastBody = em.body
 				}
-				e.saveMessage(r.name, msgID, chatID, name, chatID, chatID, fromMe, em, ts, unread)
-				if em.msgType == "sticker" && em.protoB64 != "" && len(stickersToSync) < 30 {
+				e.saveMessage(r.name, msgID, chatID, name, chatID, chatID, fromMe, em, ts, unread, archived, pinned, isChan)
+				if em.msgType == "sticker" && em.protoB64 != "" && len(stickersToSync) < 40 {
 					stickersToSync = append(stickersToSync, struct {
 						msgID, mime, protoB64 string
 					}{msgID, em.mime, em.protoB64})
@@ -631,17 +741,19 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			if lastTS == 0 && conv.GetConversationTimestamp() > 0 {
 				lastTS = int64(conv.GetConversationTimestamp())
 				_, _ = e.cacheDB.Exec(`
-					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
-					VALUES (?, ?, ?, ?, ?, ?)
+					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(session_name, chat_id) DO UPDATE SET
 						name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
 						unread_count = excluded.unread_count,
+						is_archived = excluded.is_archived,
+						is_pinned = excluded.is_pinned,
+						is_channel = excluded.is_channel,
 						last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts)
-				`, r.name, chatID, name, unread, lastTS, lastBody)
+				`, r.name, chatID, name, unread, lastTS, lastBody, archived, pinned, isChan)
 			}
 		}
 
-		// Background download recent stickers from history into sticker library
 		if len(stickersToSync) > 0 {
 			go func() {
 				for _, s := range stickersToSync {
@@ -662,7 +774,13 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 	}
 }
 
-func (e *Engine) saveMessage(sessionName, msgID, chatID, chatName, fromJID, toJID string, fromMe bool, em extractedMedia, ts int64, explicitUnread int64) {
+func (e *Engine) saveMessage(
+	sessionName, msgID, chatID, chatName, fromJID, toJID string,
+	fromMe bool,
+	em extractedMedia,
+	ts int64,
+	explicitUnread, archived, pinned, isChan int64,
+) {
 	fromMeInt := 0
 	unreadInc := int64(1)
 	if fromMe {
@@ -670,33 +788,47 @@ func (e *Engine) saveMessage(sessionName, msgID, chatID, chatName, fromJID, toJI
 		unreadInc = 0
 	}
 	_, _ = e.cacheDB.Exec(`
-		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, timestamp)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, media_thumb_b64, timestamp)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_name, message_id) DO UPDATE SET
 			body = excluded.body,
-			media_proto_b64 = CASE WHEN excluded.media_proto_b64 != '' THEN excluded.media_proto_b64 ELSE messages.media_proto_b64 END
-	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, ts)
+			msg_type = excluded.msg_type,
+			media_proto_b64 = CASE WHEN excluded.media_proto_b64 != '' THEN excluded.media_proto_b64 ELSE messages.media_proto_b64 END,
+			media_thumb_b64 = CASE WHEN excluded.media_thumb_b64 != '' THEN excluded.media_thumb_b64 ELSE messages.media_thumb_b64 END
+	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, ts)
 
 	if explicitUnread >= 0 {
+		archVal := int64(0)
+		if archived > 0 {
+			archVal = 1
+		}
+		pinVal := int64(0)
+		if pinned > 0 {
+			pinVal = 1
+		}
 		_, _ = e.cacheDB.Exec(`
-			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_name, chat_id) DO UPDATE SET
 				name = CASE WHEN excluded.name != '' AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
 				unread_count = excluded.unread_count,
+				is_archived = excluded.is_archived,
+				is_pinned = excluded.is_pinned,
+				is_channel = MAX(chats.is_channel, excluded.is_channel),
 				last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
 				last_message_body = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
-		`, sessionName, chatID, chatName, explicitUnread, ts, em.body)
+		`, sessionName, chatID, chatName, explicitUnread, ts, em.body, archVal, pinVal, isChan)
 	} else {
 		_, _ = e.cacheDB.Exec(`
-			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_name, chat_id) DO UPDATE SET
 				name = CASE WHEN chats.name = chats.chat_id AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
 				unread_count = chats.unread_count + ?,
+				is_channel = MAX(chats.is_channel, excluded.is_channel),
 				last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
 				last_message_body = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
-		`, sessionName, chatID, chatName, unreadInc, ts, em.body, unreadInc)
+		`, sessionName, chatID, chatName, unreadInc, ts, em.body, isChan, unreadInc)
 	}
 }
 
@@ -709,6 +841,8 @@ func extForMime(mime, fallbackName string) string {
 		return ".png"
 	case strings.Contains(lower, "webp"):
 		return ".webp"
+	case strings.Contains(lower, "mp4"):
+		return ".mp4"
 	case strings.Contains(lower, "ogg"):
 		return ".ogg"
 	case strings.Contains(lower, "mpeg") || strings.Contains(lower, "mp3"):
@@ -744,6 +878,12 @@ func (e *Engine) downloadAndStoreMedia(r *SessionRunner, msgID, msgType, mime, p
 			return "", nil, err
 		}
 		downloadable = m
+	case "video", "gif":
+		m := &waE2E.VideoMessage{}
+		if err := proto.Unmarshal(rawProto, m); err != nil {
+			return "", nil, err
+		}
+		downloadable = m
 	case "document":
 		m := &waE2E.DocumentMessage{}
 		if err := proto.Unmarshal(rawProto, m); err != nil {
@@ -760,7 +900,7 @@ func (e *Engine) downloadAndStoreMedia(r *SessionRunner, msgID, msgType, mime, p
 		return "", nil, fmt.Errorf("unsupported media type %s", msgType)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	data, err := r.client.Download(ctx, downloadable)
 	if err != nil {
@@ -975,6 +1115,49 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"value": qr})
 
+	case strings.HasPrefix(sub, "avatar/"):
+		chatID := strings.TrimPrefix(sub, "avatar/")
+		sum := sha256.Sum256([]byte(sessName + ":" + chatID))
+		avatarPath := filepath.Join(e.mediaDir, "avatars", hex.EncodeToString(sum[:])+".jpg")
+
+		if b, err := os.ReadFile(avatarPath); err == nil && len(b) > 0 {
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+			return
+		}
+
+		jid, err := types.ParseJID(chatID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "invalid jid"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		info, err := sr.client.GetProfilePictureInfo(ctx, jid, &whatsmeow.GetProfilePictureParams{Preview: true})
+		if err != nil || info == nil || info.URL == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no avatar"})
+			return
+		}
+		resp, err := http.Get(info.URL)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "avatar fetch failed"})
+			return
+		}
+		defer resp.Body.Close()
+		imgBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		if err != nil || len(imgBytes) == 0 {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "empty avatar"})
+			return
+		}
+		_ = os.WriteFile(avatarPath, imgBytes, 0o600)
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(imgBytes)
+
 	case sub == "stickers":
 		rows, err := e.cacheDB.Query(`
 			SELECT sha256, local_path, mimetype, is_favorite
@@ -1002,15 +1185,27 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 
 	case strings.HasPrefix(sub, "media/"):
 		msgID := strings.TrimPrefix(sub, "media/")
-		var msgType, mime, fname, localPath, protoB64 string
+		wantThumb := r.URL.Query().Get("thumb") == "1"
+		var msgType, mime, fname, localPath, protoB64, thumbB64 string
 		err := e.cacheDB.QueryRow(`
-			SELECT msg_type, media_mime, media_filename, media_local_path, media_proto_b64
+			SELECT msg_type, media_mime, media_filename, media_local_path, media_proto_b64, media_thumb_b64
 			FROM messages WHERE session_name = ? AND message_id = ?
-		`, sessName, msgID).Scan(&msgType, &mime, &fname, &localPath, &protoB64)
+		`, sessName, msgID).Scan(&msgType, &mime, &fname, &localPath, &protoB64, &thumbB64)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "media metadata not found"})
 			return
 		}
+
+		// Fast path for video/GIF inline preview thumbnail
+		if wantThumb && thumbB64 != "" {
+			if tb, decErr := base64.StdEncoding.DecodeString(thumbB64); decErr == nil && len(tb) > 0 {
+				w.Header().Set("Content-Type", "image/jpeg")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(tb)
+				return
+			}
+		}
+
 		var data []byte
 		if localPath != "" {
 			if b, rerr := os.ReadFile(localPath); rerr == nil {
@@ -1019,11 +1214,28 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		}
 		if len(data) == 0 {
 			if protoB64 == "" {
+				// Fallback to inline thumbnail if full media proto is unavailable
+				if thumbB64 != "" {
+					if tb, decErr := base64.StdEncoding.DecodeString(thumbB64); decErr == nil && len(tb) > 0 {
+						w.Header().Set("Content-Type", "image/jpeg")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(tb)
+						return
+					}
+				}
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "media payload unavailable"})
 				return
 			}
 			lp, b, derr := e.downloadAndStoreMedia(sr, msgID, msgType, mime, protoB64, msgType == "sticker")
 			if derr != nil {
+				if thumbB64 != "" {
+					if tb, decErr := base64.StdEncoding.DecodeString(thumbB64); decErr == nil && len(tb) > 0 {
+						w.Header().Set("Content-Type", "image/jpeg")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(tb)
+						return
+					}
+				}
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": derr.Error()})
 				return
 			}
@@ -1042,11 +1254,12 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		_, _ = w.Write(data)
 
 	case sub == "chats/overview":
-		limit := parseBoundedInt(r.URL.Query().Get("limit"), 50, 1, 50)
+		limit := parseBoundedInt(r.URL.Query().Get("limit"), 150, 1, 200)
 		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 100000)
 		rows, err := e.cacheDB.Query(`
-			SELECT chat_id, name, unread_count, last_message_ts, last_message_body
-			FROM chats WHERE session_name = ? ORDER BY last_message_ts DESC LIMIT ? OFFSET ?
+			SELECT chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel
+			FROM chats WHERE session_name = ?
+			ORDER BY is_pinned DESC, last_message_ts DESC LIMIT ? OFFSET ?
 		`, sessName, limit, offset)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1056,13 +1269,16 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		out := make([]map[string]any, 0)
 		for rows.Next() {
 			var id, name, body string
-			var unread, ts int64
-			if err := rows.Scan(&id, &name, &unread, &ts, &body); err == nil {
+			var unread, ts, archived, pinned, isChan int64
+			if err := rows.Scan(&id, &name, &unread, &ts, &body, &archived, &pinned, &isChan); err == nil {
 				resolvedName := e.resolveChatName(sr, id, name)
 				out = append(out, map[string]any{
 					"id":          id,
 					"name":        resolvedName,
 					"unreadCount": unread,
+					"archived":    archived != 0,
+					"pinned":      pinned != 0,
+					"isChannel":   isChan != 0 || strings.HasSuffix(id, "@newsletter"),
 					"lastMessage": map[string]any{
 						"body":      body,
 						"timestamp": ts,
@@ -1149,7 +1365,7 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 	}
 	chatStr := jid.ToNonAD().String()
 	name := e.resolveChatName(sr, chatStr, "")
-	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{msgType: "text", body: req.Text}, resp.Timestamp.Unix(), -1)
+	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{msgType: "text", body: req.Text}, resp.Timestamp.Unix(), -1, -1, -1, 0)
 	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID})
 }
 
@@ -1161,13 +1377,12 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Session    string `json:"session"`
 		ChatID     string `json:"chatId"`
-		Kind       string `json:"kind"` // image | document | sticker | voice
+		Kind       string `json:"kind"` // image | video | document | sticker | voice
 		Filename   string `json:"filename"`
 		Mimetype   string `json:"mimetype"`
 		DataBase64 string `json:"dataBase64"`
 		Caption    string `json:"caption"`
 	}
-	// Limit JSON payload (~35 MB base64 for 25 MB raw file)
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 36*1024*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid media payload"})
 		return
@@ -1195,6 +1410,8 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	switch req.Kind {
 	case "image", "sticker":
 		waMediaType = whatsmeow.MediaImage
+	case "video", "gif":
+		waMediaType = whatsmeow.MediaVideo
 	case "voice", "audio":
 		waMediaType = whatsmeow.MediaAudio
 	default:
@@ -1220,7 +1437,7 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		msgType = "image"
 		body = "[Foto]"
 		if req.Caption != "" {
-			body = "[Foto] " + req.Caption
+			body = req.Caption
 		}
 		waMsg = &waE2E.Message{
 			ImageMessage: &waE2E.ImageMessage{
@@ -1229,6 +1446,25 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 				MediaKey:      uploaded.MediaKey,
 				Mimetype:      proto.String(mime),
 				Caption:       proto.String(req.Caption),
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(rawBytes))),
+			},
+		}
+	case "video", "gif":
+		msgType = req.Kind
+		body = "[Video]"
+		if req.Kind == "gif" {
+			body = "[GIF]"
+		}
+		waMsg = &waE2E.Message{
+			VideoMessage: &waE2E.VideoMessage{
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				Mimetype:      proto.String(mime),
+				Caption:       proto.String(req.Caption),
+				GifPlayback:   proto.Bool(req.Kind == "gif"),
 				FileEncSHA256: uploaded.FileEncSHA256,
 				FileSHA256:    uploaded.FileSHA256,
 				FileLength:    proto.Uint64(uint64(len(rawBytes))),
@@ -1269,7 +1505,7 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		if fname == "" {
 			fname = "file"
 		}
-		body = "[Dokumen] " + fname
+		body = fname
 		waMsg = &waE2E.Message{
 			DocumentMessage: &waE2E.DocumentMessage{
 				URL:           proto.String(uploaded.URL),
@@ -1291,7 +1527,6 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Store content-addressed local copy
 	sum := sha256.Sum256(rawBytes)
 	hashHex := hex.EncodeToString(sum[:])
 	ext := extForMime(mime, req.Filename)
@@ -1310,7 +1545,7 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		body:     body,
 		mime:     mime,
 		filename: req.Filename,
-	}, resp.Timestamp.Unix(), -1)
+	}, resp.Timestamp.Unix(), -1, -1, -1, 0)
 	_, _ = e.cacheDB.Exec(`UPDATE messages SET media_local_path = ? WHERE session_name = ? AND message_id = ?`, localPath, sr.name, resp.ID)
 
 	if msgType == "sticker" {

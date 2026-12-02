@@ -54,6 +54,12 @@ pub struct ChatOverviewDto {
     pub name: Option<String>,
     #[serde(rename = "unreadCount", default)]
     pub unread_count: Option<i64>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(rename = "isChannel", default)]
+    pub is_channel: bool,
     #[serde(rename = "lastMessage", default)]
     pub last_message: Option<LastMessageDto>,
 }
@@ -76,6 +82,7 @@ impl ChatOverviewDto {
             Some(lm) => (lm.timestamp, lm.body),
             None => (None, None),
         };
+        let is_channel = self.is_channel || self.id.ends_with("@newsletter");
         Chat {
             account_id: account_id.to_string(),
             chat_id: self.id,
@@ -84,6 +91,9 @@ impl ChatOverviewDto {
             last_message_ts: last_ts,
             last_message_preview: last_preview,
             picture_ref: None,
+            is_archived: self.archived,
+            is_pinned: self.pinned,
+            is_channel,
         }
     }
 }

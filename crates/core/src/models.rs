@@ -61,6 +61,12 @@ pub struct Chat {
     pub last_message_preview: Option<String>,
     /// Local path reference only, never an arbitrary remote URL (FR-012).
     pub picture_ref: Option<String>,
+    #[serde(default)]
+    pub is_archived: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub is_channel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

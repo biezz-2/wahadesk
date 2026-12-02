@@ -334,7 +334,7 @@ impl WahaClient {
             .acquire()
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let capped = limit.clamp(1, 50);
+        let capped = limit.clamp(1, 200);
         let url = self.build_url(
             &["api", session, "chats", "overview"],
             &[("limit", capped.to_string()), ("offset", offset.to_string())],
@@ -387,10 +387,34 @@ impl WahaClient {
             .collect())
     }
 
+    pub async fn download_avatar(
+        &self,
+        session: &str,
+        chat_id: &str,
+    ) -> Result<Vec<u8>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "avatar", chat_id], &[])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let (bytes, _) = self.read_bounded_bytes(resp, 2 * 1024 * 1024).await?;
+        Ok(bytes)
+    }
+
     pub async fn download_media(
         &self,
         session: &str,
         message_id: &str,
+        thumb_only: bool,
     ) -> Result<DownloadedMedia, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
@@ -398,7 +422,12 @@ impl WahaClient {
             .acquire()
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let url = self.build_url(&["api", session, "media", message_id], &[])?;
+        let query = if thumb_only {
+            vec![("thumb", "1".to_string())]
+        } else {
+            vec![]
+        };
+        let url = self.build_url(&["api", session, "media", message_id], &query)?;
         let resp = self
             .http
             .get(url)

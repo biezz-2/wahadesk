@@ -19,13 +19,13 @@ use worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState
 
 // WhatsApp Dark Mode palette
 const BG_RAIL: egui::Color32 = egui::Color32::from_rgb(32, 44, 51); // #202c33
-const BG_SIDEBAR: egui::Color32 = egui::Color32::from_rgb(17, 27, 33); // #111b21
+const BG_SIDEBAR: egui::Color32 = egui::Color32::from_rgb(22, 23, 23); // #161717
 const BG_CHAT_CANVAS: egui::Color32 = egui::Color32::from_rgb(11, 20, 26); // #0b141a
-const BG_HEADER: egui::Color32 = egui::Color32::from_rgb(32, 44, 51); // #202c33
+const BG_HEADER: egui::Color32 = egui::Color32::from_rgb(36, 38, 38); // #242626
 const BG_CHAT_SELECTED: egui::Color32 = egui::Color32::from_rgb(42, 57, 66); // #2a3942
 const BG_BUBBLE_OUT: egui::Color32 = egui::Color32::from_rgb(0, 92, 75); // #005c4b
 const BG_BUBBLE_IN: egui::Color32 = egui::Color32::from_rgb(32, 44, 51); // #202c33
-const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(0, 168, 132); // #00a884
+const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(37, 211, 102); // #25d366
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(233, 237, 239); // #e9edef
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(134, 150, 160); // #8696a0
 
@@ -178,17 +178,48 @@ fn initials_from_name(name: &str) -> String {
 }
 
 fn draw_avatar(ui: &mut egui::Ui, name: &str, radius: f32) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(radius * 2.0, radius * 2.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.circle_filled(rect.center(), radius, avatar_color(name));
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initials_from_name(name),
-        egui::FontId::proportional(radius * 0.78),
-        egui::Color32::WHITE,
-    );
+    draw_avatar_or_photo(ui, name, radius, None);
+}
+
+fn draw_avatar_or_photo(
+    ui: &mut egui::Ui,
+    name: &str,
+    radius: f32,
+    photo: Option<&egui::TextureHandle>,
+) {
+    let size = egui::vec2(radius * 2.0, radius * 2.0);
+    if let Some(tex) = photo {
+        ui.add(egui::Image::new(tex).fit_to_exact_size(size));
+    } else {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), radius, avatar_color(name));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initials_from_name(name),
+            egui::FontId::proportional(radius * 0.78),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+fn paint_subtle_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
+    let painter = ui.painter_at(rect);
+    let dot_color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 7);
+    let step = 36.0;
+    let mut y = rect.top() + 12.0;
+    let mut row = 0usize;
+    while y < rect.bottom() {
+        let offset = if row.is_multiple_of(2) { 0.0 } else { step * 0.5 };
+        let mut x = rect.left() + 12.0 + offset;
+        while x < rect.right() {
+            painter.circle_stroke(egui::pos2(x, y), 3.0, egui::Stroke::new(1.0_f32, dot_color));
+            x += step;
+        }
+        y += step;
+        row += 1;
+    }
 }
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
@@ -225,6 +256,9 @@ enum SettingsSection {
 enum ChatFilter {
     All,
     Unread,
+    Groups,
+    Channels,
+    Archived,
 }
 
 struct WahaDeskApp {
@@ -247,6 +281,8 @@ struct WahaDeskApp {
     // Media textures & synced stickers in memory
     media_textures: HashMap<String, egui::TextureHandle>,
     media_requested: HashSet<String>,
+    avatar_textures: HashMap<String, egui::TextureHandle>,
+    avatar_requested: HashSet<String>,
     stickers: Vec<(String, egui::TextureHandle)>,
     show_sticker_drawer: bool,
     auto_download_media: bool,
@@ -315,6 +351,8 @@ impl WahaDeskApp {
             scroll_to_bottom_pending: false,
             media_textures: HashMap::new(),
             media_requested: HashSet::new(),
+            avatar_textures: HashMap::new(),
+            avatar_requested: HashSet::new(),
             stickers: Vec::new(),
             show_sticker_drawer: false,
             auto_download_media: true,
@@ -453,6 +491,9 @@ impl WahaDeskApp {
                                     last_message_ts: Some(message.timestamp),
                                     last_message_preview: Some(message.body.clone()),
                                     picture_ref: None,
+                                    is_archived: false,
+                                    is_pinned: false,
+                                    is_channel: chat_id.ends_with("@newsletter"),
                                 },
                             );
                         }
@@ -484,6 +525,7 @@ impl WahaDeskApp {
                                     account_id,
                                     message_id: mid,
                                     open_after: false,
+                                    thumb_only: false,
                                 });
                             }
                         }
@@ -501,6 +543,14 @@ impl WahaDeskApp {
                 }
                 AppEvent::MediaFileReady { local_path, .. } => {
                     self.banner_info = Some(format!("File dibuka: {local_path}"));
+                }
+                AppEvent::AvatarLoaded { chat_id, image } => {
+                    let tex = ctx.load_texture(
+                        format!("avatar_{chat_id}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.avatar_textures.insert(chat_id, tex);
                 }
                 AppEvent::StickersLoaded(items) => {
                     self.stickers = items
@@ -589,20 +639,30 @@ impl WahaDeskApp {
     }
 
     fn request_missing_media(&mut self, account_id: &str) {
-        for m in &self.messages {
-            let is_visual = m.msg_type == "image"
+        let mut requested_this_batch = 0usize;
+        for m in self.messages.iter().rev() {
+            if requested_this_batch >= 12 {
+                break;
+            }
+            let is_video_or_gif = m.msg_type == "video"
+                || m.msg_type == "gif"
+                || m.body.starts_with("[Video]")
+                || m.body.starts_with("[GIF]");
+            let is_image_or_sticker = m.msg_type == "image"
                 || m.msg_type == "sticker"
                 || m.body.starts_with("[Foto]")
                 || m.body.starts_with("[Gambar]")
                 || m.body.starts_with("[Stiker]");
-            if is_visual
+            if (is_image_or_sticker || is_video_or_gif)
                 && !self.media_textures.contains_key(&m.message_id)
                 && self.media_requested.insert(m.message_id.clone())
             {
+                requested_this_batch += 1;
                 let _ = self.worker.cmd_tx.send(AppCommand::FetchMedia {
                     account_id: account_id.to_string(),
                     message_id: m.message_id.clone(),
                     open_after: false,
+                    thumb_only: is_video_or_gif,
                 });
             }
         }
@@ -927,90 +987,130 @@ impl WahaDeskApp {
                         });
                     });
 
-                // Filter Pills
+                // Filter Pills (All | Unread | Groups | Channels | Arsip)
                 ui.add_space(8.0);
-                let unread_chats = self.chats.iter().filter(|c| c.unread_count > 0).count();
-                ui.horizontal(|ui| {
-                    let all_btn = egui::Button::new(
-                        egui::RichText::new("All").color(if self.chat_filter == ChatFilter::All {
-                            egui::Color32::WHITE
-                        } else {
-                            TEXT_MUTED
-                        }),
-                    )
-                    .corner_radius(14.0)
-                    .fill(if self.chat_filter == ChatFilter::All {
-                        egui::Color32::from_rgb(10, 51, 44)
-                    } else {
-                        BG_HEADER
-                    });
-                    if ui.add(all_btn).clicked() {
-                        self.chat_filter = ChatFilter::All;
-                    }
+                let unread_chats = self
+                    .chats
+                    .iter()
+                    .filter(|c| !c.is_archived && c.unread_count > 0)
+                    .count();
+                let archived_chats = self.chats.iter().filter(|c| c.is_archived).count();
+                let channel_chats = self.chats.iter().filter(|c| c.is_channel).count();
 
-                    let unread_label = if unread_chats > 0 {
-                        format!("Unread {unread_chats}")
-                    } else {
-                        "Unread".to_string()
-                    };
-                    let unread_btn = egui::Button::new(egui::RichText::new(unread_label).color(
-                        if self.chat_filter == ChatFilter::Unread {
-                            egui::Color32::WHITE
+                ui.horizontal_wrapped(|ui| {
+                    let pills: &[(ChatFilter, String)] = &[
+                        (ChatFilter::All, "All".into()),
+                        (
+                            ChatFilter::Unread,
+                            if unread_chats > 0 {
+                                format!("Unread {unread_chats}")
+                            } else {
+                                "Unread".into()
+                            },
+                        ),
+                        (ChatFilter::Groups, "Groups".into()),
+                        (
+                            ChatFilter::Channels,
+                            if channel_chats > 0 {
+                                format!("Channels {channel_chats}")
+                            } else {
+                                "Channels".into()
+                            },
+                        ),
+                        (
+                            ChatFilter::Archived,
+                            if archived_chats > 0 {
+                                format!("Arsip {archived_chats}")
+                            } else {
+                                "Arsip".into()
+                            },
+                        ),
+                    ];
+                    for (filt, lbl) in pills {
+                        let active = self.chat_filter == *filt;
+                        let btn = egui::Button::new(egui::RichText::new(lbl).size(12.0).color(
+                            if active {
+                                egui::Color32::WHITE
+                            } else {
+                                TEXT_MUTED
+                            },
+                        ))
+                        .corner_radius(14.0)
+                        .fill(if active {
+                            egui::Color32::from_rgb(10, 51, 44)
                         } else {
-                            TEXT_MUTED
-                        },
-                    ))
-                    .corner_radius(14.0)
-                    .fill(if self.chat_filter == ChatFilter::Unread {
-                        egui::Color32::from_rgb(10, 51, 44)
-                    } else {
-                        BG_HEADER
-                    });
-                    if ui.add(unread_btn).clicked() {
-                        self.chat_filter = ChatFilter::Unread;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Segarkan").clicked() {
-                            if let Some(acc_id) = self.selected_account_id.clone() {
-                                let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
-                                    account_id: acc_id,
-                                });
-                            }
+                            BG_HEADER
+                        });
+                        if ui.add(btn).clicked() {
+                            self.chat_filter = *filt;
                         }
-                    });
+                    }
+                    if ui.small_button("↻").on_hover_text("Segarkan daftar chat").clicked() {
+                        if let Some(acc_id) = self.selected_account_id.clone() {
+                            let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
+                                account_id: acc_id,
+                            });
+                        }
+                    }
                 });
 
                 ui.add_space(6.0);
 
-                // Chat Cards
+                // Virtualized Chat Cards (`show_rows`) — zero scroll stutter!
                 let q_lower = self.search_query.trim().to_ascii_lowercase();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        let visible_chats: Vec<Chat> = self
-                            .chats
-                            .iter()
-                            .filter(|c| {
-                                if self.chat_filter == ChatFilter::Unread && c.unread_count <= 0 {
-                                    return false;
-                                }
-                                if !q_lower.is_empty() {
-                                    let in_name = c.name.to_ascii_lowercase().contains(&q_lower);
-                                    let in_prev = c
-                                        .last_message_preview
-                                        .as_deref()
-                                        .unwrap_or("")
-                                        .to_ascii_lowercase()
-                                        .contains(&q_lower);
-                                    return in_name || in_prev;
-                                }
-                                true
-                            })
-                            .cloned()
-                            .collect();
+                let visible_indices: Vec<usize> = self
+                    .chats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        let matches_tab = match self.chat_filter {
+                            ChatFilter::All => !c.is_archived && !c.is_channel,
+                            ChatFilter::Unread => !c.is_archived && c.unread_count > 0,
+                            ChatFilter::Groups => !c.is_archived && c.chat_id.ends_with("@g.us"),
+                            ChatFilter::Channels => c.is_channel || c.chat_id.ends_with("@newsletter"),
+                            ChatFilter::Archived => c.is_archived,
+                        };
+                        if !matches_tab {
+                            return false;
+                        }
+                        if !q_lower.is_empty() {
+                            let in_name = c.name.to_ascii_lowercase().contains(&q_lower);
+                            let in_prev = c
+                                .last_message_preview
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .contains(&q_lower);
+                            return in_name || in_prev;
+                        }
+                        true
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
 
-                        for chat in visible_chats {
+                let mut clicked_chat_id: Option<String> = None;
+                let active_acc_for_av = self.selected_account_id.clone();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("virtual_chat_list")
+                    .auto_shrink([false; 2])
+                    .show_rows(ui, 64.0, visible_indices.len(), |ui, row_range| {
+                        for row_idx in row_range {
+                            let idx = visible_indices[row_idx];
+                            let chat = &self.chats[idx];
+
+                            // Lazy-load real profile photo ONLY for visible rows
+                            if let Some(ref acc_id) = active_acc_for_av {
+                                if !self.avatar_textures.contains_key(&chat.chat_id)
+                                    && self.avatar_requested.insert(chat.chat_id.clone())
+                                {
+                                    let _ = self.worker.cmd_tx.send(AppCommand::FetchAvatar {
+                                        account_id: acc_id.clone(),
+                                        chat_id: chat.chat_id.clone(),
+                                    });
+                                }
+                            }
+
                             let is_selected =
                                 self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str());
                             let card_fill = if is_selected {
@@ -1018,20 +1118,21 @@ impl WahaDeskApp {
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
+                            let photo = self.avatar_textures.get(&chat.chat_id);
 
                             let resp = egui::Frame::new()
                                 .fill(card_fill)
-                                .corner_radius(8.0)
+                                .corner_radius(10.0)
                                 .inner_margin(egui::Margin::symmetric(8, 7))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        draw_avatar(ui, &chat.name, 20.0);
-                                        ui.add_space(4.0);
+                                        draw_avatar_or_photo(ui, &chat.name, 22.0, photo);
+                                        ui.add_space(6.0);
                                         ui.vertical(|ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(truncate_preview(&chat.name, 22))
+                                                    egui::RichText::new(truncate_preview(&chat.name, 23))
                                                         .size(14.5)
                                                         .strong()
                                                         .color(TEXT_PRIMARY),
@@ -1061,16 +1162,14 @@ impl WahaDeskApp {
                                                     .as_deref()
                                                     .unwrap_or("");
                                                 ui.label(
-                                                    egui::RichText::new(truncate_preview(prev, 30))
+                                                    egui::RichText::new(truncate_preview(prev, 29))
                                                         .size(12.5)
                                                         .color(TEXT_MUTED),
                                                 );
-                                                if chat.unread_count > 0 {
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if chat.unread_count > 0 {
                                                             egui::Frame::new()
                                                                 .fill(ACCENT_GREEN)
                                                                 .corner_radius(10.0)
@@ -1088,9 +1187,16 @@ impl WahaDeskApp {
                                                                         .color(BG_SIDEBAR),
                                                                     );
                                                                 });
-                                                        },
-                                                    );
-                                                }
+                                                        }
+                                                        if chat.is_pinned {
+                                                            ui.label(
+                                                                egui::RichText::new("PIN")
+                                                                    .size(10.0)
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                        }
+                                                    },
+                                                );
                                             });
                                         });
                                     });
@@ -1099,21 +1205,23 @@ impl WahaDeskApp {
                                 .interact(egui::Sense::click());
 
                             if resp.clicked() {
-                                self.selected_chat_id = Some(chat.chat_id.clone());
-                                if let Some(c) =
-                                    self.chats.iter_mut().find(|c| c.chat_id == chat.chat_id)
-                                {
-                                    c.unread_count = 0;
-                                }
-                                if let Some(acc_id) = self.selected_account_id.clone() {
-                                    let _ = self.worker.cmd_tx.send(AppCommand::SelectChat {
-                                        account_id: acc_id,
-                                        chat_id: chat.chat_id.clone(),
-                                    });
-                                }
+                                clicked_chat_id = Some(chat.chat_id.clone());
                             }
                         }
                     });
+
+                if let Some(cid) = clicked_chat_id {
+                    self.selected_chat_id = Some(cid.clone());
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
+                        c.unread_count = 0;
+                    }
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        let _ = self.worker.cmd_tx.send(AppCommand::SelectChat {
+                            account_id: acc_id,
+                            chat_id: cid,
+                        });
+                    }
+                }
             });
 
         // Right Panel: QR or Conversation
@@ -1215,7 +1323,7 @@ impl WahaDeskApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            draw_avatar(ui, &chat_title, 18.0);
+                            draw_avatar_or_photo(ui, &chat_title, 19.0, self.avatar_textures.get(&chat_id));
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.label(
@@ -1247,6 +1355,12 @@ impl WahaDeskApp {
                 let drawer_h = if self.show_sticker_drawer { 220.0 } else { 0.0 };
                 let composer_h = if self.ambiguous_send_warning { 92.0 } else { 64.0 };
                 let scroll_h = (ui.available_height() - composer_h - drawer_h).max(120.0);
+
+                let wallpaper_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), scroll_h),
+                );
+                paint_subtle_wallpaper(ui, wallpaper_rect);
 
                 let active_acc = self.selected_account_id.clone();
                 egui::ScrollArea::vertical()
@@ -1303,6 +1417,25 @@ impl WahaDeskApp {
                                                         egui::Image::new(tex)
                                                             .fit_to_exact_size(sz * scale),
                                                     );
+                                                    if msg.msg_type == "video" || msg.msg_type == "gif" {
+                                                        let lbl = if msg.msg_type == "gif" {
+                                                            "▶ Putar GIF"
+                                                        } else {
+                                                            "▶ Putar Video"
+                                                        };
+                                                        if ui.button(lbl).clicked() {
+                                                            if let Some(ref acc_id) = active_acc {
+                                                                let _ = self.worker.cmd_tx.send(
+                                                                    AppCommand::FetchMedia {
+                                                                        account_id: acc_id.clone(),
+                                                                        message_id: msg.message_id.clone(),
+                                                                        open_after: true,
+                                                                        thumb_only: false,
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    }
                                                     ui.add_space(4.0);
                                                 } else if msg.msg_type == "image"
                                                     || msg.msg_type == "sticker"
@@ -1314,6 +1447,25 @@ impl WahaDeskApp {
                                                                     account_id: acc_id.clone(),
                                                                     message_id: msg.message_id.clone(),
                                                                     open_after: false,
+                                                                    thumb_only: false,
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                } else if msg.msg_type == "video" || msg.msg_type == "gif" {
+                                                    let lbl = if msg.msg_type == "gif" {
+                                                        "▶ Unduh & Putar GIF"
+                                                    } else {
+                                                        "▶ Unduh & Putar Video"
+                                                    };
+                                                    if ui.button(lbl).clicked() {
+                                                        if let Some(ref acc_id) = active_acc {
+                                                            let _ = self.worker.cmd_tx.send(
+                                                                AppCommand::FetchMedia {
+                                                                    account_id: acc_id.clone(),
+                                                                    message_id: msg.message_id.clone(),
+                                                                    open_after: true,
+                                                                    thumb_only: false,
                                                                 },
                                                             );
                                                         }
@@ -1326,6 +1478,7 @@ impl WahaDeskApp {
                                                                     account_id: acc_id.clone(),
                                                                     message_id: msg.message_id.clone(),
                                                                     open_after: true,
+                                                                    thumb_only: false,
                                                                 },
                                                             );
                                                         }
@@ -1339,6 +1492,7 @@ impl WahaDeskApp {
                                                                 account_id: acc_id.clone(),
                                                                 message_id: msg.message_id.clone(),
                                                                 open_after: true,
+                                                                thumb_only: false,
                                                             },
                                                         );
                                                     }

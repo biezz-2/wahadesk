@@ -100,6 +100,11 @@ pub enum AppCommand {
         account_id: String,
         message_id: String,
         open_after: bool,
+        thumb_only: bool,
+    },
+    FetchAvatar {
+        account_id: String,
+        chat_id: String,
     },
     LoadStickers {
         account_id: String,
@@ -165,6 +170,10 @@ pub enum AppEvent {
     MediaFileReady {
         message_id: String,
         local_path: String,
+    },
+    AvatarLoaded {
+        chat_id: String,
+        image: egui::ColorImage,
     },
     StickersLoaded(Vec<(String, egui::ColorImage)>),
     SessionStatusUpdated {
@@ -351,12 +360,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             .await
                                             {
                                                 if let Ok(chats) =
-                                                    client.list_chats(&acc_id, &session_name, 50, 0).await
+                                                    client.list_chats(&acc_id, &session_name, 200, 0).await
                                                 {
                                                     for c in &chats {
                                                         let _ = storage.upsert_chat(c).await;
                                                     }
-                                                    if let Ok(updated) = storage.list_chats(&acc_id, 50, 0).await {
+                                                    if let Ok(updated) = storage.list_chats(&acc_id, 200, 0).await {
                                                         emit(AppEvent::ChatsLoaded {
                                                             account_id: acc_id,
                                                             chats: updated,
@@ -449,7 +458,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     let _ = storage.upsert_account(&acc).await;
 
                                                     if let Ok(remote_chats) =
-                                                        client.list_chats(&acc_id, &s.name, 50, 0).await
+                                                        client.list_chats(&acc_id, &s.name, 200, 0).await
                                                     {
                                                         for c in &remote_chats {
                                                             let _ = storage.upsert_chat(c).await;
@@ -482,7 +491,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                         if s.iter().any(|x| x.name == "default" && x.status == "WORKING") {
                                                             emit(AppEvent::QrCleared);
                                                             if let Ok(remote_chats) =
-                                                                client.list_chats(EMBEDDED_ACCOUNT_ID, "default", 50, 0).await
+                                                                client.list_chats(EMBEDDED_ACCOUNT_ID, "default", 200, 0).await
                                                             {
                                                                 for c in &remote_chats {
                                                                     let _ = storage.upsert_chat(c).await;
@@ -513,7 +522,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
 
                                 if let Some(ref acc_id) = auto_select {
                                     active_account_id = Some(acc_id.clone());
-                                    if let Ok(cached_chats) = storage.list_chats(acc_id, 50, 0).await {
+                                    if let Ok(cached_chats) = storage.list_chats(acc_id, 200, 0).await {
                                         emit(AppEvent::ChatsLoaded {
                                             account_id: acc_id.clone(),
                                             chats: cached_chats,
@@ -811,7 +820,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 active_account_id = Some(account_id.clone());
                                 active_chat_id = None;
 
-                                if let Ok(cached_chats) = storage.list_chats(&account_id, 50, 0).await {
+                                if let Ok(cached_chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id: account_id.clone(),
                                         chats: cached_chats,
@@ -855,12 +864,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         }
 
                                         if let Ok(remote_chats) =
-                                            client.list_chats(&acc.id, &acc.session_name, 50, 0).await
+                                            client.list_chats(&acc.id, &acc.session_name, 200, 0).await
                                         {
                                             for c in &remote_chats {
                                                 let _ = storage.upsert_chat(c).await;
                                             }
-                                            if let Ok(updated) = storage.list_chats(&account_id, 50, 0).await {
+                                            if let Ok(updated) = storage.list_chats(&account_id, 200, 0).await {
                                                 emit(AppEvent::ChatsLoaded {
                                                     account_id,
                                                     chats: updated,
@@ -914,9 +923,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     last_message_ts: Some(Utc::now().timestamp()),
                                     last_message_preview: None,
                                     picture_ref: None,
+                                    is_archived: false,
+                                    is_pinned: false,
+                                    is_channel: normalized.ends_with("@newsletter"),
                                 };
                                 let _ = storage.upsert_chat(&chat).await;
-                                if let Ok(updated) = storage.list_chats(&account_id, 50, 0).await {
+                                if let Ok(updated) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id: account_id.clone(),
                                         chats: updated,
@@ -1271,6 +1283,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 account_id,
                                 message_id,
                                 open_after,
+                                thumb_only,
                             } => {
                                 if let Some(acc) = find_account(&storage, &account_id).await {
                                     if let Ok(client) = build_client_for_instance(
@@ -1281,35 +1294,68 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        match client.download_media(&acc.session_name, &message_id).await {
-                                            Ok(dl) => {
-                                                if open_after {
-                                                    if let Some(lp) = dl.local_path.clone() {
-                                                        let _ = open::that(&lp);
-                                                        emit(AppEvent::MediaFileReady {
+                                        let evt_tx_bg = evt_tx.clone();
+                                        let ctx_bg = ctx.clone();
+                                        let sess = acc.session_name.clone();
+                                        tokio::spawn(async move {
+                                            match client.download_media(&sess, &message_id, thumb_only).await {
+                                                Ok(dl) => {
+                                                    if open_after {
+                                                        if let Some(lp) = dl.local_path.clone() {
+                                                            let _ = open::that(&lp);
+                                                            let _ = evt_tx_bg.send(AppEvent::MediaFileReady {
+                                                                message_id,
+                                                                local_path: lp,
+                                                            });
+                                                            ctx_bg.request_repaint();
+                                                        }
+                                                    } else if let Some(img) = decode_color_image(&dl.bytes) {
+                                                        let _ = evt_tx_bg.send(AppEvent::MediaImageLoaded {
                                                             message_id,
-                                                            local_path: lp,
+                                                            image: img,
+                                                            local_path: dl.local_path,
                                                         });
+                                                        ctx_bg.request_repaint();
                                                     }
-                                                } else if let Some(img) = decode_color_image(&dl.bytes) {
-                                                    emit(AppEvent::MediaImageLoaded {
-                                                        message_id,
+                                                }
+                                                Err(e) => {
+                                                    if open_after {
+                                                        let _ = evt_tx_bg.send(AppEvent::Error(format!("Gagal mengunduh media: {e}")));
+                                                        ctx_bg.request_repaint();
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            AppCommand::FetchAvatar {
+                                account_id,
+                                chat_id,
+                            } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        let evt_tx_bg = evt_tx.clone();
+                                        let ctx_bg = ctx.clone();
+                                        let sess = acc.session_name.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(bytes) = client.download_avatar(&sess, &chat_id).await {
+                                                if let Some(img) = decode_circular_avatar(&bytes, 48) {
+                                                    let _ = evt_tx_bg.send(AppEvent::AvatarLoaded {
+                                                        chat_id,
                                                         image: img,
-                                                        local_path: dl.local_path,
                                                     });
-                                                } else if let Some(lp) = dl.local_path {
-                                                    emit(AppEvent::MediaFileReady {
-                                                        message_id,
-                                                        local_path: lp,
-                                                    });
+                                                    ctx_bg.request_repaint();
                                                 }
                                             }
-                                            Err(e) => {
-                                                if open_after {
-                                                    emit(AppEvent::Error(format!("Gagal mengunduh media: {e}")));
-                                                }
-                                            }
-                                        }
+                                        });
                                     }
                                 }
                             }
@@ -1545,6 +1591,9 @@ async fn handle_waha_ws_event<F>(
                         last_message_ts: Some(msg.timestamp),
                         last_message_preview: Some(msg.body.clone()),
                         picture_ref: None,
+                        is_archived: false,
+                        is_pinned: false,
+                        is_channel: msg.chat_id.ends_with("@newsletter"),
                     })
                     .await;
                 if msg.timestamp > 0 {
@@ -1688,4 +1737,25 @@ async fn build_client_for_instance(
     let ca_path = inst.custom_ca_pem_path.as_deref().map(PathBuf::from);
     WahaClient::new(&inst.base_url, inst.kind, api_key, ca_path.as_deref())
         .map_err(|e| e.to_string())
+}
+
+fn decode_circular_avatar(bytes: &[u8], size_px: u32) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let square = dyn_img.resize_to_fill(size_px, size_px, image::imageops::FilterType::Triangle);
+    let mut rgba = square.to_rgba8();
+    let r = (size_px as f32) * 0.5;
+    let r_sq = r * r;
+    for y in 0..size_px {
+        for x in 0..size_px {
+            let dx = x as f32 + 0.5 - r;
+            let dy = y as f32 + 0.5 - r;
+            if dx * dx + dy * dy > r_sq {
+                rgba.get_pixel_mut(x, y)[3] = 0;
+            }
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [size_px as usize, size_px as usize],
+        rgba.as_raw(),
+    ))
 }

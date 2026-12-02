@@ -10,7 +10,7 @@ use wahadesk_core::{
 };
 
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
-pub const MAX_PAGE_SIZE: i64 = 50;
+pub const MAX_PAGE_SIZE: i64 = 200;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -223,14 +223,17 @@ impl Storage {
 
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), StorageError> {
         sqlx::query(
-            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(account_id, chat_id) DO UPDATE SET
                name = excluded.name,
                unread_count = excluded.unread_count,
                last_message_ts = excluded.last_message_ts,
                last_message_preview = excluded.last_message_preview,
-               picture_ref = COALESCE(excluded.picture_ref, chats.picture_ref)",
+               picture_ref = COALESCE(excluded.picture_ref, chats.picture_ref),
+               is_archived = excluded.is_archived,
+               is_pinned = excluded.is_pinned,
+               is_channel = MAX(chats.is_channel, excluded.is_channel)",
         )
         .bind(&chat.account_id)
         .bind(&chat.chat_id)
@@ -239,6 +242,9 @@ impl Storage {
         .bind(chat.last_message_ts)
         .bind(&chat.last_message_preview)
         .bind(&chat.picture_ref)
+        .bind(if chat.is_archived { 1i64 } else { 0i64 })
+        .bind(if chat.is_pinned { 1i64 } else { 0i64 })
+        .bind(if chat.is_channel { 1i64 } else { 0i64 })
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -255,10 +261,10 @@ impl Storage {
         let safe_offset = offset.max(0);
 
         let rows = sqlx::query(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel
              FROM chats
              WHERE account_id = ?1
-             ORDER BY COALESCE(last_message_ts, 0) DESC, name ASC
+             ORDER BY is_pinned DESC, COALESCE(last_message_ts, 0) DESC, name ASC
              LIMIT ?2 OFFSET ?3",
         )
         .bind(account_id)
@@ -277,6 +283,9 @@ impl Storage {
                 last_message_ts: row.try_get("last_message_ts")?,
                 last_message_preview: row.try_get("last_message_preview")?,
                 picture_ref: row.try_get("picture_ref")?,
+                is_archived: row.try_get::<i64, _>("is_archived")? != 0,
+                is_pinned: row.try_get::<i64, _>("is_pinned")? != 0,
+                is_channel: row.try_get::<i64, _>("is_channel")? != 0,
             });
         }
         Ok(out)
