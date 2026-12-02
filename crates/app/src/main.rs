@@ -1,4 +1,6 @@
 mod embedded_engine;
+mod theme;
+mod ui;
 mod voice;
 mod worker;
 
@@ -17,17 +19,25 @@ use wahadesk_storage::DEFAULT_RETENTION_DAYS;
 use wahadesk_waha_client::{SendOutcome, WsAuthMode};
 use worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
 
-// WhatsApp Dark Mode palette
-const BG_RAIL: egui::Color32 = egui::Color32::from_rgb(32, 44, 51); // #202c33
-const BG_SIDEBAR: egui::Color32 = egui::Color32::from_rgb(22, 23, 23); // #161717
-const BG_CHAT_CANVAS: egui::Color32 = egui::Color32::from_rgb(11, 20, 26); // #0b141a
-const BG_HEADER: egui::Color32 = egui::Color32::from_rgb(36, 38, 38); // #242626
-const BG_CHAT_SELECTED: egui::Color32 = egui::Color32::from_rgb(42, 57, 66); // #2a3942
-const BG_BUBBLE_OUT: egui::Color32 = egui::Color32::from_rgb(0, 92, 75); // #005c4b
-const BG_BUBBLE_IN: egui::Color32 = egui::Color32::from_rgb(32, 44, 51); // #202c33
-const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(37, 211, 102); // #25d366
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(233, 237, 239); // #e9edef
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(134, 150, 160); // #8696a0
+use theme::{
+    apply_figcraft_dark_theme, ACCENT_GREEN, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_INPUT,
+    BG_NAV_RAIL, BG_SELECTED, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, BUBBLE_IN,
+    BUBBLE_OUT, ICON_MUTED, SIDEBAR_W, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
+    WINDOW_DEFAULT_H, WINDOW_DEFAULT_W,
+};
+use ui::{
+    default_status_items, CalendarPickerState, ChatFilter, MediaHubTab, NavTab, RightDrawerMode,
+    SettingsSection, StatusItem,
+};
+
+// Compatibility aliases mapped 1:1 to FigCraft tokens
+const BG_SIDEBAR: egui::Color32 = BG_SURFACE;
+const BG_CHAT_CANVAS: egui::Color32 = BG_SURFACE;
+const BG_HEADER: egui::Color32 = BG_INPUT;
+const BG_CHAT_SELECTED: egui::Color32 = BG_SELECTED;
+const BG_BUBBLE_OUT: egui::Color32 = BUBBLE_OUT;
+const BG_BUBBLE_IN: egui::Color32 = BUBBLE_IN;
+const TEXT_MUTED: egui::Color32 = TEXT_SECONDARY;
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
@@ -40,7 +50,7 @@ fn main() -> eframe::Result<()> {
     let db_path = default_db_path();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([WINDOW_DEFAULT_W, WINDOW_DEFAULT_H])
             .with_min_inner_size([900.0, 580.0])
             .with_title("WahaDesk"),
         ..Default::default()
@@ -51,7 +61,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             configure_system_fonts(&cc.egui_ctx);
-            apply_whatsapp_dark_theme(&cc.egui_ctx);
+            apply_figcraft_dark_theme(&cc.egui_ctx);
             Ok(Box::new(WahaDeskApp::new(cc.egui_ctx.clone(), db_path)))
         }),
     )
@@ -84,19 +94,7 @@ fn configure_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn apply_whatsapp_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_CHAT_CANVAS;
-    visuals.window_fill = BG_SIDEBAR;
-    visuals.extreme_bg_color = BG_HEADER;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.widgets.noninteractive.bg_fill = BG_HEADER;
-    visuals.widgets.inactive.bg_fill = BG_HEADER;
-    visuals.widgets.hovered.bg_fill = BG_CHAT_SELECTED;
-    visuals.widgets.active.bg_fill = ACCENT_GREEN;
-    visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0, 168, 132, 90);
-    ctx.set_visuals(visuals);
-}
+
 
 fn default_db_path() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("io", "wahadesk", "WahaDesk") {
@@ -230,33 +228,7 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NavTab {
-    Chats,
-    Settings,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsSection {
-    General,
-    AccountsAndDevices,
-    Profile,
-    Privacy,
-    Chats,
-    VoiceAndAudio,
-    Notifications,
-    Shortcuts,
-    Logout,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChatFilter {
-    All,
-    Unread,
-    Groups,
-    Channels,
-    Archived,
-}
 
 struct WahaDeskApp {
     worker: WorkerHandle,
@@ -322,6 +294,23 @@ struct WahaDeskApp {
     confirm_wipe_all: bool,
     banner_info: Option<String>,
     banner_error: Option<String>,
+
+    // FigCraft 16-screen UI state
+    bootstrapping: bool,
+    right_drawer: RightDrawerMode,
+    drawer_search_query: String,
+    calendar: CalendarPickerState,
+    chat_options_open: bool,
+    chat_options_anchor: egui::Pos2,
+    label_filter_open: bool,
+    label_filter_anchor: egui::Pos2,
+    selected_label: Option<String>,
+    favorite_chats: HashSet<String>,
+    statuses: Vec<StatusItem>,
+    active_status_idx: Option<usize>,
+    status_reply_draft: String,
+    media_hub_open: bool,
+    media_hub_tab: MediaHubTab,
 }
 
 impl WahaDeskApp {
@@ -382,6 +371,21 @@ impl WahaDeskApp {
             confirm_wipe_all: false,
             banner_info: None,
             banner_error: None,
+            bootstrapping: true,
+            right_drawer: RightDrawerMode::None,
+            drawer_search_query: String::new(),
+            calendar: CalendarPickerState::default(),
+            chat_options_open: false,
+            chat_options_anchor: egui::pos2(0.0, 0.0),
+            label_filter_open: false,
+            label_filter_anchor: egui::pos2(0.0, 0.0),
+            selected_label: None,
+            favorite_chats: HashSet::new(),
+            statuses: default_status_items(),
+            active_status_idx: None,
+            status_reply_draft: String::new(),
+            media_hub_open: false,
+            media_hub_tab: MediaHubTab::Media,
         }
     }
 
@@ -395,6 +399,7 @@ impl WahaDeskApp {
                     media_dir,
                     auto_select_account,
                 } => {
+                    self.bootstrapping = false;
                     self.instances = instances;
                     self.accounts = accounts;
                     self.retention_days = retention_days;
@@ -710,10 +715,65 @@ impl eframe::App for WahaDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // Keyboard shortcuts: Esc closes sticker drawer
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_sticker_drawer = false;
             self.confirm_wipe_all = false;
+        }
+
+        // Screen 2: WhatsApp Web — Loading (Sinkronisasi) during initial bootstrap
+        if self.bootstrapping {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(egui::Margin::ZERO))
+                .show(ctx, |ui| {
+                    ui::login_loading::render_loading_screen(
+                        ui,
+                        "Menyinkronkan sesi, kontak, dan pesan lokal Anda...",
+                    );
+                });
+            return;
+        }
+
+        // Screen 1: WhatsApp Web — Login (Light Mode) when pairing QR is active (unless user opened Settings)
+        let qr_active = (self.qr_texture.is_some() || self.qr_session.is_some())
+            && self.nav_tab != NavTab::Settings;
+        if qr_active {
+            let sess_title = self
+                .qr_session
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            let has_connected = self.accounts.iter().any(|a| a.status == "WORKING");
+            let mut login_action = ui::login_loading::LoginAction::None;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::LOGIN_BG).inner_margin(egui::Margin::ZERO))
+                .show(ctx, |ui| {
+                    login_action = ui::login_loading::render_login_screen(
+                        ui,
+                        &sess_title,
+                        self.qr_texture.as_ref(),
+                        &mut self.stay_logged_in,
+                        has_connected,
+                    );
+                });
+            match login_action {
+                ui::login_loading::LoginAction::RefreshQr => {
+                    if let Some(acc) = self.current_account().cloned() {
+                        let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
+                            instance_id: acc.instance_id,
+                            session_name: acc.session_name,
+                        });
+                    }
+                }
+                ui::login_loading::LoginAction::OpenRemoteSettings => {
+                    self.nav_tab = NavTab::Settings;
+                    self.settings_section = SettingsSection::AccountsAndDevices;
+                }
+                ui::login_loading::LoginAction::CancelToChats => {
+                    self.qr_texture = None;
+                    self.qr_session = None;
+                }
+                ui::login_loading::LoginAction::None => {}
+            }
+            return;
         }
 
         if let Some(err) = self.banner_error.clone() {
@@ -740,12 +800,12 @@ impl eframe::App for WahaDeskApp {
             egui::TopBottomPanel::top("info_banner")
                 .frame(
                     egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(16, 60, 48))
+                        .fill(ACTIVE_PILL_BG)
                         .inner_margin(6.0),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(150, 240, 200), info);
+                        ui.colored_label(ACTIVE_PILL_TEXT, info);
                         if ui.small_button("Tutup").clicked() {
                             self.banner_info = None;
                         }
@@ -753,81 +813,171 @@ impl eframe::App for WahaDeskApp {
                 });
         }
 
-        // 1. Far-left WhatsApp Navigation Rail
-        let total_unread: usize = self.chats.iter().filter(|c| c.unread_count > 0).count();
-        egui::SidePanel::left("nav_rail")
-            .resizable(false)
-            .exact_width(60.0)
-            .frame(egui::Frame::new().fill(BG_RAIL).inner_margin(egui::Margin::symmetric(6, 12)))
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    let chats_label = if total_unread > 0 {
-                        format!("Chat\n({total_unread})")
-                    } else {
-                        "Chat".to_string()
-                    };
-                    let chats_btn = egui::Button::new(
-                        egui::RichText::new(chats_label).size(11.5).color(
-                            if self.nav_tab == NavTab::Chats {
-                                ACCENT_GREEN
-                            } else {
-                                TEXT_MUTED
-                            },
-                        ),
-                    )
-                    .frame(self.nav_tab == NavTab::Chats)
-                    .corner_radius(8.0);
-                    if ui.add_sized([46.0, 44.0], chats_btn).clicked() {
-                        self.nav_tab = NavTab::Chats;
-                    }
+        // Col 1: Left Navigation Rail (64px, #1D1F1F)
+        let total_unread: u32 = self
+            .chats
+            .iter()
+            .filter(|c| !c.is_archived && c.unread_count > 0)
+            .count() as u32;
+        let unviewed_statuses = self.statuses.iter().filter(|s| !s.viewed).count();
+        let channels_count = self
+            .chats
+            .iter()
+            .filter(|c| c.is_channel || c.chat_id.ends_with("@newsletter"))
+            .count();
+        let archived_count = self.chats.iter().filter(|c| c.is_archived).count();
+        let account_initial = self
+            .current_account()
+            .and_then(|a| a.display_name.as_deref().or(Some(a.session_name.as_str())))
+            .and_then(|s| s.chars().next())
+            .unwrap_or('A')
+            .to_uppercase()
+            .to_string();
 
-                    ui.add_space(8.0);
-                    let acc_btn = egui::Button::new(
-                        egui::RichText::new(format!("Akun\n({})", self.accounts.len()))
-                            .size(11.0)
-                            .color(
-                                if self.nav_tab == NavTab::Settings
-                                    && self.settings_section == SettingsSection::AccountsAndDevices
-                                {
-                                    ACCENT_GREEN
-                                } else {
-                                    TEXT_MUTED
-                                },
-                            ),
-                    )
-                    .frame(
-                        self.nav_tab == NavTab::Settings
-                            && self.settings_section == SettingsSection::AccountsAndDevices,
-                    )
-                    .corner_radius(8.0);
-                    if ui.add_sized([46.0, 44.0], acc_btn).clicked() {
-                        self.nav_tab = NavTab::Settings;
-                        self.settings_section = SettingsSection::AccountsAndDevices;
-                    }
+        match ui::nav_rail::render_nav_rail(
+            ctx,
+            self.nav_tab,
+            total_unread,
+            unviewed_statuses,
+            channels_count,
+            archived_count,
+            &account_initial,
+        ) {
+            ui::nav_rail::NavRailAction::SelectTab(tab) => {
+                self.nav_tab = tab;
+                if tab == NavTab::Settings {
+                    self.right_drawer = RightDrawerMode::None;
+                    let _ = self.worker.cmd_tx.send(AppCommand::LoadSecurityEvents);
+                } else if tab == NavTab::Status {
+                    self.right_drawer = RightDrawerMode::None;
+                }
+            }
+            ui::nav_rail::NavRailAction::OpenMediaHub => {
+                self.media_hub_open = true;
+            }
+            ui::nav_rail::NavRailAction::None => {}
+        }
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        let set_btn = egui::Button::new(
-                            egui::RichText::new("Setelan").size(11.0).color(
-                                if self.nav_tab == NavTab::Settings {
-                                    ACCENT_GREEN
-                                } else {
-                                    TEXT_MUTED
-                                },
-                            ),
-                        )
-                        .frame(self.nav_tab == NavTab::Settings)
-                        .corner_radius(8.0);
-                        if ui.add_sized([46.0, 40.0], set_btn).clicked() {
-                            self.nav_tab = NavTab::Settings;
-                            let _ = self.worker.cmd_tx.send(AppCommand::LoadSecurityEvents);
-                        }
-                    });
-                });
-            });
+        // Col 4: Right Drawer (412px, #161717) — Info Grup (Screen 5) or Cari Pesan + Kalender (Screens 10 & 11)
+        if !matches!(self.nav_tab, NavTab::Settings | NavTab::Status)
+            && self.right_drawer != RightDrawerMode::None
+        {
+            let active_chat = self.current_chat().cloned();
+            match ui::right_drawer::render_right_drawer(
+                ctx,
+                self.right_drawer,
+                active_chat.as_ref(),
+                &self.messages,
+                &self.media_textures,
+                &self.avatar_textures,
+                &mut self.drawer_search_query,
+                &mut self.calendar,
+            ) {
+                ui::right_drawer::RightDrawerAction::Close => {
+                    self.right_drawer = RightDrawerMode::None;
+                }
+                ui::right_drawer::RightDrawerAction::OpenMediaHub(tab) => {
+                    self.media_hub_tab = tab;
+                    self.media_hub_open = true;
+                }
+                ui::right_drawer::RightDrawerAction::None => {}
+            }
+        }
 
+        // Col 2 (412px) + Col 3 (964px / 552px)
         match self.nav_tab {
-            NavTab::Chats => self.render_chats_view(ctx),
             NavTab::Settings => self.render_settings_view(ctx),
+            NavTab::Status => self.render_status_tab(ctx),
+            NavTab::Chats | NavTab::Channels | NavTab::Communities | NavTab::Archived => {
+                self.render_chats_view(ctx);
+            }
+        }
+
+        // Screen 12: Menu Opsi Chat Popover (248x436, #232626)
+        let is_group_chat = self
+            .selected_chat_id
+            .as_deref()
+            .map(|id| id.ends_with("@g.us") || id.ends_with("@newsletter"))
+            .unwrap_or(false);
+        let is_fav_chat = self
+            .selected_chat_id
+            .as_deref()
+            .map(|id| self.favorite_chats.contains(id))
+            .unwrap_or(false);
+        match ui::overlays::render_chat_options_popover(
+            ctx,
+            &mut self.chat_options_open,
+            self.chat_options_anchor,
+            is_group_chat,
+            is_fav_chat,
+        ) {
+            ui::overlays::ChatMenuAction::OpenGroupInfo => {
+                self.right_drawer = RightDrawerMode::GroupInfo;
+            }
+            ui::overlays::ChatMenuAction::OpenSearch => {
+                self.right_drawer = RightDrawerMode::SearchMessages;
+            }
+            ui::overlays::ChatMenuAction::OpenMediaHub => {
+                self.media_hub_tab = MediaHubTab::Media;
+                self.media_hub_open = true;
+            }
+            ui::overlays::ChatMenuAction::ToggleFavorite => {
+                if let Some(cid) = self.selected_chat_id.clone() {
+                    if !self.favorite_chats.remove(&cid) {
+                        self.favorite_chats.insert(cid);
+                    }
+                }
+            }
+            ui::overlays::ChatMenuAction::CloseChat => {
+                self.selected_chat_id = None;
+                self.right_drawer = RightDrawerMode::None;
+            }
+            ui::overlays::ChatMenuAction::Notify(msg) => {
+                self.banner_info = Some(msg);
+            }
+            ui::overlays::ChatMenuAction::None => {}
+        }
+
+        // Screen 13: Filter Daftar & Label Dropdown (224x324, #232626)
+        if let Some(notice) = ui::overlays::render_label_filter_dropdown(
+            ctx,
+            &mut self.label_filter_open,
+            self.label_filter_anchor,
+            &mut self.selected_label,
+        ) {
+            self.banner_info = Some(notice);
+        }
+
+        // Screen 9: Status Viewer Fullscreen Overlay (#0B0C0C)
+        if let Some(notice) = ui::status_view::render_status_viewer_overlay(
+            ctx,
+            &mut self.statuses,
+            &mut self.active_status_idx,
+            &mut self.status_reply_draft,
+        ) {
+            self.banner_info = Some(notice);
+        }
+
+        // Screens 14, 15, 16: Media Hub Modal (1152x812, radius 18px, scrim rgba(11,12,12,0.72))
+        let hub_chat_title = self
+            .current_chat()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Semua Obrolan".to_string());
+        match ui::media_hub::render_media_hub_modal(
+            ctx,
+            &mut self.media_hub_open,
+            &mut self.media_hub_tab,
+            &hub_chat_title,
+            &self.messages,
+            &self.media_textures,
+        ) {
+            ui::media_hub::MediaHubAction::OpenLocalFile(path) => {
+                let _ = open::that(&path);
+            }
+            ui::media_hub::MediaHubAction::OpenUrl(url) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            ui::media_hub::MediaHubAction::None => {}
         }
 
         if self.confirm_wipe_all {
@@ -854,13 +1004,42 @@ impl eframe::App for WahaDeskApp {
 }
 
 impl WahaDeskApp {
+    fn render_status_tab(&mut self, ctx: &egui::Context) {
+        let my_name = self
+            .current_account()
+            .and_then(|a| a.display_name.clone())
+            .unwrap_or_else(|| "Anda".to_string());
+
+        egui::SidePanel::left("figcraft_status_sidebar")
+            .resizable(false)
+            .exact_width(SIDEBAR_W)
+            .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(egui::Margin::ZERO))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [rect.right_top(), rect.right_bottom()],
+                    egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+                if let Some(idx) =
+                    ui::status_view::render_status_sidebar(ui, &self.statuses, &my_name)
+                {
+                    self.active_status_idx = Some(idx);
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(egui::Margin::ZERO))
+            .show(ctx, |ui| {
+                ui::status_view::render_status_empty_panel(ui);
+            });
+    }
+
     fn render_chats_view(&mut self, ctx: &egui::Context) {
         let today = Local::now().date_naive();
         // Left Chat Sidebar
         egui::SidePanel::left("whatsapp_sidebar")
-            .resizable(true)
-            .default_width(340.0)
-            .min_width(280.0)
+            .resizable(false)
+            .exact_width(SIDEBAR_W)
             .frame(egui::Frame::new().fill(BG_SIDEBAR).inner_margin(10.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -991,74 +1170,223 @@ impl WahaDeskApp {
                         });
                     });
 
-                // Filter Pills (All | Unread | Groups | Channels | Arsip)
-                ui.add_space(8.0);
+                // Filter Chips Row (Semua | Belum dibaca | Favorit | Grup | Daftar ▾) — FigCraft 1:1
+                ui.add_space(6.0);
                 let unread_chats = self
                     .chats
                     .iter()
                     .filter(|c| !c.is_archived && c.unread_count > 0)
                     .count();
+                let group_chats = self
+                    .chats
+                    .iter()
+                    .filter(|c| !c.is_archived && c.chat_id.ends_with("@g.us"))
+                    .count();
                 let archived_chats = self.chats.iter().filter(|c| c.is_archived).count();
-                let channel_chats = self.chats.iter().filter(|c| c.is_channel).count();
 
-                ui.horizontal_wrapped(|ui| {
-                    let pills: &[(ChatFilter, String)] = &[
-                        (ChatFilter::All, "All".into()),
-                        (
-                            ChatFilter::Unread,
-                            if unread_chats > 0 {
-                                format!("Unread {unread_chats}")
-                            } else {
-                                "Unread".into()
-                            },
-                        ),
-                        (ChatFilter::Groups, "Groups".into()),
-                        (
-                            ChatFilter::Channels,
-                            if channel_chats > 0 {
-                                format!("Channels {channel_chats}")
-                            } else {
-                                "Channels".into()
-                            },
-                        ),
-                        (
-                            ChatFilter::Archived,
-                            if archived_chats > 0 {
-                                format!("Arsip {archived_chats}")
-                            } else {
-                                "Arsip".into()
-                            },
-                        ),
-                    ];
-                    for (filt, lbl) in pills {
-                        let active = self.chat_filter == *filt;
-                        let btn = egui::Button::new(egui::RichText::new(lbl).size(12.0).color(
-                            if active {
-                                egui::Color32::WHITE
-                            } else {
-                                TEXT_MUTED
-                            },
-                        ))
-                        .corner_radius(14.0)
-                        .fill(if active {
-                            egui::Color32::from_rgb(10, 51, 44)
-                        } else {
-                            BG_HEADER
-                        });
-                        if ui.add(btn).clicked() {
-                            self.chat_filter = *filt;
-                        }
-                    }
-                    if ui.small_button("↻").on_hover_text("Segarkan daftar chat").clicked() {
-                        if let Some(acc_id) = self.selected_account_id.clone() {
-                            let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
-                                account_id: acc_id,
+                if self.nav_tab == NavTab::Archived {
+                    egui::Frame::new()
+                        .fill(BG_NAV_RAIL)
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("←").size(16.0).color(TEXT_BRIGHT),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.nav_tab = NavTab::Chats;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("Diarsipkan ({archived_chats})"))
+                                        .strong()
+                                        .size(14.5)
+                                        .color(TEXT_BRIGHT),
+                                );
                             });
+                            ui.label(
+                                egui::RichText::new(
+                                    "Chat ini tetap diarsipkan meskipun pesan baru diterima.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                        });
+                    ui.add_space(6.0);
+                } else if self.nav_tab == NavTab::Communities {
+                    egui::Frame::new()
+                        .fill(BG_NAV_RAIL)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("Komunitas")
+                                    .strong()
+                                    .size(15.5)
+                                    .color(TEXT_BRIGHT),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Pengumuman & {group_chats} grup yang Anda ikuti"
+                                ))
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                            );
+                        });
+                    ui.add_space(6.0);
+                } else if self.nav_tab == NavTab::Channels {
+                    egui::Frame::new()
+                        .fill(BG_NAV_RAIL)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("Saluran (Channels)")
+                                    .strong()
+                                    .size(15.5)
+                                    .color(TEXT_BRIGHT),
+                            );
+                            ui.label(
+                                egui::RichText::new("Pembaruan saluran WhatsApp yang Anda ikuti")
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    ui.add_space(6.0);
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        let pills: &[(ChatFilter, String)] = &[
+                            (ChatFilter::All, "Semua".into()),
+                            (
+                                ChatFilter::Unread,
+                                if unread_chats > 0 {
+                                    format!("Belum dibaca {unread_chats}")
+                                } else {
+                                    "Belum dibaca".into()
+                                },
+                            ),
+                            (ChatFilter::Favorites, "Favorit".into()),
+                            (
+                                ChatFilter::Groups,
+                                if group_chats > 0 {
+                                    format!("Grup {group_chats}")
+                                } else {
+                                    "Grup".into()
+                                },
+                            ),
+                        ];
+                        for (filt, lbl) in pills {
+                            let active = self.chat_filter == *filt && self.selected_label.is_none();
+                            let btn = egui::Button::new(
+                                egui::RichText::new(lbl).size(12.0).color(if active {
+                                    ACTIVE_PILL_TEXT
+                                } else {
+                                    ICON_MUTED
+                                }),
+                            )
+                            .corner_radius(16.0)
+                            .fill(if active { ACTIVE_PILL_BG } else { BG_INPUT });
+                            if ui.add(btn).clicked() {
+                                self.chat_filter = *filt;
+                                self.selected_label = None;
+                            }
                         }
-                    }
-                });
 
-                ui.add_space(6.0);
+                        // Screen 13 trigger: Label / Daftar dropdown chip
+                        let lbl_text = self
+                            .selected_label
+                            .as_deref()
+                            .map(|l| format!("{l} ▾"))
+                            .unwrap_or_else(|| "Daftar ▾".to_string());
+                        let lbl_active = self.selected_label.is_some() || self.label_filter_open;
+                        let lbl_btn = ui.add(
+                            egui::Button::new(egui::RichText::new(lbl_text).size(12.0).color(
+                                if lbl_active {
+                                    ACTIVE_PILL_TEXT
+                                } else {
+                                    ICON_MUTED
+                                },
+                            ))
+                            .corner_radius(16.0)
+                            .fill(if lbl_active {
+                                ACTIVE_PILL_BG
+                            } else {
+                                BG_INPUT
+                            }),
+                        );
+                        if lbl_btn.clicked() {
+                            self.label_filter_anchor = lbl_btn.rect.left_bottom();
+                            self.label_filter_open = !self.label_filter_open;
+                        }
+
+                        if ui
+                            .small_button("↻")
+                            .on_hover_text("Segarkan daftar chat")
+                            .clicked()
+                        {
+                            if let Some(acc_id) = self.selected_account_id.clone() {
+                                let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
+                                    account_id: acc_id,
+                                });
+                            }
+                        }
+                    });
+
+                    // Dedicated 46px Diarsipkan row (Screen 3/4 -> opens Screen 7)
+                    if archived_chats > 0 {
+                        ui.add_space(4.0);
+                        let (ar, aresp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 42.0),
+                            egui::Sense::click(),
+                        );
+                        if aresp.hovered() {
+                            ui.painter().rect_filled(
+                                ar,
+                                8.0,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                            );
+                        }
+                        ui.painter().text(
+                            egui::pos2(ar.left() + 18.0, ar.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            "🗄",
+                            egui::FontId::proportional(15.0),
+                            ACCENT_GREEN,
+                        );
+                        ui.painter().text(
+                            egui::pos2(ar.left() + 42.0, ar.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Diarsipkan",
+                            egui::FontId::proportional(14.5),
+                            TEXT_PRIMARY,
+                        );
+                        ui.painter().text(
+                            egui::pos2(ar.right() - 14.0, ar.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            archived_chats.to_string(),
+                            egui::FontId::proportional(12.5),
+                            ACCENT_GREEN,
+                        );
+                        if aresp.clicked() {
+                            self.nav_tab = NavTab::Archived;
+                        }
+                        let (d, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 1.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(d, 0.0, BORDER_DIVIDER_SOFT);
+                    }
+                }
+
+                ui.add_space(4.0);
 
                 // Virtualized Chat Cards (`show_rows`) — zero scroll stutter!
                 let q_lower = self.search_query.trim().to_ascii_lowercase();
@@ -1067,12 +1395,18 @@ impl WahaDeskApp {
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| {
-                        let matches_tab = match self.chat_filter {
-                            ChatFilter::All => !c.is_archived && !c.is_channel,
-                            ChatFilter::Unread => !c.is_archived && c.unread_count > 0,
-                            ChatFilter::Groups => !c.is_archived && c.chat_id.ends_with("@g.us"),
-                            ChatFilter::Channels => c.is_channel || c.chat_id.ends_with("@newsletter"),
-                            ChatFilter::Archived => c.is_archived,
+                        let matches_tab = match self.nav_tab {
+                            NavTab::Archived => c.is_archived,
+                            NavTab::Channels => c.is_channel || c.chat_id.ends_with("@newsletter"),
+                            NavTab::Communities => !c.is_archived && c.chat_id.ends_with("@g.us"),
+                            _ => match self.chat_filter {
+                                ChatFilter::All => !c.is_archived && !c.is_channel,
+                                ChatFilter::Unread => !c.is_archived && c.unread_count > 0,
+                                ChatFilter::Favorites => {
+                                    !c.is_archived && self.favorite_chats.contains(&c.chat_id)
+                                }
+                                ChatFilter::Groups => !c.is_archived && c.chat_id.ends_with("@g.us"),
+                            },
                         };
                         if !matches_tab {
                             return false;
@@ -1451,30 +1785,116 @@ impl WahaDeskApp {
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| chat_id.clone());
 
-                // Header
+                // Chat Header (64px, #161717, bottom 1px rgba(255,255,255,0.10)) — FigCraft 1:1
                 egui::Frame::new()
-                    .fill(BG_HEADER)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .fill(BG_SURFACE)
+                    .inner_margin(egui::Margin::symmetric(18, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.set_min_height(44.0);
                         ui.horizontal(|ui| {
-                            draw_avatar_or_photo(ui, &chat_title, 19.0, self.avatar_textures.get(&chat_id));
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&chat_title)
-                                        .size(15.5)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.label(
-                                    egui::RichText::new(&chat_id)
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                            });
+                            let header_left = ui
+                                .horizontal(|ui| {
+                                    draw_avatar_or_photo(
+                                        ui,
+                                        &chat_title,
+                                        20.0,
+                                        self.avatar_textures.get(&chat_id),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&chat_title)
+                                                .size(15.5)
+                                                .strong()
+                                                .color(TEXT_BRIGHT),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("Klik untuk info grup / kontak")
+                                                .size(11.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if header_left.clicked() {
+                                self.right_drawer = if self.right_drawer == RightDrawerMode::GroupInfo {
+                                    RightDrawerMode::None
+                                } else {
+                                    RightDrawerMode::GroupInfo
+                                };
+                            }
+
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Segarkan Pesan").clicked() {
+                                // ⋮ More Menu (Screen 12: Menu Opsi Chat)
+                                let more_btn = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new("⋮").size(18.0).color(TEXT_BRIGHT),
+                                    )
+                                    .frame(false),
+                                );
+                                let more_anchor = more_btn.rect.right_bottom();
+                                if more_btn.on_hover_text("Menu opsi chat").clicked() {
+                                    self.chat_options_anchor = more_anchor;
+                                    self.chat_options_open = !self.chat_options_open;
+                                }
+                                ui.add_space(10.0);
+
+                                // 🔍 Search Messages (Screen 10 & 11)
+                                let search_active =
+                                    self.right_drawer == RightDrawerMode::SearchMessages;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("🔍").size(15.0).color(
+                                                if search_active {
+                                                    ACCENT_GREEN
+                                                } else {
+                                                    TEXT_BRIGHT
+                                                },
+                                            ),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Cari pesan & kalender")
+                                    .clicked()
+                                {
+                                    self.right_drawer = if search_active {
+                                        RightDrawerMode::None
+                                    } else {
+                                        RightDrawerMode::SearchMessages
+                                    };
+                                }
+                                ui.add_space(10.0);
+
+                                // 🖼 Media Hub quick button (Screens 14, 15, 16)
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("🖼").size(15.0).color(ICON_MUTED),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Media, dokumen & tautan")
+                                    .clicked()
+                                {
+                                    self.media_hub_tab = MediaHubTab::Media;
+                                    self.media_hub_open = true;
+                                }
+                                ui.add_space(10.0);
+
+                                // ↻ Refresh messages
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("↻").size(15.0).color(ICON_MUTED),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Segarkan pesan")
+                                    .clicked()
+                                {
                                     if let Some(acc_id) = self.selected_account_id.clone() {
                                         let _ = self.worker.cmd_tx.send(AppCommand::SelectChat {
                                             account_id: acc_id,
@@ -1485,6 +1905,11 @@ impl WahaDeskApp {
                             });
                         });
                     });
+                let (hdr_div, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(hdr_div, 0.0, BORDER_SUBTLE);
 
                 // Messages Area (leaving space for optional Sticker Drawer + Composer Bar)
                 let drawer_h = if self.show_sticker_drawer { 220.0 } else { 0.0 };
