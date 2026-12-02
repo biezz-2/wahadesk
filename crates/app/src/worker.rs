@@ -1,8 +1,10 @@
+use crate::embedded_engine::{EmbeddedEngine, EMBEDDED_ACCOUNT_ID, EMBEDDED_INSTANCE_ID};
 use chrono::Utc;
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 use wahadesk_core::{
@@ -60,6 +62,10 @@ pub enum AppCommand {
         account_id: String,
         chat_id: String,
     },
+    StartNewChat {
+        account_id: String,
+        phone_or_jid: String,
+    },
     SendMessage {
         account_id: String,
         chat_id: String,
@@ -86,6 +92,7 @@ pub enum AppEvent {
         instances: Vec<WahaInstance>,
         accounts: Vec<Account>,
         retention_days: i64,
+        auto_select_account: Option<String>,
     },
     ConnectionTested(ConnectionTestResult),
     InstanceSaved(WahaInstance),
@@ -98,6 +105,7 @@ pub enum AppEvent {
         session_name: String,
         qr_raw: String,
     },
+    QrCleared,
     ChatsLoaded {
         account_id: String,
         chats: Vec<Chat>,
@@ -177,6 +185,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                 ctx.request_repaint();
             };
 
+            let data_dir = db_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+
             let storage = match Storage::open(&db_path).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -187,6 +200,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
 
             let keyring = KeyringStore::new();
             let mut rate_limiter = OutboundRateLimiter::default();
+            let mut embedded_engine: Option<EmbeddedEngine> = None;
+            let mut embedded_api_key: Option<String> = None;
+
             let (ws_in_tx, mut ws_in_rx) =
                 tokio_mpsc::channel::<(String, WsClientEvent)>(1_000);
             let mut active_ws: HashMap<String, ActiveWs> = HashMap::new();
@@ -212,13 +228,19 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     state: WsConnectionState::Connected,
                                 });
 
-                                // Automatic backfill from sync_cursors after reconnect (FR-009)
                                 if needs_backfill {
                                     if let (Some(acc_id), Some(chat_id)) =
                                         (active_account_id.clone(), active_chat_id.clone())
                                     {
-                                        backfill_chat(&storage, &keyring, &acc_id, &chat_id, &emit)
-                                            .await;
+                                        backfill_chat(
+                                            &storage,
+                                            &keyring,
+                                            embedded_api_key.as_deref(),
+                                            &acc_id,
+                                            &chat_id,
+                                            &emit,
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -242,7 +264,69 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 emit(AppEvent::Error(format!("WebSocket terputus: {reason}")));
                             }
                             WsClientEvent::WahaEvent(env) => {
+                                let ev_kind = env.event.clone();
+                                let new_status = env
+                                    .payload
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
+                                let session_name = env
+                                    .session
+                                    .clone()
+                                    .unwrap_or_else(|| "default".to_string());
+
                                 handle_waha_ws_event(&storage, &inst_id, env, &emit).await;
+
+                                // Auto-fetch visual QR when engine enters SCAN_QR_CODE
+                                if ev_kind == "session.status" {
+                                    match new_status.as_deref() {
+                                        Some("SCAN_QR_CODE") => {
+                                            if let Ok(client) = build_client_for_instance(
+                                                &storage,
+                                                &keyring,
+                                                embedded_api_key.as_deref(),
+                                                &inst_id,
+                                            )
+                                            .await
+                                            {
+                                                if let Ok(qr_raw) = client.get_qr(&session_name).await {
+                                                    emit(AppEvent::QrLoaded {
+                                                        session_name,
+                                                        qr_raw,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        Some("WORKING") => {
+                                            emit(AppEvent::QrCleared);
+                                            let acc_id = format!("{inst_id}:{session_name}");
+                                            if let Ok(client) = build_client_for_instance(
+                                                &storage,
+                                                &keyring,
+                                                embedded_api_key.as_deref(),
+                                                &inst_id,
+                                            )
+                                            .await
+                                            {
+                                                if let Ok(chats) =
+                                                    client.list_chats(&acc_id, &session_name, 50, 0).await
+                                                {
+                                                    for c in &chats {
+                                                        let _ = storage.upsert_chat(c).await;
+                                                    }
+                                                    if let Ok(updated) = storage.list_chats(&acc_id, 50, 0).await {
+                                                        emit(AppEvent::ChatsLoaded {
+                                                            account_id: acc_id,
+                                                            chats: updated,
+                                                            from_cache: false,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                         }
                     }
@@ -258,12 +342,126 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     .unwrap_or(DEFAULT_RETENTION_DAYS);
                                 let _ = storage.prune_older_than(retention_days).await;
 
+                                // Start embedded WhatsApp engine automatically
+                                if embedded_engine.is_none() {
+                                    match EmbeddedEngine::start(&data_dir) {
+                                        Ok(eng) => {
+                                            let base_url = eng.base_url.clone();
+                                            let api_key = eng.api_key.clone();
+                                            embedded_api_key = Some(api_key.clone());
+                                            embedded_engine = Some(eng);
+
+                                            let inst = WahaInstance {
+                                                id: EMBEDDED_INSTANCE_ID.into(),
+                                                name: "WhatsApp Lokal (Tertanam)".into(),
+                                                base_url: base_url.clone(),
+                                                kind: ConnectionKind::Local,
+                                                keyring_entry: "embedded:ephemeral".into(),
+                                                custom_ca_pem_path: None,
+                                                active: true,
+                                                created_at: Utc::now(),
+                                            };
+                                            let _ = storage.upsert_instance(&inst).await;
+
+                                            // Wait briefly for embedded HTTP server to come up
+                                            if let Ok(client) = WahaClient::new(
+                                                &base_url,
+                                                ConnectionKind::Local,
+                                                api_key.clone(),
+                                                None,
+                                            ) {
+                                                let mut sessions = Vec::new();
+                                                for _ in 0..25 {
+                                                    if let Ok(s) = client.list_sessions(true).await {
+                                                        sessions = s;
+                                                        break;
+                                                    }
+                                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                                }
+
+                                                for s in &sessions {
+                                                    let acc = Account {
+                                                        id: EMBEDDED_ACCOUNT_ID.into(),
+                                                        instance_id: EMBEDDED_INSTANCE_ID.into(),
+                                                        session_name: s.name.clone(),
+                                                        me_id: s.me_id.clone(),
+                                                        display_name: s
+                                                            .me_push_name
+                                                            .clone()
+                                                            .or_else(|| Some("WhatsApp Lokal".into())),
+                                                        status: s.status.clone(),
+                                                        engine_name: s.engine_name.clone(),
+                                                        read_only: false,
+                                                        updated_at: Utc::now(),
+                                                    };
+                                                    let _ = storage.upsert_account(&acc).await;
+                                                }
+
+                                                // Start WebSocket immediately so QR & messages stream live
+                                                if let Ok(active) = start_ws_for_instance(
+                                                    &storage,
+                                                    &keyring,
+                                                    embedded_api_key.as_deref(),
+                                                    EMBEDDED_INSTANCE_ID,
+                                                    WsAuthMode::Header,
+                                                    ws_in_tx.clone(),
+                                                )
+                                                .await
+                                                {
+                                                    active_ws.insert(EMBEDDED_INSTANCE_ID.into(), active);
+                                                }
+
+                                                // Try fetching initial QR if already ready
+                                                for _ in 0..10 {
+                                                    if let Ok(qr_raw) = client.get_qr("default").await {
+                                                        emit(AppEvent::QrLoaded {
+                                                            session_name: "default".into(),
+                                                            qr_raw,
+                                                        });
+                                                        break;
+                                                    }
+                                                    if let Ok(s) = client.list_sessions(true).await {
+                                                        if s.first().map(|x| x.status.as_str()) == Some("WORKING") {
+                                                            emit(AppEvent::QrCleared);
+                                                            break;
+                                                        }
+                                                    }
+                                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            emit(AppEvent::StatusNotice(format!(
+                                                "Engine tertanam tidak aktif ({e}). Kamu tetap bisa menggunakan WAHA Remote di menu Pengaturan."
+                                            )));
+                                        }
+                                    }
+                                }
+
                                 let instances = storage.list_instances().await.unwrap_or_default();
                                 let accounts = storage.list_accounts().await.unwrap_or_default();
+                                let auto_select = accounts
+                                    .iter()
+                                    .find(|a| a.id == EMBEDDED_ACCOUNT_ID)
+                                    .or_else(|| accounts.first())
+                                    .map(|a| a.id.clone());
+
+                                if let Some(ref acc_id) = auto_select {
+                                    active_account_id = Some(acc_id.clone());
+                                    if let Ok(cached_chats) = storage.list_chats(acc_id, 50, 0).await {
+                                        emit(AppEvent::ChatsLoaded {
+                                            account_id: acc_id.clone(),
+                                            chats: cached_chats,
+                                            from_cache: true,
+                                        });
+                                    }
+                                }
+
                                 emit(AppEvent::LoadedState {
                                     instances,
                                     accounts,
                                     retention_days,
+                                    auto_select_account: auto_select,
                                 });
                             }
                             AppCommand::TestConnection {
@@ -344,6 +542,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             instances,
                                             accounts,
                                             retention_days: DEFAULT_RETENTION_DAYS,
+                                            auto_select_account: None,
                                         });
                                     }
                                     Err(e) => emit(AppEvent::Error(e.to_string())),
@@ -353,7 +552,16 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 if let Some(old) = active_ws.remove(&instance_id) {
                                     old.abort();
                                 }
-                                match start_ws_for_instance(&storage, &keyring, &instance_id, auth_mode, ws_in_tx.clone()).await {
+                                match start_ws_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &instance_id,
+                                    auth_mode,
+                                    ws_in_tx.clone(),
+                                )
+                                .await
+                                {
                                     Ok(active) => {
                                         active_ws.insert(instance_id, active);
                                     }
@@ -373,7 +581,14 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 instance_id,
                                 include_stopped,
                             } => {
-                                let client = match build_client_for_instance(&storage, &keyring, &instance_id).await {
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &instance_id,
+                                )
+                                .await
+                                {
                                     Ok(c) => c,
                                     Err(e) => {
                                         emit(AppEvent::Error(e));
@@ -412,7 +627,14 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 instance_id,
                                 session_name,
                             } => {
-                                let client = match build_client_for_instance(&storage, &keyring, &instance_id).await {
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &instance_id,
+                                )
+                                .await
+                                {
                                     Ok(c) => c,
                                     Err(e) => {
                                         emit(AppEvent::Error(e));
@@ -444,6 +666,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         if let Ok(active) = start_ws_for_instance(
                                             &storage,
                                             &keyring,
+                                            embedded_api_key.as_deref(),
                                             &acc.instance_id,
                                             WsAuthMode::Header,
                                             ws_in_tx.clone(),
@@ -454,9 +677,25 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         }
                                     }
 
-                                    if let Ok(client) =
-                                        build_client_for_instance(&storage, &keyring, &acc.instance_id).await
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
                                     {
+                                        if acc.status == "SCAN_QR_CODE" {
+                                            if let Ok(qr_raw) = client.get_qr(&acc.session_name).await {
+                                                emit(AppEvent::QrLoaded {
+                                                    session_name: acc.session_name.clone(),
+                                                    qr_raw,
+                                                });
+                                            }
+                                        } else {
+                                            emit(AppEvent::QrCleared);
+                                        }
+
                                         if let Ok(remote_chats) =
                                             client.list_chats(&acc.id, &acc.session_name, 50, 0).await
                                         {
@@ -490,7 +729,54 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     });
                                 }
 
-                                backfill_chat(&storage, &keyring, &account_id, &chat_id, &emit).await;
+                                backfill_chat(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &account_id,
+                                    &chat_id,
+                                    &emit,
+                                )
+                                .await;
+                            }
+                            AppCommand::StartNewChat {
+                                account_id,
+                                phone_or_jid,
+                            } => {
+                                let normalized = normalize_chat_id(&phone_or_jid);
+                                if normalized.is_empty() {
+                                    emit(AppEvent::Error("Nomor WhatsApp tidak valid".into()));
+                                    continue;
+                                }
+                                let chat = Chat {
+                                    account_id: account_id.clone(),
+                                    chat_id: normalized.clone(),
+                                    name: phone_or_jid.trim().to_string(),
+                                    unread_count: 0,
+                                    last_message_ts: Some(Utc::now().timestamp()),
+                                    last_message_preview: None,
+                                    picture_ref: None,
+                                };
+                                let _ = storage.upsert_chat(&chat).await;
+                                if let Ok(updated) = storage.list_chats(&account_id, 50, 0).await {
+                                    emit(AppEvent::ChatsLoaded {
+                                        account_id: account_id.clone(),
+                                        chats: updated,
+                                        from_cache: false,
+                                    });
+                                }
+                                active_account_id = Some(account_id.clone());
+                                active_chat_id = Some(normalized.clone());
+                                let msgs = storage
+                                    .list_messages(&account_id, &normalized, 50, 0)
+                                    .await
+                                    .unwrap_or_default();
+                                emit(AppEvent::MessagesLoaded {
+                                    account_id,
+                                    chat_id: normalized,
+                                    messages: msgs,
+                                    from_cache: true,
+                                });
                             }
                             AppCommand::SendMessage {
                                 account_id,
@@ -511,7 +797,14 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     });
                                     continue;
                                 };
-                                let client = match build_client_for_instance(&storage, &keyring, &acc.instance_id).await {
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
                                     Ok(c) => c,
                                     Err(e) => {
                                         emit(AppEvent::SendResult {
@@ -589,7 +882,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     Ok(()) => {
                                         emit(AppEvent::AccountWiped {
                                             account_id,
-                                            guidance: "Cache pesan dan metadata akun lokal telah dihapus. Cabut juga API key sesi di Dashboard WAHA dan putuskan perangkat tertaut dari ponsel bila diperlukan.".into(),
+                                            guidance: "Cache pesan dan metadata akun lokal telah dihapus. Cabut juga perangkat tertaut di WhatsApp ponsel bila diperlukan.".into(),
                                         });
                                         let instances = storage.list_instances().await.unwrap_or_default();
                                         let accounts = storage.list_accounts().await.unwrap_or_default();
@@ -597,6 +890,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             instances,
                                             accounts,
                                             retention_days: DEFAULT_RETENTION_DAYS,
+                                            auto_select_account: None,
                                         });
                                     }
                                     Err(e) => emit(AppEvent::Error(e.to_string())),
@@ -606,16 +900,21 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 if let Some(old) = active_ws.remove(&instance_id) {
                                     old.abort();
                                 }
-                                if let Ok(instances) = storage.list_instances().await {
+                                if instance_id == EMBEDDED_INSTANCE_ID {
+                                    embedded_engine.take();
+                                    embedded_api_key = None;
+                                    let _ = std::fs::remove_dir_all(data_dir.join("engine"));
+                                } else if let Ok(instances) = storage.list_instances().await {
                                     if let Some(inst) = instances.into_iter().find(|i| i.id == instance_id) {
                                         let _ = keyring.delete_secret(&inst.keyring_entry);
                                     }
                                 }
                                 match storage.delete_instance(&instance_id).await {
                                     Ok(()) => {
+                                        emit(AppEvent::QrCleared);
                                         emit(AppEvent::InstanceWiped {
                                             instance_id,
-                                            guidance: "Instance, seluruh cache lokal, koneksi WebSocket, dan secret di OS Keyring telah dihapus. Jangan lupa mencabut API key di server WAHA (FR-017).".into(),
+                                            guidance: "Instance, seluruh cache lokal, sesi lokal, dan secret di OS Keyring telah dihapus (FR-017).".into(),
                                         });
                                         let instances = storage.list_instances().await.unwrap_or_default();
                                         let accounts = storage.list_accounts().await.unwrap_or_default();
@@ -623,6 +922,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             instances,
                                             accounts,
                                             retention_days: DEFAULT_RETENTION_DAYS,
+                                            auto_select_account: None,
                                         });
                                     }
                                     Err(e) => emit(AppEvent::Error(e.to_string())),
@@ -653,9 +953,23 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
     WorkerHandle { cmd_tx, evt_rx }
 }
 
+fn normalize_chat_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('@') {
+        return trimmed.to_string();
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        String::new()
+    } else {
+        format!("{digits}@s.whatsapp.net")
+    }
+}
+
 async fn start_ws_for_instance(
     storage: &Storage,
     keyring: &KeyringStore,
+    embedded_api_key: Option<&str>,
     instance_id: &str,
     auth_mode: WsAuthMode,
     ws_in_tx: tokio_mpsc::Sender<(String, WsClientEvent)>,
@@ -665,9 +979,16 @@ async fn start_ws_for_instance(
         .into_iter()
         .find(|i| i.id == instance_id)
         .ok_or_else(|| "Instance WAHA tidak ditemukan".to_string())?;
-    let api_key = keyring
-        .load_secret(&inst.keyring_entry)
-        .map_err(|e| e.to_string())?;
+
+    let api_key = if instance_id == EMBEDDED_INSTANCE_ID {
+        embedded_api_key
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Engine lokal tertanam belum aktif".to_string())?
+    } else {
+        keyring
+            .load_secret(&inst.keyring_entry)
+            .map_err(|e| e.to_string())?
+    };
 
     let (mut rx, listener_handle) = spawn_ws_listener(WsConfig {
         base_url: inst.base_url,
@@ -705,7 +1026,6 @@ async fn handle_waha_ws_event<F>(
     let account_id = format!("{instance_id}:{session}");
     let now_ts = Utc::now().timestamp();
 
-    // Idempotent dedupe via seen_events (FR-009)
     let is_new = storage
         .record_seen_event(&account_id, &env.dedupe_event_id(), now_ts)
         .await
@@ -794,6 +1114,7 @@ async fn handle_waha_ws_event<F>(
 async fn backfill_chat<F>(
     storage: &Storage,
     keyring: &KeyringStore,
+    embedded_api_key: Option<&str>,
     account_id: &str,
     chat_id: &str,
     emit: &F,
@@ -803,7 +1124,9 @@ async fn backfill_chat<F>(
     let Some(acc) = find_account(storage, account_id).await else {
         return;
     };
-    let Ok(client) = build_client_for_instance(storage, keyring, &acc.instance_id).await else {
+    let Ok(client) =
+        build_client_for_instance(storage, keyring, embedded_api_key, &acc.instance_id).await
+    else {
         return;
     };
     let since_ts = storage
@@ -852,6 +1175,7 @@ async fn find_account(storage: &Storage, account_id: &str) -> Option<Account> {
 async fn build_client_for_instance(
     storage: &Storage,
     keyring: &KeyringStore,
+    embedded_api_key: Option<&str>,
     instance_id: &str,
 ) -> Result<WahaClient, String> {
     let instances = storage.list_instances().await.map_err(|e| e.to_string())?;
@@ -859,9 +1183,15 @@ async fn build_client_for_instance(
         .into_iter()
         .find(|i| i.id == instance_id)
         .ok_or_else(|| "Instance WAHA tidak ditemukan".to_string())?;
-    let api_key = keyring
-        .load_secret(&inst.keyring_entry)
-        .map_err(|e| e.to_string())?;
+    let api_key = if instance_id == EMBEDDED_INSTANCE_ID {
+        embedded_api_key
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Engine lokal tertanam belum aktif".to_string())?
+    } else {
+        keyring
+            .load_secret(&inst.keyring_entry)
+            .map_err(|e| e.to_string())?
+    };
     let ca_path = inst.custom_ca_pem_path.as_deref().map(PathBuf::from);
     WahaClient::new(&inst.base_url, inst.kind, api_key, ca_path.as_deref())
         .map_err(|e| e.to_string())

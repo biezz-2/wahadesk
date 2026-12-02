@@ -1,7 +1,9 @@
+mod embedded_engine;
 mod worker;
 
 use directories::ProjectDirs;
 use eframe::egui;
+use qrcode::{Color as QrColor, QrCode};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use wahadesk_core::{
@@ -23,14 +25,14 @@ fn main() -> eframe::Result<()> {
     let db_path = default_db_path();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 740.0])
-            .with_min_inner_size([820.0, 520.0])
-            .with_title("WahaDesk v0.2"),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([840.0, 540.0])
+            .with_title("WahaDesk"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "WahaDesk v0.2",
+        "WahaDesk",
         options,
         Box::new(move |cc| Ok(Box::new(WahaDeskApp::new(cc.egui_ctx.clone(), db_path)))),
     )
@@ -44,11 +46,39 @@ fn default_db_path() -> PathBuf {
     }
 }
 
+/// Renders a QR payload strictly in-memory into an egui texture (FR-005).
+fn build_qr_texture(ctx: &egui::Context, qr_raw: &str) -> Option<egui::TextureHandle> {
+    let code = QrCode::new(qr_raw.as_bytes()).ok()?;
+    let width = code.width();
+    let quiet = 4usize;
+    let scale = 6usize;
+    let total = (width + quiet * 2) * scale;
+
+    let mut pixels = vec![egui::Color32::WHITE; total * total];
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == QrColor::Dark {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = (x + quiet) * scale + dx;
+                        let py = (y + quiet) * scale + dy;
+                        pixels[py * total + px] = egui::Color32::BLACK;
+                    }
+                }
+            }
+        }
+    }
+
+    let image = egui::ColorImage {
+        size: [total, total],
+        pixels,
+    };
+    Some(ctx.load_texture("wahadesk_qr_visual", image, egui::TextureOptions::NEAREST))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveModal {
     None,
-    AddInstance,
-    LocalWizard,
     Settings,
     ConfirmWipeAll,
 }
@@ -63,14 +93,18 @@ struct WahaDeskApp {
     chats: Vec<Chat>,
     selected_chat_id: Option<String>,
     messages: Vec<Message>,
+    new_chat_phone: String,
     search_query: String,
     search_results: Vec<Message>,
     composer_text: String,
     sending_in_flight: bool,
     ambiguous_send_warning: bool,
-    qr_display: Option<(String, String)>,
 
-    // Add instance form state (API key cleared immediately after save)
+    // In-memory visual QR code (never written to disk or logs)
+    qr_session: Option<String>,
+    qr_texture: Option<egui::TextureHandle>,
+
+    // Remote WAHA form inside Settings (API key cleared immediately after save)
     form_name: String,
     form_url: String,
     form_kind: ConnectionKind,
@@ -101,15 +135,17 @@ impl WahaDeskApp {
             chats: Vec::new(),
             selected_chat_id: None,
             messages: Vec::new(),
+            new_chat_phone: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
             composer_text: String::new(),
             sending_in_flight: false,
             ambiguous_send_warning: false,
-            qr_display: None,
-            form_name: "WAHA Local".into(),
-            form_url: "http://127.0.0.1:3000".into(),
-            form_kind: ConnectionKind::Local,
+            qr_session: None,
+            qr_texture: None,
+            form_name: "WAHA Remote".into(),
+            form_url: "https://waha.example.com".into(),
+            form_kind: ConnectionKind::Remote,
             form_api_key: String::new(),
             form_ca_path: String::new(),
             last_test_result: None,
@@ -121,17 +157,21 @@ impl WahaDeskApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.worker.evt_rx.try_recv() {
             match ev {
                 AppEvent::LoadedState {
                     instances,
                     accounts,
                     retention_days,
+                    auto_select_account,
                 } => {
                     self.instances = instances;
                     self.accounts = accounts;
                     self.retention_days = retention_days;
+                    if self.selected_account_id.is_none() {
+                        self.selected_account_id = auto_select_account;
+                    }
                 }
                 AppEvent::ConnectionTested(res) => {
                     self.last_test_result = Some(res);
@@ -143,7 +183,6 @@ impl WahaDeskApp {
                         "Instance '{}' tersimpan. API key disimpan aman di OS Keyring.",
                         inst.name
                     ));
-                    self.modal = ActiveModal::None;
                     let _ = self.worker.cmd_tx.send(AppCommand::RefreshSessions {
                         instance_id: inst.id.clone(),
                         include_stopped: true,
@@ -161,7 +200,12 @@ impl WahaDeskApp {
                     session_name,
                     qr_raw,
                 } => {
-                    self.qr_display = Some((session_name, qr_raw));
+                    self.qr_session = Some(session_name);
+                    self.qr_texture = build_qr_texture(ctx, &qr_raw);
+                }
+                AppEvent::QrCleared => {
+                    self.qr_session = None;
+                    self.qr_texture = None;
                 }
                 AppEvent::ChatsLoaded {
                     account_id, chats, ..
@@ -176,9 +220,8 @@ impl WahaDeskApp {
                     messages,
                     ..
                 } => {
-                    if self.selected_account_id.as_deref() == Some(account_id.as_str())
-                        && self.selected_chat_id.as_deref() == Some(chat_id.as_str())
-                    {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                        self.selected_chat_id = Some(chat_id);
                         self.messages = messages;
                     }
                 }
@@ -188,7 +231,6 @@ impl WahaDeskApp {
                     message,
                 } => {
                     if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
-                        // Update chat list preview live
                         if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
                             chat.last_message_ts = Some(message.timestamp);
                             chat.last_message_preview = Some(message.body.clone());
@@ -212,7 +254,6 @@ impl WahaDeskApp {
                             );
                         }
 
-                        // Append or update open conversation live
                         if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
                             if let Some(existing) = self
                                 .messages
@@ -332,20 +373,14 @@ impl WahaDeskApp {
 impl eframe::App for WahaDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Event-driven updates only — no fixed-timer repaint while idle (NFR-02, fixes A10).
-        self.drain_events();
+        self.drain_events(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("WahaDesk v0.2");
+                ui.heading("WahaDesk");
                 ui.separator();
-                if ui.button("+ Tambah Instance").clicked() {
+                if ui.button("Pengaturan & Remote WAHA").clicked() {
                     self.last_test_result = None;
-                    self.modal = ActiveModal::AddInstance;
-                }
-                if ui.button("Wizard WAHA Local").clicked() {
-                    self.modal = ActiveModal::LocalWizard;
-                }
-                if ui.button("Pengaturan & Keamanan").clicked() {
                     let _ = self.worker.cmd_tx.send(AppCommand::LoadSecurityEvents);
                     self.modal = ActiveModal::Settings;
                 }
@@ -367,18 +402,18 @@ impl eframe::App for WahaDeskApp {
                             .unwrap_or(&WsConnectionState::Disconnected);
                         let (label, color) = match st {
                             WsConnectionState::Connected => (
-                                "WS: Terhubung".to_string(),
+                                format!("Realtime Aktif ({})", acc.status),
                                 egui::Color32::from_rgb(80, 200, 120),
                             ),
                             WsConnectionState::Reconnecting {
                                 attempt,
                                 backoff_secs,
                             } => (
-                                format!("WS: Reconnect #{attempt} ({backoff_secs}d)"),
+                                format!("Reconnect #{attempt} ({backoff_secs}d)"),
                                 egui::Color32::from_rgb(230, 180, 60),
                             ),
                             WsConnectionState::Disconnected => (
-                                "WS: Terputus".to_string(),
+                                format!("Offline ({})", acc.status),
                                 egui::Color32::from_rgb(150, 150, 150),
                             ),
                         };
@@ -412,55 +447,16 @@ impl eframe::App for WahaDeskApp {
 
         egui::SidePanel::left("accounts_and_chats")
             .resizable(true)
-            .default_width(290.0)
+            .default_width(300.0)
             .show(ctx, |ui| {
-                ui.strong("Instance & Akun (H1 Multi-Akun)");
-                if self.instances.is_empty() {
-                    ui.label("Belum ada instance. Klik '+ Tambah Instance' atau 'Wizard WAHA Local'.");
-                } else {
-                    for inst in self.instances.clone() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "[{}] {}",
-                                inst.kind.as_str().to_uppercase(),
-                                inst.name
-                            ));
-                            if ui.small_button("Segarkan").clicked() {
-                                let _ = self.worker.cmd_tx.send(AppCommand::RefreshSessions {
-                                    instance_id: inst.id.clone(),
-                                    include_stopped: true,
-                                });
-                            }
-                            let is_connected = matches!(
-                                self.ws_states.get(&inst.id),
-                                Some(WsConnectionState::Connected)
-                            );
-                            if is_connected {
-                                if ui.small_button("Putus WS").clicked() {
-                                    let _ =
-                                        self.worker.cmd_tx.send(AppCommand::DisconnectWebSocket {
-                                            instance_id: inst.id.clone(),
-                                        });
-                                }
-                            } else if ui.small_button("WS").clicked() {
-                                let _ = self.worker.cmd_tx.send(AppCommand::ConnectWebSocket {
-                                    instance_id: inst.id.clone(),
-                                    auth_mode: self.ws_auth_mode,
-                                });
-                            }
-                        });
-                    }
-                }
-
-                ui.add_space(6.0);
+                ui.strong("Akun WhatsApp");
                 for acc in self.accounts.clone() {
                     let selected = self.selected_account_id.as_deref() == Some(acc.id.as_str());
                     let label = format!(
-                        "{} ({}) [{}]",
+                        "{} [{}]",
                         acc.display_name
                             .as_deref()
                             .unwrap_or(&acc.session_name),
-                        acc.engine_name.as_deref().unwrap_or("?"),
                         acc.status
                     );
                     ui.horizontal(|ui| {
@@ -468,7 +464,6 @@ impl eframe::App for WahaDeskApp {
                             self.selected_account_id = Some(acc.id.clone());
                             self.selected_chat_id = None;
                             self.messages.clear();
-                            self.qr_display = None;
                             let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
                                 account_id: acc.id.clone(),
                             });
@@ -483,9 +478,36 @@ impl eframe::App for WahaDeskApp {
                 }
 
                 ui.add_space(8.0);
-                ui.strong("Daftar Chat (maks 50/halaman)");
+                ui.strong("Mulai Chat Baru");
                 ui.horizontal(|ui| {
-                    let resp = ui.text_edit_singleline(&mut self.search_query);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_chat_phone)
+                            .hint_text("62812xxxx...")
+                            .desired_width(180.0),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (enter || ui.small_button("+ Chat").clicked())
+                        && !self.new_chat_phone.trim().is_empty()
+                    {
+                        if let Some(acc_id) = self.selected_account_id.clone() {
+                            let phone = self.new_chat_phone.clone();
+                            self.new_chat_phone.clear();
+                            let _ = self.worker.cmd_tx.send(AppCommand::StartNewChat {
+                                account_id: acc_id,
+                                phone_or_jid: phone,
+                            });
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.strong("Daftar Chat");
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("Cari pesan lokal...")
+                            .desired_width(180.0),
+                    );
                     if resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         && !self.search_query.trim().is_empty()
@@ -530,14 +552,28 @@ impl eframe::App for WahaDeskApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some((sess, qr_raw)) = self.qr_display.clone() {
-                ui.group(|ui| {
-                    ui.strong(format!("Pairing QR untuk sesi '{sess}' (hanya di memori, FR-005)"));
-                    ui.monospace(qr_raw);
-                    if ui.button("Tutup QR").clicked() {
-                        self.qr_display = None;
+            // Show scannable visual QR code prominently when pairing is required
+            if let Some(tex) = self.qr_texture.clone() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.heading("Tautkan WhatsApp dengan Kode QR");
+                    ui.add_space(8.0);
+                    ui.label("1. Buka WhatsApp di ponsel Anda");
+                    ui.label("2. Ketuk Menu / Pengaturan > Perangkat Tertaut > Tautkan Perangkat");
+                    ui.label("3. Arahkan kamera ke kode QR di bawah ini:");
+                    ui.add_space(12.0);
+                    ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(280.0, 280.0)));
+                    ui.add_space(10.0);
+                    if ui.button("Muat Ulang QR").clicked() {
+                        if let Some(acc) = self.current_account().cloned() {
+                            let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
+                                instance_id: acc.instance_id,
+                                session_name: acc.session_name,
+                            });
+                        }
                     }
                 });
+                return;
             }
 
             if !self.search_results.is_empty() {
@@ -559,7 +595,7 @@ impl eframe::App for WahaDeskApp {
 
             let Some(chat_id) = self.selected_chat_id.clone() else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Pilih akun dan chat di panel kiri untuk melihat percakapan.");
+                    ui.label("Pilih chat di panel kiri atau ketik nomor di 'Mulai Chat Baru'.");
                 });
                 return;
             };
@@ -584,7 +620,6 @@ impl eframe::App for WahaDeskApp {
                         if msg.is_edited {
                             text.push_str(" (diedit)");
                         }
-                        // Plain-text rendering guarantees XSS payloads like <script> stay literal.
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(format!("{prefix}:"));
                             ui.label(text);
@@ -634,14 +669,16 @@ impl WahaDeskApp {
     fn render_modals(&mut self, ctx: &egui::Context) {
         match self.modal {
             ActiveModal::None => {}
-            ActiveModal::AddInstance => {
-                egui::Window::new("Tambah Instance WAHA (FR-001 / FR-002)")
+            ActiveModal::Settings => {
+                egui::Window::new("Pengaturan, Remote WAHA & Keamanan")
                     .collapsible(false)
+                    .default_width(540.0)
                     .show(ctx, |ui| {
+                        ui.strong("Tambah Instance WAHA Remote / Lokal Eksternal");
                         ui.horizontal(|ui| {
                             ui.label("Mode:");
-                            ui.radio_value(&mut self.form_kind, ConnectionKind::Local, "Local (Loopback)");
                             ui.radio_value(&mut self.form_kind, ConnectionKind::Remote, "Remote (HTTPS)");
+                            ui.radio_value(&mut self.form_kind, ConnectionKind::Local, "Local (Loopback)");
                         });
                         ui.horizontal(|ui| {
                             ui.label("Nama:");
@@ -661,11 +698,9 @@ impl WahaDeskApp {
                                 ui.text_edit_singleline(&mut self.form_ca_path);
                             });
                         }
-
                         if let Some(ref res) = self.last_test_result {
                             ui.label(format!("Hasil uji: {}", res.label()));
                         }
-
                         ui.horizontal(|ui| {
                             if ui.button("Uji Koneksi").clicked() {
                                 let _ = self.worker.cmd_tx.send(AppCommand::TestConnection {
@@ -675,7 +710,7 @@ impl WahaDeskApp {
                                     custom_ca_pem_path: Some(self.form_ca_path.clone()),
                                 });
                             }
-                            if ui.button("Simpan ke Keyring").clicked() {
+                            if ui.button("Simpan Instance ke Keyring").clicked() {
                                 let _ = self.worker.cmd_tx.send(AppCommand::SaveInstance {
                                     name: self.form_name.clone(),
                                     base_url: self.form_url.clone(),
@@ -684,35 +719,52 @@ impl WahaDeskApp {
                                     custom_ca_pem_path: Some(self.form_ca_path.clone()),
                                 });
                             }
-                            if ui.button("Batal").clicked() {
-                                self.form_api_key.clear();
-                                self.modal = ActiveModal::None;
-                            }
                         });
-                    });
-            }
-            ActiveModal::LocalWizard => {
-                egui::Window::new("Wizard Onboarding WAHA Local (FR-019)")
-                    .collapsible(false)
-                    .show(ctx, |ui| {
-                        ui.label("1. Salin deploy/local/.env.example menjadi deploy/local/.env dan isi WAHA_API_KEY (sha512:...) serta password Dashboard & Swagger.");
-                        ui.label("2. Jalankan WAHA 2026.10.1 yang terikat ke 127.0.0.1:");
-                        ui.monospace("cd deploy/local && docker compose up -d");
-                        ui.label("3. Gunakan http://127.0.0.1:3000 (jangan pakai 'localhost') pada formulir Tambah Instance.");
-                        if ui.button("Tutup").clicked() {
-                            self.modal = ActiveModal::None;
+
+                        ui.add_space(10.0);
+                        ui.strong("Instance Terdaftar");
+                        for inst in self.instances.clone() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "[{}] {} ({})",
+                                    inst.kind.as_str().to_uppercase(),
+                                    inst.name,
+                                    inst.base_url
+                                ));
+                                if ui.small_button("Segarkan").clicked() {
+                                    let _ = self.worker.cmd_tx.send(AppCommand::RefreshSessions {
+                                        instance_id: inst.id.clone(),
+                                        include_stopped: true,
+                                    });
+                                }
+                                let is_connected = matches!(
+                                    self.ws_states.get(&inst.id),
+                                    Some(WsConnectionState::Connected)
+                                );
+                                if is_connected {
+                                    if ui.small_button("Putus WS").clicked() {
+                                        let _ = self.worker.cmd_tx.send(
+                                            AppCommand::DisconnectWebSocket {
+                                                instance_id: inst.id.clone(),
+                                            },
+                                        );
+                                    }
+                                } else if ui.small_button("Sambung WS").clicked() {
+                                    let _ = self.worker.cmd_tx.send(AppCommand::ConnectWebSocket {
+                                        instance_id: inst.id.clone(),
+                                        auth_mode: self.ws_auth_mode,
+                                    });
+                                }
+                            });
                         }
-                    });
-            }
-            ActiveModal::Settings => {
-                egui::Window::new("Pengaturan, Privasi & Log Keamanan")
-                    .collapsible(false)
-                    .show(ctx, |ui| {
-                        ui.label("Catatan Privasi (ADR-05): Cache SQLite lokal tidak dienkripsi di tingkat aplikasi; keamanan disk mengandalkan enkripsi disk OS.");
+
+                        ui.add_space(10.0);
+                        ui.strong("Privasi & Retensi Cache");
+                        ui.label("Cache SQLite lokal mengandalkan enkripsi disk OS (ADR-05).");
                         ui.horizontal(|ui| {
-                            ui.label("Autentikasi WebSocket (S3):");
-                            ui.radio_value(&mut self.ws_auth_mode, WsAuthMode::Header, "Header X-Api-Key (Disarankan)");
-                            ui.radio_value(&mut self.ws_auth_mode, WsAuthMode::QueryParam, "Query x-api-key (Fallback)");
+                            ui.label("Auth WebSocket:");
+                            ui.radio_value(&mut self.ws_auth_mode, WsAuthMode::Header, "Header X-Api-Key");
+                            ui.radio_value(&mut self.ws_auth_mode, WsAuthMode::QueryParam, "Query x-api-key");
                         });
                         ui.horizontal(|ui| {
                             ui.label("Retensi cache (hari):");
@@ -724,9 +776,10 @@ impl WahaDeskApp {
                                     .send(AppCommand::UpdateRetentionDays(self.retention_days));
                             }
                         });
-                        ui.add_space(6.0);
+
+                        ui.add_space(8.0);
                         ui.strong("Log Kejadian Keamanan Tersanitasi (FR-018)");
-                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
                             if self.security_events.is_empty() {
                                 ui.label("Belum ada kejadian keamanan tercatat.");
                             } else {
@@ -741,7 +794,10 @@ impl WahaDeskApp {
                                 }
                             }
                         });
+
+                        ui.add_space(6.0);
                         if ui.button("Tutup").clicked() {
+                            self.form_api_key.clear();
                             self.modal = ActiveModal::None;
                         }
                     });
@@ -750,8 +806,7 @@ impl WahaDeskApp {
                 egui::Window::new("Konfirmasi Putuskan & Hapus Semua Data (FR-017)")
                     .collapsible(false)
                     .show(ctx, |ui| {
-                        ui.label("Tindakan ini akan menghapus seluruh cache pesan lokal, metadata akun, dan API key di OS Keyring.");
-                        ui.label("Data sesi di server WAHA tetap perlu dicabut secara terpisah.");
+                        ui.label("Tindakan ini akan menghapus seluruh cache pesan lokal, sesi WhatsApp lokal, dan API key di OS Keyring.");
                         ui.horizontal(|ui| {
                             if ui.button("Ya, Hapus Semua Data Lokal").clicked() {
                                 for inst in self.instances.clone() {

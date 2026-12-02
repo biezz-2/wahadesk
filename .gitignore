@@ -6,3 +6,4 @@
 .env
 deploy/local/.env
 media/
+/dist
