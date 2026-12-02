@@ -1447,12 +1447,70 @@ impl WahaDeskApp {
                                         ui.add_space(6.0);
                                     }
 
+                                    // Compute tight content-hugging bubble width so right-to-left
+                                    // header/timestamp never stretches short bubbles to full width.
+                                    let media_display_size = self.media_textures.get(&msg.message_id).map(|tex| {
+                                        let sz = tex.size_vec2();
+                                        let max_w = if msg.msg_type == "sticker" {
+                                            148.0_f32
+                                        } else {
+                                            320.0_f32
+                                        };
+                                        let max_h = if msg.msg_type == "sticker" {
+                                            148.0_f32
+                                        } else {
+                                            340.0_f32
+                                        };
+                                        let scale = (max_w / sz.x.max(1.0))
+                                            .min(max_h / sz.y.max(1.0))
+                                            .min(1.0);
+                                        sz * scale
+                                    });
+
+                                    let longest_line_chars = text
+                                        .lines()
+                                        .map(|l| l.chars().count())
+                                        .max()
+                                        .unwrap_or(0);
+                                    let text_est_w = (longest_line_chars as f32) * 7.6 + 64.0;
+                                    let header_est_w = if is_multi_party && !is_out {
+                                        let name_len = sender_display.chars().count() + 2;
+                                        let phone_len = msg
+                                            .sender_phone
+                                            .as_deref()
+                                            .map(|ph| ph.chars().count())
+                                            .unwrap_or(0);
+                                        ((name_len + phone_len) as f32) * 7.2 + 28.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let quote_est_w = msg
+                                        .quoted_body
+                                        .as_deref()
+                                        .map(|qb| (qb.chars().count().min(60) as f32) * 7.0 + 36.0)
+                                        .unwrap_or(0.0);
+
+                                    let bubble_w = if let Some(msz) = media_display_size {
+                                        if msg.msg_type == "sticker" {
+                                            msz.x.max(header_est_w).clamp(150.0, 260.0)
+                                        } else {
+                                            // Image/Video card: bubble hugs the media width like WhatsApp
+                                            msz.x.max(header_est_w).clamp(240.0, 340.0)
+                                        }
+                                    } else {
+                                        text_est_w
+                                            .max(header_est_w)
+                                            .max(quote_est_w)
+                                            .clamp(110.0, max_bubble_w)
+                                    };
+
                                     let frame_resp = egui::Frame::new()
                                         .fill(bubble_fill)
                                         .corner_radius(10.0)
-                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
                                         .show(ui, |ui| {
-                                            ui.set_max_width(max_bubble_w);
+                                            ui.set_width(bubble_w);
+                                            ui.set_max_width(bubble_w);
                                             ui.vertical(|ui| {
                                                 // Group / Channel Sender Header: ~ Name + Phone
                                                 if is_multi_party && !is_out {
@@ -1525,17 +1583,18 @@ impl WahaDeskApp {
                                                 if let Some(tex) =
                                                     self.media_textures.get(&msg.message_id)
                                                 {
-                                                    let max_dim = if msg.msg_type == "sticker" {
-                                                        140.0
+                                                    let draw_sz = media_display_size.unwrap_or_else(|| tex.size_vec2());
+                                                    let fit_sz = if msg.msg_type == "sticker" {
+                                                        draw_sz
                                                     } else {
-                                                        300.0
+                                                        // Fill bubble width cleanly while preserving aspect ratio
+                                                        let ratio = draw_sz.y / draw_sz.x.max(1.0);
+                                                        egui::vec2(bubble_w, (bubble_w * ratio).min(360.0))
                                                     };
-                                                    let sz = tex.size_vec2();
-                                                    let scale = (max_dim / sz.x.max(sz.y).max(1.0))
-                                                        .min(1.0);
                                                     ui.add(
                                                         egui::Image::new(tex)
-                                                            .fit_to_exact_size(sz * scale),
+                                                            .fit_to_exact_size(fit_sz)
+                                                            .corner_radius(6.0),
                                                     );
                                                     if msg.msg_type == "video" || msg.msg_type == "gif" {
                                                         let lbl = if msg.msg_type == "gif" {
@@ -1618,9 +1677,19 @@ impl WahaDeskApp {
                                                     }
                                                 }
 
-                                                if !text.is_empty() && text != "[Stiker]" {
+                                                let has_tex = self.media_textures.contains_key(&msg.message_id);
+                                                let clean_caption = if has_tex && (text == "[Foto]" || text == "[Gambar]" || text == "[Stiker]") {
+                                                    ""
+                                                } else if has_tex {
+                                                    text.strip_prefix("[Foto] ")
+                                                        .or_else(|| text.strip_prefix("[Gambar] "))
+                                                        .unwrap_or(&text)
+                                                } else {
+                                                    &text
+                                                };
+                                                if !clean_caption.is_empty() {
                                                     ui.label(
-                                                        egui::RichText::new(&text)
+                                                        egui::RichText::new(clean_caption)
                                                             .size(14.0)
                                                             .color(TEXT_PRIMARY),
                                                     );
