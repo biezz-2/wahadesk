@@ -314,6 +314,7 @@ struct WahaDeskApp {
     status_reply_draft: String,
     media_hub_open: bool,
     media_hub_tab: MediaHubTab,
+    media_viewer: ui::media_viewer::InAppMediaViewer,
 }
 
 impl WahaDeskApp {
@@ -392,6 +393,7 @@ impl WahaDeskApp {
             status_reply_draft: String::new(),
             media_hub_open: false,
             media_hub_tab: MediaHubTab::Media,
+            media_viewer: ui::media_viewer::InAppMediaViewer::default(),
         }
     }
 
@@ -644,8 +646,39 @@ impl WahaDeskApp {
                     );
                     self.media_textures.insert(message_id, tex);
                 }
-                AppEvent::MediaFileReady { local_path, .. } => {
-                    self.banner_info = Some(format!("File dibuka: {local_path}"));
+                AppEvent::MediaFileReady {
+                    message_id,
+                    local_path,
+                } => {
+                    let mut caption = String::new();
+                    let mut title = String::from("Media");
+                    let mut is_video_hint = false;
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.message_id == message_id) {
+                        m.media_ref = Some(local_path.clone());
+                        caption = m.body.clone();
+                        title = m.sender_name.clone().unwrap_or_else(|| "Media Obrolan".into());
+                        is_video_hint = matches!(m.msg_type.as_str(), "video" | "gif");
+                    } else if let Some(st) = self.statuses.iter().find(|s| s.id == message_id) {
+                        caption = st.caption.clone();
+                        title = format!("Status • {}", st.name);
+                        is_video_hint = matches!(st.msg_type.as_str(), "video" | "gif");
+                    }
+                    let path_buf = PathBuf::from(&local_path);
+                    let ext = path_buf
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if is_video_hint
+                        || matches!(
+                            ext.as_str(),
+                            "jpg" | "jpeg" | "png" | "webp" | "bmp" | "mp4" | "webm" | "mov" | "mkv" | "avi" | "gif"
+                        )
+                    {
+                        self.media_viewer.open_media(ctx, path_buf, title, caption, is_video_hint);
+                    } else {
+                        let _ = open::that(&local_path);
+                    }
                 }
                 AppEvent::AvatarLoaded { chat_id, image } => {
                     let tex = ctx.load_texture(
@@ -1130,13 +1163,35 @@ impl eframe::App for WahaDeskApp {
             &self.media_textures,
         ) {
             ui::media_hub::MediaHubAction::OpenLocalFile(path) => {
-                let _ = open::that(&path);
+                let pb = PathBuf::from(&path);
+                let ext = pb
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    ext.as_str(),
+                    "jpg" | "jpeg" | "png" | "webp" | "bmp" | "mp4" | "webm" | "mov" | "mkv" | "avi" | "gif"
+                ) {
+                    let is_vid = matches!(ext.as_str(), "mp4" | "webm" | "mov" | "mkv" | "avi" | "gif");
+                    let name = pb
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Media")
+                        .to_string();
+                    self.media_viewer.open_media(ctx, pb, name, String::new(), is_vid);
+                } else {
+                    let _ = open::that(&path);
+                }
             }
             ui::media_hub::MediaHubAction::OpenUrl(url) => {
                 ctx.open_url(egui::OpenUrl::new_tab(url));
             }
             ui::media_hub::MediaHubAction::None => {}
         }
+
+        // In-App Photo Lightbox & Native Video Player (zero external media player popup)
+        self.media_viewer.render(ctx);
 
         if self.confirm_wipe_all {
             egui::Window::new("Konfirmasi Putuskan & Hapus Semua Data (FR-017)")

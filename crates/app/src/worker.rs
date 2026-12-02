@@ -270,6 +270,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
             let (ws_in_tx, mut ws_in_rx) =
                 tokio_mpsc::channel::<(String, WsClientEvent)>(1_000);
             let mut active_ws: HashMap<String, ActiveWs> = HashMap::new();
+            let mut client_cache: HashMap<String, WahaClient> = HashMap::new();
             let mut active_account_id: Option<String> = None;
             let mut active_chat_id: Option<String> = None;
 
@@ -1390,7 +1391,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 thumb_only,
                             } => {
                                 if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
+                                    let client_opt = if let Some(c) = client_cache.get(&acc.instance_id) {
+                                        Some(c.clone())
+                                    } else if let Ok(c) = build_client_for_instance(
                                         &storage,
                                         &keyring,
                                         embedded_api_key.as_deref(),
@@ -1398,6 +1401,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
+                                        client_cache.insert(acc.instance_id.clone(), c.clone());
+                                        Some(c)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(client) = client_opt {
                                         let evt_tx_bg = evt_tx.clone();
                                         let ctx_bg = ctx.clone();
                                         let sess = acc.session_name.clone();
@@ -1406,7 +1415,6 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                 Ok(dl) => {
                                                     if open_after {
                                                         if let Some(lp) = dl.local_path.clone() {
-                                                            let _ = open::that(&lp);
                                                             let _ = evt_tx_bg.send(AppEvent::MediaFileReady {
                                                                 message_id,
                                                                 local_path: lp,
@@ -1438,7 +1446,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                             } => {
                                 if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
+                                    let client_opt = if let Some(c) = client_cache.get(&acc.instance_id) {
+                                        Some(c.clone())
+                                    } else if let Ok(c) = build_client_for_instance(
                                         &storage,
                                         &keyring,
                                         embedded_api_key.as_deref(),
@@ -1446,6 +1456,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
+                                        client_cache.insert(acc.instance_id.clone(), c.clone());
+                                        Some(c)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(client) = client_opt {
                                         let evt_tx_bg = evt_tx.clone();
                                         let ctx_bg = ctx.clone();
                                         let sess = acc.session_name.clone();

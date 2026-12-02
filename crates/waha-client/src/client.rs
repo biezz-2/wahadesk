@@ -23,7 +23,7 @@ pub const MAX_JSON_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum media download/upload size: 25 MB (FR-011, NFR-06).
 pub const MAX_MEDIA_BODY_BYTES: usize = 25 * 1024 * 1024;
 /// Maximum concurrent HTTP requests per instance: 4 (NFR-06, T8).
-pub const MAX_PARALLEL_REQUESTS: usize = 4;
+pub const MAX_PARALLEL_REQUESTS: usize = 16;
 /// Default request timeout: 10 seconds (FR-001).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
 

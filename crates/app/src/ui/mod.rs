@@ -1,3 +1,4 @@
+pub mod media_viewer;
 pub mod login_loading;
 pub mod media_hub;
 pub mod nav_rail;
