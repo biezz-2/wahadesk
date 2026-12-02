@@ -135,17 +135,17 @@ fn build_qr_texture(ctx: &egui::Context, qr_raw: &str) -> Option<egui::TextureHa
     Some(ctx.load_texture("wahadesk_qr_visual", image, egui::TextureOptions::NEAREST))
 }
 
-fn format_short_time(ts: i64) -> String {
+fn format_short_time_with_today(ts: i64, today: chrono::NaiveDate) -> String {
     if ts <= 0 {
         return String::new();
     }
     let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
         return String::new();
     };
-    let now = Local::now();
-    if dt.date_naive() == now.date_naive() {
+    let d = dt.date_naive();
+    if d == today {
         dt.format("%H:%M").to_string()
-    } else if (now.date_naive() - dt.date_naive()).num_days() == 1 {
+    } else if (today - d).num_days() == 1 {
         "Kemarin".to_string()
     } else {
         dt.format("%d/%m/%y").to_string()
@@ -217,23 +217,7 @@ fn draw_avatar_or_photo(
     }
 }
 
-fn paint_subtle_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
-    let painter = ui.painter_at(rect);
-    let dot_color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 7);
-    let step = 36.0;
-    let mut y = rect.top() + 12.0;
-    let mut row = 0usize;
-    while y < rect.bottom() {
-        let offset = if row.is_multiple_of(2) { 0.0 } else { step * 0.5 };
-        let mut x = rect.left() + 12.0 + offset;
-        while x < rect.right() {
-            painter.circle_stroke(egui::pos2(x, y), 3.0, egui::Stroke::new(1.0_f32, dot_color));
-            x += step;
-        }
-        y += step;
-        row += 1;
-    }
-}
+
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
     let single_line = s.replace('\n', " ");
@@ -300,6 +284,7 @@ struct WahaDeskApp {
     stickers: Vec<(String, egui::TextureHandle)>,
     show_sticker_drawer: bool,
     auto_download_media: bool,
+    stay_logged_in: bool,
     hide_notif_preview: bool,
 
     // Voice recorder
@@ -371,6 +356,7 @@ impl WahaDeskApp {
             stickers: Vec::new(),
             show_sticker_drawer: false,
             auto_download_media: true,
+            stay_logged_in: true,
             hide_notif_preview: false,
             voice_recorder: VoiceRecorder::default(),
             chat_filter: ChatFilter::All,
@@ -869,6 +855,7 @@ impl eframe::App for WahaDeskApp {
 
 impl WahaDeskApp {
     fn render_chats_view(&mut self, ctx: &egui::Context) {
+        let today = Local::now().date_naive();
         // Left Chat Sidebar
         egui::SidePanel::left("whatsapp_sidebar")
             .resizable(true)
@@ -1157,9 +1144,7 @@ impl WahaDeskApp {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
-                                                        let ts_str = format_short_time(
-                                                            chat.last_message_ts.unwrap_or(0),
-                                                        );
+                                                        let ts_str = format_short_time_with_today(chat.last_message_ts.unwrap_or(0), today);
                                                         let ts_color = if chat.unread_count > 0 {
                                                             ACCENT_GREEN
                                                         } else {
@@ -1246,45 +1231,178 @@ impl WahaDeskApp {
             .frame(egui::Frame::new().fill(BG_CHAT_CANVAS).inner_margin(0.0))
             .show(ctx, |ui| {
                 if let Some(tex) = self.qr_texture.clone() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(40.0);
-                        let sess_title = self
-                            .qr_session
-                            .as_deref()
-                            .unwrap_or("default");
-                        ui.label(
-                            egui::RichText::new(format!("Tautkan WhatsApp ({sess_title})"))
-                                .size(22.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.add_space(10.0);
-                        ui.colored_label(TEXT_MUTED, "1. Buka WhatsApp di ponsel Anda");
-                        ui.colored_label(
-                            TEXT_MUTED,
-                            "2. Ketuk Menu / Pengaturan > Perangkat Tertaut > Tautkan Perangkat",
-                        );
-                        ui.colored_label(TEXT_MUTED, "3. Arahkan kamera ke kode QR di bawah ini");
-                        ui.add_space(16.0);
-                        egui::Frame::new()
-                            .fill(egui::Color32::WHITE)
-                            .corner_radius(12.0)
-                            .inner_margin(12.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Image::new(&tex)
-                                        .fit_to_exact_size(egui::vec2(260.0, 260.0)),
-                                );
-                            });
-                        ui.add_space(14.0);
-                        if ui.button("Muat Ulang QR").clicked() {
-                            if let Some(acc) = self.current_account().cloned() {
-                                let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
-                                    instance_id: acc.instance_id,
-                                    session_name: acc.session_name,
+                    // WhatsApp Web style pairing page (#FCF5EB cream canvas, white 25px-radius bordered card)
+                    let cream_bg = egui::Color32::from_rgb(252, 245, 235); // #FCF5EB
+                    let ink_dark = egui::Color32::from_rgb(29, 31, 31);    // #1D1F1F
+                    let ink_muted = egui::Color32::from_rgb(95, 102, 106);
+                    let wa_green = egui::Color32::from_rgb(37, 211, 102);  // #25D366
+
+                    let full_rect = ui.available_rect_before_wrap();
+                    ui.painter().rect_filled(full_rect, 0.0, cream_bg);
+
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(20.0);
+                        // Top brand header
+                        ui.horizontal(|ui| {
+                            ui.add_space(32.0);
+                            egui::Frame::new()
+                                .fill(wa_green)
+                                .corner_radius(14.0)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("W")
+                                            .size(16.0)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    );
                                 });
-                            }
-                        }
+                            ui.label(
+                                egui::RichText::new("WahaDesk")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(wa_green),
+                            );
+                        });
+
+                        ui.add_space(28.0);
+                        let card_w = (ui.available_width() - 64.0).clamp(520.0, 774.0);
+                        let sess_title = self.qr_session.clone().unwrap_or_else(|| "default".to_string());
+
+                        ui.vertical_centered(|ui| {
+                            egui::Frame::new()
+                                .fill(egui::Color32::WHITE)
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::BLACK))
+                                .corner_radius(25.0)
+                                .inner_margin(egui::Margin::symmetric(44, 40))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w - 88.0);
+                                    ui.horizontal_top(|ui| {
+                                        // Left column: Title + numbered steps 1-2-3
+                                        ui.vertical(|ui| {
+                                            ui.set_width((card_w - 350.0).max(240.0));
+                                            ui.label(
+                                                egui::RichText::new("Scan to log in")
+                                                    .size(30.0)
+                                                    .color(ink_dark),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("Sesi: {sess_title}"))
+                                                    .size(13.0)
+                                                    .color(ink_muted),
+                                            );
+                                            ui.add_space(22.0);
+
+                                            let steps = [
+                                                "Buka WhatsApp di ponsel Anda",
+                                                "Ketuk Menu / Pengaturan > Perangkat Tertaut > Tautkan Perangkat",
+                                                "Arahkan kamera ke kode QR di samping untuk menautkan akun",
+                                            ];
+                                            for (idx, step_text) in steps.iter().enumerate() {
+                                                ui.horizontal(|ui| {
+                                                    let (badge_rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(24.0, 24.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let p = ui.painter();
+                                                    p.circle(
+                                                        badge_rect.center(),
+                                                        11.5,
+                                                        egui::Color32::WHITE,
+                                                        egui::Stroke::new(1.0_f32, egui::Color32::BLACK),
+                                                    );
+                                                    p.text(
+                                                        badge_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        (idx + 1).to_string(),
+                                                        egui::FontId::proportional(13.0),
+                                                        egui::Color32::BLACK,
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    ui.label(
+                                                        egui::RichText::new(*step_text)
+                                                            .size(15.5)
+                                                            .color(ink_dark),
+                                                    );
+                                                });
+                                                ui.add_space(16.0);
+                                            }
+
+                                            ui.add_space(6.0);
+                                            let reload_btn = egui::Button::new(
+                                                egui::RichText::new("Muat ulang kode QR ↻")
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(ink_dark),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::new(1.0_f32, wa_green))
+                                            .corner_radius(16.0);
+                                            if ui.add(reload_btn).clicked() {
+                                                if let Some(acc) = self.current_account().cloned() {
+                                                    let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
+                                                        instance_id: acc.instance_id,
+                                                        session_name: acc.session_name,
+                                                    });
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(20.0);
+
+                                        // Right column: Crisp 228x228 QR Code
+                                        ui.vertical_centered(|ui| {
+                                            egui::Frame::new()
+                                                .fill(egui::Color32::WHITE)
+                                                .corner_radius(8.0)
+                                                .inner_margin(4.0)
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Image::new(&tex)
+                                                            .fit_to_exact_size(egui::vec2(228.0, 228.0)),
+                                                    );
+                                                });
+                                        });
+                                    });
+
+                                    ui.add_space(26.0);
+
+                                    // Bottom row inside card: Stay logged in + Remote WAHA link
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(
+                                            &mut self.stay_logged_in,
+                                            egui::RichText::new("Stay logged in on this device")
+                                                .size(14.0)
+                                                .color(ink_dark),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let remote_btn = egui::Button::new(
+                                                    egui::RichText::new("Gunakan WAHA Remote >")
+                                                        .size(14.0)
+                                                        .strong()
+                                                        .color(ink_dark),
+                                                )
+                                                .fill(egui::Color32::TRANSPARENT);
+                                                if ui.add(remote_btn).clicked() {
+                                                    self.nav_tab = NavTab::Settings;
+                                                    self.settings_section =
+                                                        SettingsSection::AccountsAndDevices;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(24.0);
+                            ui.label(
+                                egui::RichText::new("🔒 Your personal messages are end-to-end encrypted")
+                                    .size(13.5)
+                                    .color(ink_muted),
+                            );
+                            ui.add_space(24.0);
+                        });
                     });
                     return;
                 }
@@ -1373,13 +1491,9 @@ impl WahaDeskApp {
                 let composer_h = if self.ambiguous_send_warning { 92.0 } else { 64.0 };
                 let scroll_h = (ui.available_height() - composer_h - drawer_h).max(120.0);
 
-                let wallpaper_rect = egui::Rect::from_min_size(
-                    ui.cursor().min,
-                    egui::vec2(ui.available_width(), scroll_h),
-                );
-                paint_subtle_wallpaper(ui, wallpaper_rect);
-
                 let active_acc = self.selected_account_id.clone();
+                let mut deferred_reply: Option<(String, String, String)> = None;
+                let mut deferred_banner: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt(("chat_msgs", &chat_id))
                     .max_height(scroll_h)
@@ -1392,7 +1506,8 @@ impl WahaDeskApp {
                         let is_multi_party =
                             chat_id.ends_with("@g.us") || chat_id.ends_with("@newsletter");
 
-                        for msg in self.messages.clone() {
+                        for msg_idx in 0..self.messages.len() {
+                            let msg = &self.messages[msg_idx];
                             let is_out = msg.direction == MessageDirection::Outbound;
                             let mut text = if msg.is_revoked {
                                 "[Pesan ditarik]".to_string()
@@ -1402,7 +1517,7 @@ impl WahaDeskApp {
                             if msg.is_edited {
                                 text.push_str(" (diedit)");
                             }
-                            let time_str = format_short_time(msg.timestamp);
+                            let time_str = format_short_time_with_today(msg.timestamp, today);
                             let bubble_fill = if is_out { BG_BUBBLE_OUT } else { BG_BUBBLE_IN };
 
                             let sender_display = msg
@@ -1747,7 +1862,7 @@ impl WahaDeskApp {
                                         });
                                         ui.separator();
                                         if ui.button("Balas (Reply)").clicked() {
-                                            self.reply_target = Some((
+                                            deferred_reply = Some((
                                                 msg.message_id.clone(),
                                                 msg.sender_jid
                                                     .clone()
@@ -1758,7 +1873,7 @@ impl WahaDeskApp {
                                         }
                                         if ui.button("Salin Teks").clicked() {
                                             ctx.copy_text(text.clone());
-                                            self.banner_info = Some("Teks pesan disalin ke clipboard.".into());
+                                            deferred_banner = Some("Teks pesan disalin ke clipboard.".into());
                                             ui.close_menu();
                                         }
                                         if msg.msg_type != "text"
@@ -1777,10 +1892,10 @@ impl WahaDeskApp {
                                             ui.close_menu();
                                         }
                                         if ui.button("Info Pesan").clicked() {
-                                            self.banner_info = Some(format!(
+                                            deferred_banner = Some(format!(
                                                 "Pengirim: {sender_display} | Tipe: {} | Waktu: {}",
                                                 msg.msg_type,
-                                                format_short_time(msg.timestamp)
+                                                format_short_time_with_today(msg.timestamp, today)
                                             ));
                                             ui.close_menu();
                                         }
@@ -1795,6 +1910,12 @@ impl WahaDeskApp {
                             self.scroll_to_bottom_frames -= 1;
                         }
                     });
+                if let Some(rt) = deferred_reply {
+                    self.reply_target = Some(rt);
+                }
+                if let Some(bi) = deferred_banner {
+                    self.banner_info = Some(bi);
+                }
 
                 // Optional Sticker Drawer right above composer bar
                 if self.show_sticker_drawer {

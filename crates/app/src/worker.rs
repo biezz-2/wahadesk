@@ -1565,8 +1565,8 @@ fn decode_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     if (w as u64) * (h as u64) > 16_000_000 {
         return None;
     }
-    let resized = if w > 512 || h > 512 {
-        dyn_img.thumbnail(512, 512)
+    let resized = if w > 384 || h > 384 {
+        dyn_img.thumbnail(384, 384)
     } else {
         dyn_img
     };
