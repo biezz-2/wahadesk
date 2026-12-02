@@ -1,0 +1,22 @@
+[package]
+name = "wahadesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wahadesk"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+directories = "6"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid.workspace = true
+wahadesk-core = { path = "../core" }
+wahadesk-storage = { path = "../storage" }
+wahadesk-waha-client = { path = "../waha-client" }

@@ -1,0 +1,435 @@
+use crate::dto::{
+    ChatOverviewDto, MessageDto, QrResponseDto, SendTextRequest, SendTextResponse,
+    SessionSummaryDto,
+};
+use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
+use reqwest::{Certificate, Client, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::Semaphore;
+use url::Url;
+use wahadesk_core::{
+    validate_endpoint_url, validate_session_name, Chat, ConnectionKind, ConnectionTestResult,
+    Message, PolicyError, SessionInfo,
+};
+
+/// Maximum JSON response size: 5 MB (NFR-06, fixes A6).
+pub const MAX_JSON_BODY_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum concurrent HTTP requests per instance: 4 (NFR-06, T8).
+pub const MAX_PARALLEL_REQUESTS: usize = 4;
+/// Default request timeout: 10 seconds (FR-001).
+pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Debug, Error)]
+pub enum WahaClientError {
+    #[error("Kebijakan endpoint menolak permintaan: {0}")]
+    Policy(#[from] PolicyError),
+    #[error("Gagal memuat CA kustom: {0}")]
+    CustomCa(String),
+    #[error("Gagal membangun HTTP client: {0}")]
+    Build(String),
+    #[error("Respons melebihi batas ukuran 5 MB (NFR-06)")]
+    ResponseTooLarge,
+    #[error("Redirect ditolak oleh kebijakan keamanan (FR-002)")]
+    RedirectBlocked,
+    #[error("401 Unauthorized: API key tidak valid")]
+    Unauthorized,
+    #[error("403 Forbidden: scope API key tidak mengizinkan aksi ini")]
+    Forbidden,
+    #[error("429 Too Many Requests: batas rate server tercapai")]
+    RateLimited,
+    #[error("Timeout jaringan")]
+    Timeout,
+    #[error("Galat TLS/sertifikat: {0}")]
+    Tls(String),
+    #[error("Galat HTTP {status}: {message}")]
+    HttpStatus { status: u16, message: String },
+    #[error("Galat jaringan: {0}")]
+    Network(String),
+    #[error("Gagal mengurai respons JSON WAHA: {0}")]
+    Decode(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendOutcome {
+    Sent { message_id: Option<String> },
+    /// FR-008: Do NOT auto-retry on ambiguous timeout; ask user to verify first.
+    AmbiguousTimeout,
+    /// FR-022: Key lacks `send` scope; UI switches composer to read-only.
+    ReadOnly403,
+}
+
+#[derive(Debug, Clone)]
+pub struct WahaClient {
+    base_url: Url,
+    http: Client,
+    api_key: String,
+    limiter: Arc<Semaphore>,
+}
+
+impl WahaClient {
+    pub fn new(
+        base_url: &str,
+        mode: ConnectionKind,
+        api_key: String,
+        custom_ca_pem_path: Option<&Path>,
+    ) -> Result<Self, WahaClientError> {
+        let validated_url = validate_endpoint_url(base_url, mode)?;
+
+        // Never disables TLS verification (ADR-08, FR-020).
+        // Redirects are strictly disabled so API keys are never forwarded (FR-002 case 9).
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .connect_timeout(Duration::from_secs(5))
+            .user_agent("WahaDesk/0.2");
+
+        if let Some(ca_path) = custom_ca_pem_path {
+            let pem_bytes = std::fs::read(ca_path)
+                .map_err(|e| WahaClientError::CustomCa(format!("tidak dapat membaca CA: {e}")))?;
+            let cert = Certificate::from_pem(&pem_bytes)
+                .map_err(|e| WahaClientError::CustomCa(format!("PEM tidak valid: {e}")))?;
+            builder = builder.add_root_certificate(cert);
+        }
+
+        let http = builder
+            .build()
+            .map_err(|e| WahaClientError::Build(e.to_string()))?;
+
+        Ok(Self {
+            base_url: validated_url,
+            http,
+            api_key,
+            limiter: Arc::new(Semaphore::new(MAX_PARALLEL_REQUESTS)),
+        })
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    fn auth_headers(&self) -> Result<HeaderMap, WahaClientError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let key_val = HeaderValue::from_str(&self.api_key)
+            .map_err(|_| WahaClientError::Build("API key mengandung karakter header tidak valid".into()))?;
+        headers.insert("X-Api-Key", key_val);
+        Ok(headers)
+    }
+
+    fn build_url(&self, segments: &[&str], query: &[(&str, String)]) -> Result<Url, WahaClientError> {
+        let mut url = self.base_url.clone();
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| WahaClientError::Build("Base URL tidak mendukung path segments".into()))?;
+            path.pop_if_empty();
+            for seg in segments {
+                path.push(seg);
+            }
+        }
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in query {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Reads response body with strict 5 MB streaming limit (NFR-06, fixes A6).
+    async fn read_bounded_json<T: DeserializeOwned>(&self, resp: Response) -> Result<T, WahaClientError> {
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(WahaClientError::RedirectBlocked);
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(WahaClientError::Unauthorized);
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(WahaClientError::Forbidden);
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(WahaClientError::RateLimited);
+        }
+
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_JSON_BODY_BYTES {
+                return Err(WahaClientError::ResponseTooLarge);
+            }
+        }
+
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(map_reqwest_error)?;
+            if buf.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+                return Err(WahaClientError::ResponseTooLarge);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        if !status.is_success() {
+            let snippet = String::from_utf8_lossy(&buf)
+                .chars()
+                .take(200)
+                .collect::<String>();
+            return Err(WahaClientError::HttpStatus {
+                status: status.as_u16(),
+                message: snippet,
+            });
+        }
+
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    /// Tests connection within 10s and maps to categorized FR-001 outcomes.
+    pub async fn test_connection(&self) -> ConnectionTestResult {
+        match self.list_sessions(true).await {
+            Ok(sessions) => ConnectionTestResult::Ok {
+                session_count: sessions.len(),
+            },
+            Err(WahaClientError::Policy(e)) => ConnectionTestResult::InvalidUrl(e.to_string()),
+            Err(WahaClientError::Tls(e)) => ConnectionTestResult::TlsFailed(e),
+            Err(WahaClientError::Unauthorized) => ConnectionTestResult::Unauthorized401,
+            Err(WahaClientError::Forbidden) => ConnectionTestResult::Forbidden403,
+            Err(WahaClientError::Timeout) => ConnectionTestResult::Timeout,
+            Err(e) => ConnectionTestResult::Other(e.to_string()),
+        }
+    }
+
+    /// Lists WAHA sessions (`GET /api/sessions`), optionally including STOPPED sessions (FR-004).
+    pub async fn list_sessions(&self, include_stopped: bool) -> Result<Vec<SessionInfo>, WahaClientError> {
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let query = if include_stopped {
+            vec![("all", "true".to_string())]
+        } else {
+            vec![]
+        };
+        let url = self.build_url(&["api", "sessions"], &query)?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let dtos: Vec<SessionSummaryDto> = self.read_bounded_json(resp).await?;
+        Ok(dtos.into_iter().map(SessionSummaryDto::into_domain).collect())
+    }
+
+    /// Fetches QR pairing value in-memory only (FR-005). Never writes QR to disk or log.
+    pub async fn get_qr(&self, session: &str) -> Result<String, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "auth", "qr"], &[("format", "raw".into())])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let qr: QrResponseDto = self.read_bounded_json(resp).await?;
+        qr.value
+            .or(qr.data)
+            .ok_or_else(|| WahaClientError::Decode("QR payload kosong dari WAHA".into()))
+    }
+
+    /// Lists chats via `GET /api/{session}/chats/overview` capped at 50 items (FR-006, A-06).
+    pub async fn list_chats(
+        &self,
+        account_id: &str,
+        session: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Chat>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let capped = limit.clamp(1, 50);
+        let url = self.build_url(
+            &["api", session, "chats", "overview"],
+            &[("limit", capped.to_string()), ("offset", offset.to_string())],
+        )?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let dtos: Vec<ChatOverviewDto> = self.read_bounded_json(resp).await?;
+        Ok(dtos
+            .into_iter()
+            .map(|d| d.into_domain(account_id))
+            .collect())
+    }
+
+    /// Lists messages with optional `filter.timestamp.gte` cursor backfill (FR-007).
+    pub async fn list_messages(
+        &self,
+        account_id: &str,
+        session: &str,
+        chat_id: &str,
+        limit: usize,
+        since_ts: Option<i64>,
+    ) -> Result<Vec<Message>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let capped = limit.clamp(1, 50);
+        let mut query = vec![("limit", capped.to_string())];
+        if let Some(ts) = since_ts {
+            query.push(("filter.timestamp.gte", ts.to_string()));
+        }
+        let url = self.build_url(&["api", session, "chats", chat_id, "messages"], &query)?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let dtos: Vec<MessageDto> = self.read_bounded_json(resp).await?;
+        Ok(dtos
+            .into_iter()
+            .map(|d| d.into_domain(account_id, chat_id))
+            .collect())
+    }
+
+    /// Sends a plain text message (FR-008, FR-022, fixes A9).
+    /// Message text is never logged. Ambiguous timeouts are surfaced without auto-retry.
+    pub async fn send_text(
+        &self,
+        session: &str,
+        chat_id: &str,
+        text: &str,
+    ) -> Result<SendOutcome, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", "sendText"], &[])?;
+        let payload = SendTextRequest {
+            session,
+            chat_id,
+            text,
+        };
+        let resp = match self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => return Ok(SendOutcome::AmbiguousTimeout),
+            Err(e) => return Err(map_reqwest_error(e)),
+        };
+
+        if resp.status() == StatusCode::FORBIDDEN {
+            return Ok(SendOutcome::ReadOnly403);
+        }
+
+        let parsed: SendTextResponse = self.read_bounded_json(resp).await?;
+        Ok(SendOutcome::Sent {
+            message_id: parsed.id,
+        })
+    }
+}
+
+fn map_reqwest_error(e: reqwest::Error) -> WahaClientError {
+    if e.is_timeout() {
+        return WahaClientError::Timeout;
+    }
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("tls")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("rustls")
+    {
+        WahaClientError::Tls(msg)
+    } else {
+        WahaClientError::Network(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_http(response_bytes: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket.write_all(&response_bytes).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn endpoint_policy_case_9_redirect_is_not_followed() {
+        let resp = b"HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/steal\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let url = spawn_mock_http(resp).await;
+        let client = WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let err = client.list_sessions(true).await.unwrap_err();
+        assert!(matches!(err, WahaClientError::RedirectBlocked));
+    }
+
+    #[tokio::test]
+    async fn oversized_response_above_5mb_is_rejected() {
+        let oversized_len = MAX_JSON_BODY_BYTES + 1024;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\n\r\n"
+        );
+        let url = spawn_mock_http(header.into_bytes()).await;
+        let client = WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let err = client.list_sessions(false).await.unwrap_err();
+        assert!(matches!(err, WahaClientError::ResponseTooLarge));
+    }
+
+    #[tokio::test]
+    async fn list_sessions_parses_engine_object_from_live_http() {
+        let body = r#"[{"name":"default","status":"WORKING","engine":{"engine":"GOWS"}}]"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = spawn_mock_http(resp.into_bytes()).await;
+        let client = WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let sessions = client.list_sessions(true).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].engine_name.as_deref(), Some("GOWS"));
+    }
+}

@@ -1,0 +1,52 @@
+# Contoh reverse proxy nginx untuk WAHA Remote (PRD Bagian 9 & Lampiran A, A12)
+# Catatan keamanan penting:
+# - Gunakan nginx >= 1.25.1 (`http2 on;`).
+# - Pisahkan zona limit_conn untuk `/ws` dan `/` agar koneksi WebSocket tidak memblokir HTTP.
+# - Terapkan limit_req per header X-Api-Key selain per IP agar pengguna di balik NAT tidak kena 429 palsu.
+# - Perlakukan error_log sebagai data sensitif (batasi izin 0600 & rotasi ketat) karena baris galat
+#   dapat memuat request line/URL upstream termasuk query `x-api-key`.
+
+limit_req_zone $http_x_api_key zone=waha_api_key:10m rate=20r/s;
+limit_req_zone $binary_remote_addr zone=waha_ip:10m rate=30r/s;
+limit_conn_zone $binary_remote_addr zone=waha_http_conn:10m;
+limit_conn_zone $binary_remote_addr zone=waha_ws_conn:10m;
+
+log_format waha_redacted '$remote_addr - [$time_local] "$request_method $uri $server_protocol" '
+                         '$status $body_bytes_sent "$http_user_agent"';
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name waha.example.com;
+
+    ssl_certificate /etc/letsencrypt/live/waha.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/waha.example.com/privkey.pem;
+    ssl_protocols TLSv1.3 TLSv1.2;
+
+    access_log /var/log/nginx/waha_access.log waha_redacted;
+    error_log  /var/log/nginx/waha_error.log warn;
+
+    client_max_body_size 25m;
+
+    location /ws {
+        limit_conn waha_ws_conn 5;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+
+    location / {
+        limit_req zone=waha_api_key burst=40 nodelay;
+        limit_req zone=waha_ip burst=60 nodelay;
+        limit_conn waha_http_conn 12;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 30s;
+    }
+}

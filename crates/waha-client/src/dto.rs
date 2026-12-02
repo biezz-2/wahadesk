@@ -1,0 +1,208 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use wahadesk_core::{Chat, Message, MessageDirection, SessionInfo};
+
+/// Parses WAHA `GET /api/sessions` response safely:
+/// - `engine` is parsed as `Value` (object `{"engine": "NOWEB"}` or string), fixing A2.
+/// - Unknown fields are ignored and unknown `status` values are preserved verbatim (FR-004).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionSummaryDto {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub engine: Option<Value>,
+    #[serde(default)]
+    pub me: Option<SessionMeDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionMeDto {
+    pub id: Option<String>,
+    #[serde(rename = "pushName")]
+    pub push_name: Option<String>,
+}
+
+impl SessionSummaryDto {
+    pub fn extract_engine_name(&self) -> Option<String> {
+        match self.engine.as_ref()? {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(map) => map
+                .get("engine")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn into_domain(self) -> SessionInfo {
+        let engine_name = self.extract_engine_name();
+        let (me_id, me_push_name) = match self.me {
+            Some(m) => (m.id, m.push_name),
+            None => (None, None),
+        };
+        SessionInfo {
+            name: self.name,
+            status: self.status,
+            engine_name,
+            me_id,
+            me_push_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatOverviewDto {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "unreadCount", default)]
+    pub unread_count: Option<i64>,
+    #[serde(rename = "lastMessage", default)]
+    pub last_message: Option<LastMessageDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LastMessageDto {
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+}
+
+impl ChatOverviewDto {
+    pub fn into_domain(self, account_id: &str) -> Chat {
+        let display = self
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| self.id.clone());
+        let (last_ts, last_preview) = match self.last_message {
+            Some(lm) => (lm.timestamp, lm.body),
+            None => (None, None),
+        };
+        Chat {
+            account_id: account_id.to_string(),
+            chat_id: self.id,
+            name: display,
+            unread_count: self.unread_count.unwrap_or(0),
+            last_message_ts: last_ts,
+            last_message_preview: last_preview,
+            picture_ref: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageDto {
+    pub id: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(rename = "fromMe", default)]
+    pub from_me: bool,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub ack: Option<i64>,
+    #[serde(rename = "type", default)]
+    pub msg_type: Option<String>,
+}
+
+impl MessageDto {
+    pub fn into_domain(self, account_id: &str, fallback_chat_id: &str) -> Message {
+        let chat_id = if self.from_me {
+            self.to.unwrap_or_else(|| fallback_chat_id.to_string())
+        } else {
+            self.from.unwrap_or_else(|| fallback_chat_id.to_string())
+        };
+        Message {
+            account_id: account_id.to_string(),
+            message_id: self.id,
+            chat_id,
+            direction: if self.from_me {
+                MessageDirection::Outbound
+            } else {
+                MessageDirection::Inbound
+            },
+            msg_type: self.msg_type.unwrap_or_else(|| "text".to_string()),
+            body: self.body.unwrap_or_default(),
+            media_ref: None,
+            ack: self.ack.unwrap_or(0),
+            timestamp: self.timestamp.unwrap_or(0),
+            is_edited: false,
+            is_revoked: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendTextRequest<'a> {
+    pub session: &'a str,
+    #[serde(rename = "chatId")]
+    pub chat_id: &'a str,
+    pub text: &'a str,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SendTextResponse {
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QrResponseDto {
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WsEnvelopeDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub event: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+impl WsEnvelopeDto {
+    /// Derives a deterministic dedupe ID per PRD Bagian 10 (`seen_events`).
+    pub fn dedupe_event_id(&self) -> String {
+        if let Some(ref id) = self.id {
+            return id.clone();
+        }
+        let msg_id = self
+            .payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        format!("{}:{msg_id}", self.event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_waha_session_with_engine_object_and_unknown_fields() {
+        let json = r#"{
+            "name": "default",
+            "status": "WORKING",
+            "engine": {"engine": "NOWEB", "state": "CONNECTED"},
+            "me": {"id": "6281234567890@c.us", "pushName": "Biezz"},
+            "futureUnknownField": {"nested": true}
+        }"#;
+        let dto: SessionSummaryDto = serde_json::from_str(json).expect("harus terurai (A2)");
+        let info = dto.into_domain();
+        assert_eq!(info.name, "default");
+        assert_eq!(info.status, "WORKING");
+        assert_eq!(info.engine_name.as_deref(), Some("NOWEB"));
+        assert_eq!(info.me_id.as_deref(), Some("6281234567890@c.us"));
+    }
+}
