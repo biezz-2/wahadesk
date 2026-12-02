@@ -1,6 +1,7 @@
 mod embedded_engine;
 mod worker;
 
+use chrono::{Local, TimeZone};
 use directories::ProjectDirs;
 use eframe::egui;
 use qrcode::{Color as QrColor, QrCode};
@@ -14,6 +15,17 @@ use wahadesk_storage::DEFAULT_RETENTION_DAYS;
 use wahadesk_waha_client::{SendOutcome, WsAuthMode};
 use worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
 
+// WhatsApp Dark Mode palette
+const BG_SIDEBAR: egui::Color32 = egui::Color32::from_rgb(17, 27, 33); // #111b21
+const BG_CHAT_CANVAS: egui::Color32 = egui::Color32::from_rgb(11, 20, 26); // #0b141a
+const BG_HEADER: egui::Color32 = egui::Color32::from_rgb(32, 44, 51); // #202c33
+const BG_CHAT_SELECTED: egui::Color32 = egui::Color32::from_rgb(42, 57, 66); // #2a3942
+const BG_BUBBLE_OUT: egui::Color32 = egui::Color32::from_rgb(0, 92, 75); // #005c4b
+const BG_BUBBLE_IN: egui::Color32 = egui::Color32::from_rgb(32, 44, 51); // #202c33
+const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(0, 168, 132); // #00a884
+const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(233, 237, 239); // #e9edef
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(134, 150, 160); // #8696a0
+
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -25,8 +37,8 @@ fn main() -> eframe::Result<()> {
     let db_path = default_db_path();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([840.0, 540.0])
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([860.0, 560.0])
             .with_title("WahaDesk"),
         ..Default::default()
     };
@@ -34,8 +46,25 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "WahaDesk",
         options,
-        Box::new(move |cc| Ok(Box::new(WahaDeskApp::new(cc.egui_ctx.clone(), db_path)))),
+        Box::new(move |cc| {
+            apply_whatsapp_dark_theme(&cc.egui_ctx);
+            Ok(Box::new(WahaDeskApp::new(cc.egui_ctx.clone(), db_path)))
+        }),
     )
+}
+
+fn apply_whatsapp_dark_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_CHAT_CANVAS;
+    visuals.window_fill = BG_SIDEBAR;
+    visuals.extreme_bg_color = BG_HEADER;
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_fill = BG_HEADER;
+    visuals.widgets.inactive.bg_fill = BG_HEADER;
+    visuals.widgets.hovered.bg_fill = BG_CHAT_SELECTED;
+    visuals.widgets.active.bg_fill = ACCENT_GREEN;
+    visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0, 168, 132, 90);
+    ctx.set_visuals(visuals);
 }
 
 fn default_db_path() -> PathBuf {
@@ -76,11 +105,83 @@ fn build_qr_texture(ctx: &egui::Context, qr_raw: &str) -> Option<egui::TextureHa
     Some(ctx.load_texture("wahadesk_qr_visual", image, egui::TextureOptions::NEAREST))
 }
 
+fn format_short_time(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    if dt.date_naive() == now.date_naive() {
+        dt.format("%H:%M").to_string()
+    } else if (now.date_naive() - dt.date_naive()).num_days() == 1 {
+        "Kemarin".to_string()
+    } else {
+        dt.format("%d/%m/%y").to_string()
+    }
+}
+
+fn avatar_color(seed: &str) -> egui::Color32 {
+    const PALETTE: [egui::Color32; 6] = [
+        egui::Color32::from_rgb(0, 128, 105),
+        egui::Color32::from_rgb(42, 117, 179),
+        egui::Color32::from_rgb(138, 79, 158),
+        egui::Color32::from_rgb(186, 104, 60),
+        egui::Color32::from_rgb(56, 142, 142),
+        egui::Color32::from_rgb(120, 110, 180),
+    ];
+    let hash = seed.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+    PALETTE[hash % PALETTE.len()]
+}
+
+fn initials_from_name(name: &str) -> String {
+    let clean = name.split('@').next().unwrap_or(name).trim();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('?');
+        let b = words[1].chars().next().unwrap_or(' ');
+        format!("{a}{b}").to_uppercase()
+    } else {
+        clean.chars().take(2).collect::<String>().to_uppercase()
+    }
+}
+
+fn draw_avatar(ui: &mut egui::Ui, name: &str, radius: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(radius * 2.0, radius * 2.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), radius, avatar_color(name));
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initials_from_name(name),
+        egui::FontId::proportional(radius * 0.78),
+        egui::Color32::WHITE,
+    );
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let single_line = s.replace('\n', " ");
+    let mut chars = single_line.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}...")
+    } else {
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveModal {
     None,
     Settings,
     ConfirmWipeAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatFilter {
+    All,
+    Unread,
 }
 
 struct WahaDeskApp {
@@ -93,6 +194,8 @@ struct WahaDeskApp {
     chats: Vec<Chat>,
     selected_chat_id: Option<String>,
     messages: Vec<Message>,
+    chat_filter: ChatFilter,
+    show_new_chat: bool,
     new_chat_phone: String,
     search_query: String,
     search_results: Vec<Message>,
@@ -135,6 +238,8 @@ impl WahaDeskApp {
             chats: Vec::new(),
             selected_chat_id: None,
             messages: Vec::new(),
+            chat_filter: ChatFilter::All,
+            show_new_chat: false,
             new_chat_phone: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
@@ -210,7 +315,10 @@ impl WahaDeskApp {
                 AppEvent::ChatsLoaded {
                     account_id, chats, ..
                 } => {
-                    if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                    if self.selected_account_id.is_none()
+                        || self.selected_account_id.as_deref() == Some(account_id.as_str())
+                    {
+                        self.selected_account_id = Some(account_id);
                         self.chats = chats;
                     }
                 }
@@ -253,6 +361,11 @@ impl WahaDeskApp {
                                 },
                             );
                         }
+                        self.chats.sort_by(|a, b| {
+                            b.last_message_ts
+                                .unwrap_or(0)
+                                .cmp(&a.last_message_ts.unwrap_or(0))
+                        });
 
                         if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
                             if let Some(existing) = self
@@ -350,6 +463,11 @@ impl WahaDeskApp {
         self.accounts.iter_mut().find(|a| a.id == id)
     }
 
+    fn current_chat(&self) -> Option<&Chat> {
+        let id = self.selected_chat_id.as_deref()?;
+        self.chats.iter().find(|c| c.chat_id == id)
+    }
+
     fn trigger_send(&mut self) {
         if self.sending_in_flight || self.composer_text.trim().is_empty() {
             return;
@@ -372,294 +490,615 @@ impl WahaDeskApp {
 
 impl eframe::App for WahaDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Event-driven updates only — no fixed-timer repaint while idle (NFR-02, fixes A10).
         self.drain_events(ctx);
 
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("WahaDesk");
-                ui.separator();
-                if ui.button("Pengaturan & Remote WAHA").clicked() {
-                    self.last_test_result = None;
-                    let _ = self.worker.cmd_tx.send(AppCommand::LoadSecurityEvents);
-                    self.modal = ActiveModal::Settings;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(
-                            egui::RichText::new("Putuskan & Hapus Semua")
-                                .color(egui::Color32::from_rgb(220, 70, 70)),
-                        )
-                        .clicked()
-                    {
-                        self.modal = ActiveModal::ConfirmWipeAll;
-                    }
-                    ui.separator();
-                    if let Some(acc) = self.current_account() {
-                        let st = self
-                            .ws_states
-                            .get(&acc.instance_id)
-                            .unwrap_or(&WsConnectionState::Disconnected);
-                        let (label, color) = match st {
-                            WsConnectionState::Connected => (
-                                format!("Realtime Aktif ({})", acc.status),
-                                egui::Color32::from_rgb(80, 200, 120),
-                            ),
-                            WsConnectionState::Reconnecting {
-                                attempt,
-                                backoff_secs,
-                            } => (
-                                format!("Reconnect #{attempt} ({backoff_secs}d)"),
-                                egui::Color32::from_rgb(230, 180, 60),
-                            ),
-                            WsConnectionState::Disconnected => (
-                                format!("Offline ({})", acc.status),
-                                egui::Color32::from_rgb(150, 150, 150),
-                            ),
-                        };
-                        ui.colored_label(color, label);
-                    }
-                });
-            });
-        });
-
         if let Some(err) = self.banner_error.clone() {
-            egui::TopBottomPanel::top("error_banner").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("Galat: {err}"));
-                    if ui.small_button("Tutup").clicked() {
-                        self.banner_error = None;
-                    }
+            egui::TopBottomPanel::top("error_banner")
+                .frame(egui::Frame::new().fill(egui::Color32::from_rgb(75, 25, 25)).inner_margin(6.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(255, 160, 160), format!("Galat: {err}"));
+                        if ui.small_button("Tutup").clicked() {
+                            self.banner_error = None;
+                        }
+                    });
                 });
-            });
         }
 
         if let Some(info) = self.banner_info.clone() {
-            egui::TopBottomPanel::top("info_banner").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(80, 190, 120), info);
-                    if ui.small_button("Tutup").clicked() {
-                        self.banner_info = None;
-                    }
+            egui::TopBottomPanel::top("info_banner")
+                .frame(egui::Frame::new().fill(egui::Color32::from_rgb(16, 60, 48)).inner_margin(6.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(150, 240, 200), info);
+                        if ui.small_button("Tutup").clicked() {
+                            self.banner_info = None;
+                        }
+                    });
                 });
-            });
         }
 
-        egui::SidePanel::left("accounts_and_chats")
+        // Left Sidebar — WhatsApp Dark Mode
+        egui::SidePanel::left("whatsapp_sidebar")
             .resizable(true)
-            .default_width(300.0)
+            .default_width(350.0)
+            .min_width(290.0)
+            .frame(egui::Frame::new().fill(BG_SIDEBAR).inner_margin(10.0))
             .show(ctx, |ui| {
-                ui.strong("Akun WhatsApp");
-                for acc in self.accounts.clone() {
-                    let selected = self.selected_account_id.as_deref() == Some(acc.id.as_str());
-                    let label = format!(
-                        "{} [{}]",
-                        acc.display_name
-                            .as_deref()
-                            .unwrap_or(&acc.session_name),
-                        acc.status
+                // Sidebar Top Bar: Chats title + New Chat + Settings
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Chats")
+                            .size(22.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
                     );
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.selected_account_id = Some(acc.id.clone());
-                            self.selected_chat_id = None;
-                            self.messages.clear();
-                            let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
-                                account_id: acc.id.clone(),
-                            });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Pengaturan").clicked() {
+                            self.last_test_result = None;
+                            let _ = self.worker.cmd_tx.send(AppCommand::LoadSecurityEvents);
+                            self.modal = ActiveModal::Settings;
                         }
-                        if acc.status == "SCAN_QR_CODE" && ui.small_button("QR").clicked() {
-                            let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
-                                instance_id: acc.instance_id.clone(),
-                                session_name: acc.session_name.clone(),
-                            });
+                        let new_btn = egui::Button::new(
+                            egui::RichText::new("+ Baru").color(egui::Color32::WHITE).strong(),
+                        )
+                        .fill(ACCENT_GREEN);
+                        if ui.add(new_btn).clicked() {
+                            self.show_new_chat = !self.show_new_chat;
+                        }
+                    });
+                });
+
+                // Account strip (Embedded + Remote accounts)
+                if !self.accounts.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for acc in self.accounts.clone() {
+                            let selected =
+                                self.selected_account_id.as_deref() == Some(acc.id.as_str());
+                            let ws_ok = matches!(
+                                self.ws_states.get(&acc.instance_id),
+                                Some(WsConnectionState::Connected)
+                            );
+                            let dot = if ws_ok && acc.status == "WORKING" {
+                                "● "
+                            } else {
+                                "○ "
+                            };
+                            let label = format!(
+                                "{dot}{} [{}]",
+                                acc.display_name.as_deref().unwrap_or(&acc.session_name),
+                                acc.status
+                            );
+                            let text = if selected {
+                                egui::RichText::new(label).color(ACCENT_GREEN).strong()
+                            } else {
+                                egui::RichText::new(label).color(TEXT_MUTED)
+                            };
+                            if ui.selectable_label(selected, text).clicked() {
+                                self.selected_account_id = Some(acc.id.clone());
+                                self.selected_chat_id = None;
+                                self.messages.clear();
+                                let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
+                                    account_id: acc.id.clone(),
+                                });
+                            }
+                            if acc.status == "SCAN_QR_CODE" && ui.small_button("QR").clicked() {
+                                let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
+                                    instance_id: acc.instance_id.clone(),
+                                    session_name: acc.session_name.clone(),
+                                });
+                            }
                         }
                     });
                 }
 
-                ui.add_space(8.0);
-                ui.strong("Mulai Chat Baru");
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.new_chat_phone)
-                            .hint_text("62812xxxx...")
-                            .desired_width(180.0),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (enter || ui.small_button("+ Chat").clicked())
-                        && !self.new_chat_phone.trim().is_empty()
-                    {
-                        if let Some(acc_id) = self.selected_account_id.clone() {
-                            let phone = self.new_chat_phone.clone();
-                            self.new_chat_phone.clear();
-                            let _ = self.worker.cmd_tx.send(AppCommand::StartNewChat {
-                                account_id: acc_id,
-                                phone_or_jid: phone,
+                // New Chat inline box
+                if self.show_new_chat {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(BG_HEADER)
+                        .corner_radius(8.0)
+                        .inner_margin(6.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_chat_phone)
+                                        .hint_text("Nomor WA (mis. 62812...)")
+                                        .desired_width(ui.available_width() - 60.0),
+                                );
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (enter || ui.button("Buka").clicked())
+                                    && !self.new_chat_phone.trim().is_empty()
+                                {
+                                    if let Some(acc_id) = self.selected_account_id.clone() {
+                                        let phone = self.new_chat_phone.clone();
+                                        self.new_chat_phone.clear();
+                                        self.show_new_chat = false;
+                                        let _ = self.worker.cmd_tx.send(AppCommand::StartNewChat {
+                                            account_id: acc_id,
+                                            phone_or_jid: phone,
+                                        });
+                                    }
+                                }
                             });
-                        }
-                    }
-                });
+                        });
+                }
 
+                // Rounded Search Bar
                 ui.add_space(8.0);
-                ui.strong("Daftar Chat");
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .hint_text("Cari pesan lokal...")
-                            .desired_width(180.0),
-                    );
-                    if resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && !self.search_query.trim().is_empty()
-                    {
-                        if let Some(acc_id) = self.selected_account_id.clone() {
-                            let _ = self.worker.cmd_tx.send(AppCommand::SearchLocal {
-                                account_id: acc_id,
-                                query: self.search_query.trim().to_string(),
-                            });
-                        }
-                    }
-                    if ui.small_button("Cari").clicked() && !self.search_query.trim().is_empty() {
-                        if let Some(acc_id) = self.selected_account_id.clone() {
-                            let _ = self.worker.cmd_tx.send(AppCommand::SearchLocal {
-                                account_id: acc_id,
-                                query: self.search_query.trim().to_string(),
-                            });
-                        }
-                    }
-                });
+                egui::Frame::new()
+                    .fill(BG_HEADER)
+                    .corner_radius(18.0)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .frame(false)
+                                    .hint_text("Cari chat atau pesan (Enter)...")
+                                    .desired_width(ui.available_width() - 36.0),
+                            );
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.search_query.trim().is_empty()
+                            {
+                                if let Some(acc_id) = self.selected_account_id.clone() {
+                                    let _ = self.worker.cmd_tx.send(AppCommand::SearchLocal {
+                                        account_id: acc_id,
+                                        query: self.search_query.trim().to_string(),
+                                    });
+                                }
+                            }
+                            if !self.search_query.is_empty() && ui.small_button("x").clicked() {
+                                self.search_query.clear();
+                                self.search_results.clear();
+                            }
+                        });
+                    });
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for chat in self.chats.clone() {
-                        let is_selected =
-                            self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str());
-                        let title = if chat.unread_count > 0 {
-                            format!("{} ({})", chat.name, chat.unread_count)
+                // Filter Pills: All | Unread
+                ui.add_space(8.0);
+                let unread_chats = self.chats.iter().filter(|c| c.unread_count > 0).count();
+                ui.horizontal(|ui| {
+                    let all_btn = egui::Button::new(
+                        egui::RichText::new("All").color(if self.chat_filter == ChatFilter::All {
+                            egui::Color32::WHITE
                         } else {
-                            chat.name.clone()
-                        };
-                        if ui.selectable_label(is_selected, title).clicked() {
-                            self.selected_chat_id = Some(chat.chat_id.clone());
+                            TEXT_MUTED
+                        }),
+                    )
+                    .corner_radius(14.0)
+                    .fill(if self.chat_filter == ChatFilter::All {
+                        egui::Color32::from_rgb(10, 51, 44)
+                    } else {
+                        BG_HEADER
+                    });
+                    if ui.add(all_btn).clicked() {
+                        self.chat_filter = ChatFilter::All;
+                    }
+
+                    let unread_label = if unread_chats > 0 {
+                        format!("Unread {unread_chats}")
+                    } else {
+                        "Unread".to_string()
+                    };
+                    let unread_btn = egui::Button::new(egui::RichText::new(unread_label).color(
+                        if self.chat_filter == ChatFilter::Unread {
+                            egui::Color32::WHITE
+                        } else {
+                            TEXT_MUTED
+                        },
+                    ))
+                    .corner_radius(14.0)
+                    .fill(if self.chat_filter == ChatFilter::Unread {
+                        egui::Color32::from_rgb(10, 51, 44)
+                    } else {
+                        BG_HEADER
+                    });
+                    if ui.add(unread_btn).clicked() {
+                        self.chat_filter = ChatFilter::Unread;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Segarkan").clicked() {
                             if let Some(acc_id) = self.selected_account_id.clone() {
-                                let _ = self.worker.cmd_tx.send(AppCommand::SelectChat {
+                                let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
                                     account_id: acc_id,
-                                    chat_id: chat.chat_id.clone(),
                                 });
                             }
                         }
-                    }
+                    });
                 });
-            });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // Show scannable visual QR code prominently when pairing is required
-            if let Some(tex) = self.qr_texture.clone() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.heading("Tautkan WhatsApp dengan Kode QR");
-                    ui.add_space(8.0);
-                    ui.label("1. Buka WhatsApp di ponsel Anda");
-                    ui.label("2. Ketuk Menu / Pengaturan > Perangkat Tertaut > Tautkan Perangkat");
-                    ui.label("3. Arahkan kamera ke kode QR di bawah ini:");
-                    ui.add_space(12.0);
-                    ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(280.0, 280.0)));
-                    ui.add_space(10.0);
-                    if ui.button("Muat Ulang QR").clicked() {
-                        if let Some(acc) = self.current_account().cloned() {
-                            let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
-                                instance_id: acc.instance_id,
-                                session_name: acc.session_name,
+                ui.add_space(6.0);
+
+                // Chat List Cards
+                let q_lower = self.search_query.trim().to_ascii_lowercase();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        let visible_chats: Vec<Chat> = self
+                            .chats
+                            .iter()
+                            .filter(|c| {
+                                if self.chat_filter == ChatFilter::Unread && c.unread_count <= 0 {
+                                    return false;
+                                }
+                                if !q_lower.is_empty() {
+                                    let in_name = c.name.to_ascii_lowercase().contains(&q_lower);
+                                    let in_prev = c
+                                        .last_message_preview
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase()
+                                        .contains(&q_lower);
+                                    return in_name || in_prev;
+                                }
+                                true
+                            })
+                            .cloned()
+                            .collect();
+
+                        if visible_chats.is_empty() {
+                            ui.add_space(20.0);
+                            ui.centered_and_justified(|ui| {
+                                ui.colored_label(
+                                    TEXT_MUTED,
+                                    "Belum ada chat. Scan QR atau klik 'Segarkan'.",
+                                );
                             });
                         }
-                    }
-                });
-                return;
-            }
 
-            if !self.search_results.is_empty() {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(format!(
-                            "Hasil Pencarian Lokal ({} pesan)",
-                            self.search_results.len()
-                        ));
-                        if ui.small_button("Bersihkan").clicked() {
-                            self.search_results.clear();
+                        for chat in visible_chats {
+                            let is_selected =
+                                self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str());
+                            let card_fill = if is_selected {
+                                BG_CHAT_SELECTED
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+
+                            let resp = egui::Frame::new()
+                                .fill(card_fill)
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(8, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        draw_avatar(ui, &chat.name, 20.0);
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(truncate_preview(&chat.name, 24))
+                                                        .size(14.5)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let ts_str = format_short_time(
+                                                            chat.last_message_ts.unwrap_or(0),
+                                                        );
+                                                        let ts_color = if chat.unread_count > 0 {
+                                                            ACCENT_GREEN
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        };
+                                                        ui.label(
+                                                            egui::RichText::new(ts_str)
+                                                                .size(11.0)
+                                                                .color(ts_color),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                let prev = chat
+                                                    .last_message_preview
+                                                    .as_deref()
+                                                    .unwrap_or("");
+                                                ui.label(
+                                                    egui::RichText::new(truncate_preview(prev, 32))
+                                                        .size(12.5)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                if chat.unread_count > 0 {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            egui::Frame::new()
+                                                                .fill(ACCENT_GREEN)
+                                                                .corner_radius(10.0)
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(6, 1),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            chat.unread_count
+                                                                                .to_string(),
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .strong()
+                                                                        .color(BG_SIDEBAR),
+                                                                    );
+                                                                });
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+
+                            if resp.clicked() {
+                                self.selected_chat_id = Some(chat.chat_id.clone());
+                                if let Some(c) =
+                                    self.chats.iter_mut().find(|c| c.chat_id == chat.chat_id)
+                                {
+                                    c.unread_count = 0;
+                                }
+                                if let Some(acc_id) = self.selected_account_id.clone() {
+                                    let _ = self.worker.cmd_tx.send(AppCommand::SelectChat {
+                                        account_id: acc_id,
+                                        chat_id: chat.chat_id.clone(),
+                                    });
+                                }
+                            }
                         }
                     });
-                    for m in &self.search_results {
-                        ui.label(format!("[{}] {}", m.chat_id, m.body));
-                    }
-                });
-            }
+            });
 
-            let Some(chat_id) = self.selected_chat_id.clone() else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Pilih chat di panel kiri atau ketik nomor di 'Mulai Chat Baru'.");
-                });
-                return;
-            };
-
-            ui.strong(format!("Percakapan: {chat_id}"));
-
-            let available_h = (ui.available_height() - 95.0).max(120.0);
-            egui::ScrollArea::vertical()
-                .max_height(available_h)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for msg in &self.messages {
-                        let prefix = match msg.direction {
-                            MessageDirection::Outbound => "Anda",
-                            MessageDirection::Inbound => "Kontak",
-                        };
-                        let mut text = if msg.is_revoked {
-                            "[Pesan ditarik]".to_string()
-                        } else {
-                            msg.body.clone()
-                        };
-                        if msg.is_edited {
-                            text.push_str(" (diedit)");
+        // Right Main Panel — QR Pairing or WhatsApp Conversation View
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_CHAT_CANVAS).inner_margin(0.0))
+            .show(ctx, |ui| {
+                if let Some(tex) = self.qr_texture.clone() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        ui.label(
+                            egui::RichText::new("Tautkan WhatsApp dengan Kode QR")
+                                .size(22.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(10.0);
+                        ui.colored_label(TEXT_MUTED, "1. Buka WhatsApp di ponsel Anda");
+                        ui.colored_label(
+                            TEXT_MUTED,
+                            "2. Ketuk Menu / Pengaturan > Perangkat Tertaut > Tautkan Perangkat",
+                        );
+                        ui.colored_label(TEXT_MUTED, "3. Arahkan kamera ke kode QR di bawah ini");
+                        ui.add_space(16.0);
+                        egui::Frame::new()
+                            .fill(egui::Color32::WHITE)
+                            .corner_radius(12.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Image::new(&tex)
+                                        .fit_to_exact_size(egui::vec2(260.0, 260.0)),
+                                );
+                            });
+                        ui.add_space(14.0);
+                        if ui.button("Muat Ulang QR").clicked() {
+                            if let Some(acc) = self.current_account().cloned() {
+                                let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
+                                    instance_id: acc.instance_id,
+                                    session_name: acc.session_name,
+                                });
+                            }
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("{prefix}:"));
-                            ui.label(text);
+                    });
+                    return;
+                }
+
+                if !self.search_results.is_empty() {
+                    egui::Frame::new()
+                        .fill(BG_HEADER)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(format!(
+                                    "Hasil Pencarian Lokal ({} pesan)",
+                                    self.search_results.len()
+                                ));
+                                if ui.small_button("Bersihkan").clicked() {
+                                    self.search_results.clear();
+                                }
+                            });
+                            for m in self.search_results.iter().take(8) {
+                                ui.colored_label(TEXT_MUTED, format!("[{}] {}", m.chat_id, m.body));
+                            }
                         });
-                    }
-                });
+                }
 
-            if self.ambiguous_send_warning {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 180, 60),
-                    "Status kirim tidak pasti (timeout). Periksa apakah pesan sudah terkirim sebelum mengirim ulang (FR-008).",
-                );
-            }
+                let Some(chat_id) = self.selected_chat_id.clone() else {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("WahaDesk")
+                                    .size(28.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.colored_label(
+                                TEXT_MUTED,
+                                "Pilih percakapan di panel kiri atau klik '+ Baru' untuk memulai chat.",
+                            );
+                        });
+                    });
+                    return;
+                };
 
-            let is_read_only = self.current_account().map(|a| a.read_only).unwrap_or(false);
-            if is_read_only {
-                ui.colored_label(
-                    egui::Color32::from_rgb(200, 160, 70),
-                    "Mode baca-saja: API key tidak memiliki izin 'send' (FR-022).",
-                );
-            } else {
-                ui.horizontal(|ui| {
-                    let edit = ui.add_enabled(
-                        !self.sending_in_flight,
-                        egui::TextEdit::singleline(&mut self.composer_text)
-                            .hint_text("Tulis pesan (batas 10 pesan/menit per akun, FR-023)...")
-                            .desired_width(ui.available_width() - 90.0),
-                    );
-                    let enter_send = edit.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let btn_send = ui
-                        .add_enabled(!self.sending_in_flight, egui::Button::new("Kirim"))
-                        .clicked();
+                let chat_title = self
+                    .current_chat()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| chat_id.clone());
 
-                    if enter_send || btn_send {
-                        self.trigger_send();
-                    }
-                });
-            }
-        });
+                // Conversation Top Header
+                egui::Frame::new()
+                    .fill(BG_HEADER)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            draw_avatar(ui, &chat_title, 18.0);
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&chat_title)
+                                        .size(15.5)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&chat_id)
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Segarkan Pesan").clicked() {
+                                    if let Some(acc_id) = self.selected_account_id.clone() {
+                                        let _ = self.worker.cmd_tx.send(AppCommand::SelectChat {
+                                            account_id: acc_id,
+                                            chat_id: chat_id.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                // Conversation Message Bubbles
+                let composer_h = if self.ambiguous_send_warning { 92.0 } else { 64.0 };
+                let scroll_h = (ui.available_height() - composer_h).max(120.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_h)
+                    .auto_shrink([false; 2])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add_space(10.0);
+                        let max_bubble_w = (ui.available_width() * 0.68).clamp(240.0, 620.0);
+
+                        for msg in &self.messages {
+                            let is_out = msg.direction == MessageDirection::Outbound;
+                            let mut text = if msg.is_revoked {
+                                "[Pesan ditarik]".to_string()
+                            } else {
+                                msg.body.clone()
+                            };
+                            if msg.is_edited {
+                                text.push_str(" (diedit)");
+                            }
+                            let time_str = format_short_time(msg.timestamp);
+                            let bubble_fill = if is_out { BG_BUBBLE_OUT } else { BG_BUBBLE_IN };
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                let align = if is_out {
+                                    egui::Layout::right_to_left(egui::Align::Min)
+                                } else {
+                                    egui::Layout::left_to_right(egui::Align::Min)
+                                };
+                                ui.with_layout(align, |ui| {
+                                    ui.add_space(16.0);
+                                    egui::Frame::new()
+                                        .fill(bubble_fill)
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(max_bubble_w);
+                                            ui.vertical(|ui| {
+                                                // Plain-text rendering keeps XSS payloads literal
+                                                ui.label(
+                                                    egui::RichText::new(text)
+                                                        .size(14.0)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Min),
+                                                    |ui| {
+                                                        let meta = if is_out {
+                                                            format!("{time_str} ✓")
+                                                        } else {
+                                                            time_str
+                                                        };
+                                                        ui.label(
+                                                            egui::RichText::new(meta)
+                                                                .size(10.5)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                        ui.add_space(8.0);
+                    });
+
+                // Bottom Composer Bar
+                egui::Frame::new()
+                    .fill(BG_HEADER)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.ambiguous_send_warning {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(245, 195, 75),
+                                "Status kirim tidak pasti (timeout). Periksa dulu sebelum kirim ulang (FR-008).",
+                            );
+                        }
+
+                        let is_read_only =
+                            self.current_account().map(|a| a.read_only).unwrap_or(false);
+                        if is_read_only {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 175, 80),
+                                "Mode baca-saja: API key tidak memiliki izin 'send' (FR-022).",
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                let edit = ui.add_enabled(
+                                    !self.sending_in_flight,
+                                    egui::TextEdit::singleline(&mut self.composer_text)
+                                        .hint_text("Ketik pesan...")
+                                        .desired_width(ui.available_width() - 88.0),
+                                );
+                                let enter_send = edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let send_btn = egui::Button::new(
+                                    egui::RichText::new("Kirim")
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(ACCENT_GREEN)
+                                .corner_radius(8.0);
+                                let btn_send = ui
+                                    .add_enabled(!self.sending_in_flight, send_btn)
+                                    .clicked();
+
+                                if enter_send || btn_send {
+                                    self.trigger_send();
+                                }
+                            });
+                        }
+                    });
+            });
 
         self.render_modals(ctx);
     }
@@ -779,7 +1218,7 @@ impl WahaDeskApp {
 
                         ui.add_space(8.0);
                         ui.strong("Log Kejadian Keamanan Tersanitasi (FR-018)");
-                        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
                             if self.security_events.is_empty() {
                                 ui.label("Belum ada kejadian keamanan tercatat.");
                             } else {
@@ -795,11 +1234,22 @@ impl WahaDeskApp {
                             }
                         });
 
-                        ui.add_space(6.0);
-                        if ui.button("Tutup").clicked() {
-                            self.form_api_key.clear();
-                            self.modal = ActiveModal::None;
-                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(
+                                    egui::RichText::new("Putuskan & Hapus Semua Data")
+                                        .color(egui::Color32::from_rgb(235, 90, 90)),
+                                )
+                                .clicked()
+                            {
+                                self.modal = ActiveModal::ConfirmWipeAll;
+                            }
+                            if ui.button("Tutup").clicked() {
+                                self.form_api_key.clear();
+                                self.modal = ActiveModal::None;
+                            }
+                        });
                     });
             }
             ActiveModal::ConfirmWipeAll => {

@@ -278,7 +278,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 handle_waha_ws_event(&storage, &inst_id, env, &emit).await;
 
                                 // Auto-fetch visual QR when engine enters SCAN_QR_CODE
-                                if ev_kind == "session.status" {
+                                if ev_kind == "session.status" || ev_kind == "history.synced" {
                                     match new_status.as_deref() {
                                         Some("SCAN_QR_CODE") => {
                                             if let Ok(client) = build_client_for_instance(
@@ -411,7 +411,14 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     active_ws.insert(EMBEDDED_INSTANCE_ID.into(), active);
                                                 }
 
-                                                // Try fetching initial QR if already ready
+                                                // Sync existing chats from embedded engine immediately on startup
+                                                if let Ok(remote_chats) = client.list_chats(EMBEDDED_ACCOUNT_ID, "default", 50, 0).await {
+                                                    for c in &remote_chats {
+                                                        let _ = storage.upsert_chat(c).await;
+                                                    }
+                                                }
+
+                                                // Try fetching initial QR if pairing is needed
                                                 for _ in 0..10 {
                                                     if let Ok(qr_raw) = client.get_qr("default").await {
                                                         emit(AppEvent::QrLoaded {
@@ -423,6 +430,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     if let Ok(s) = client.list_sessions(true).await {
                                                         if s.first().map(|x| x.status.as_str()) == Some("WORKING") {
                                                             emit(AppEvent::QrCleared);
+                                                            if let Ok(remote_chats) = client.list_chats(EMBEDDED_ACCOUNT_ID, "default", 50, 0).await {
+                                                                for c in &remote_chats {
+                                                                    let _ = storage.upsert_chat(c).await;
+                                                                }
+                                                            }
                                                             break;
                                                         }
                                                     }

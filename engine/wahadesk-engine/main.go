@@ -232,7 +232,6 @@ func (e *Engine) startWhatsApp(ctx context.Context) {
 		for evt := range qrChan {
 			switch evt.Event {
 			case "code":
-				// Never write QR string to disk or log (FR-005).
 				e.mu.Lock()
 				e.latestQR = evt.Code
 				e.status = "SCAN_QR_CODE"
@@ -260,6 +259,31 @@ func (e *Engine) startWhatsApp(ctx context.Context) {
 	}
 }
 
+func (e *Engine) resolveChatName(chatID, fallback string) string {
+	if fallback != "" && fallback != chatID {
+		return fallback
+	}
+	if e.client != nil && e.client.Store != nil && e.client.Store.Contacts != nil {
+		if jid, err := types.ParseJID(chatID); err == nil {
+			if info, err := e.client.Store.Contacts.GetContact(context.Background(), jid); err == nil && info.Found {
+				if info.FullName != "" {
+					return info.FullName
+				}
+				if info.PushName != "" {
+					return info.PushName
+				}
+				if info.BusinessName != "" {
+					return info.BusinessName
+				}
+			}
+		}
+	}
+	if idx := strings.IndexByte(chatID, '@'); idx > 0 {
+		return chatID[:idx]
+	}
+	return chatID
+}
+
 func (e *Engine) onWAEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
@@ -284,11 +308,12 @@ func (e *Engine) onWAEvent(rawEvt any) {
 		}
 		ts := evt.Info.Timestamp.Unix()
 		msgID := evt.Info.ID
-		name := evt.Info.PushName
-		if name == "" || evt.Info.IsFromMe {
-			name = chatID
+		fallbackName := evt.Info.PushName
+		if evt.Info.IsFromMe {
+			fallbackName = ""
 		}
-		e.saveMessage(msgID, chatID, name, fromJID, toJID, evt.Info.IsFromMe, body, ts)
+		name := e.resolveChatName(chatID, fallbackName)
+		e.saveMessage(msgID, chatID, name, fromJID, toJID, evt.Info.IsFromMe, body, ts, -1)
 		e.broadcast(wsEnvelope{
 			ID:      msgID,
 			Event:   "message",
@@ -308,15 +333,21 @@ func (e *Engine) onWAEvent(rawEvt any) {
 		if evt.Data == nil {
 			return
 		}
+		syncedCount := 0
 		for _, conv := range evt.Data.GetConversations() {
 			chatID := conv.GetID()
-			if chatID == "" {
+			if chatID == "" || strings.HasSuffix(chatID, "@broadcast") {
 				continue
 			}
-			name := conv.GetName()
-			if name == "" {
-				name = chatID
+			rawName := conv.GetName()
+			if rawName == "" {
+				rawName = conv.GetDisplayName()
 			}
+			name := e.resolveChatName(chatID, rawName)
+			unread := int64(conv.GetUnreadCount())
+
+			var lastTS int64
+			var lastBody string
 			for _, hm := range conv.GetMessages() {
 				wm := hm.GetMessage()
 				if wm == nil {
@@ -333,9 +364,35 @@ func (e *Engine) onWAEvent(rawEvt any) {
 				}
 				fromMe := key.GetFromMe()
 				ts := int64(wm.GetMessageTimestamp())
-				e.saveMessage(msgID, chatID, name, chatID, chatID, fromMe, body, ts)
+				if ts >= lastTS {
+					lastTS = ts
+					lastBody = body
+				}
+				e.saveMessage(msgID, chatID, name, chatID, chatID, fromMe, body, ts, unread)
+				syncedCount++
+			}
+			if lastTS == 0 && conv.GetConversationTimestamp() > 0 {
+				lastTS = int64(conv.GetConversationTimestamp())
+				_, _ = e.cacheDB.Exec(`
+					INSERT INTO chats (chat_id, name, unread_count, last_message_ts, last_message_body)
+					VALUES (?, ?, ?, ?, ?)
+					ON CONFLICT(chat_id) DO UPDATE SET
+						name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+						unread_count = excluded.unread_count,
+						last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts)
+				`, chatID, name, unread, lastTS, lastBody)
 			}
 		}
+		// Notify desktop UI immediately so chat list auto-refreshes after HistorySync!
+		e.broadcast(wsEnvelope{
+			ID:      fmt.Sprintf("history-%d", time.Now().UnixNano()),
+			Event:   "history.synced",
+			Session: "default",
+			Payload: map[string]any{
+				"status":   "WORKING",
+				"messages": syncedCount,
+			},
+		})
 	}
 }
 
@@ -351,9 +408,15 @@ func extractText(m *waE2E.Message) string {
 	}
 	if img := m.GetImageMessage(); img != nil {
 		if cap := img.GetCaption(); cap != "" {
-			return "[Gambar] " + cap
+			return "[Foto] " + cap
 		}
-		return "[Gambar]"
+		return "[Foto]"
+	}
+	if vid := m.GetVideoMessage(); vid != nil {
+		if cap := vid.GetCaption(); cap != "" {
+			return "[Video] " + cap
+		}
+		return "[Video]"
 	}
 	if doc := m.GetDocumentMessage(); doc != nil {
 		if cap := doc.GetCaption(); cap != "" {
@@ -361,12 +424,18 @@ func extractText(m *waE2E.Message) string {
 		}
 		return "[Dokumen]"
 	}
+	if m.GetAudioMessage() != nil {
+		return "[Pesan Suara]"
+	}
+	if m.GetStickerMessage() != nil {
+		return "[Stiker]"
+	}
 	return ""
 }
 
-func (e *Engine) saveMessage(msgID, chatID, chatName, fromJID, toJID string, fromMe bool, body string, ts int64) {
+func (e *Engine) saveMessage(msgID, chatID, chatName, fromJID, toJID string, fromMe bool, body string, ts int64, explicitUnread int64) {
 	fromMeInt := 0
-	unreadInc := 1
+	unreadInc := int64(1)
 	if fromMe {
 		fromMeInt = 1
 		unreadInc = 0
@@ -377,15 +446,27 @@ func (e *Engine) saveMessage(msgID, chatID, chatName, fromJID, toJID string, fro
 		ON CONFLICT(message_id) DO UPDATE SET body = excluded.body
 	`, msgID, chatID, fromJID, toJID, fromMeInt, body, ts)
 
-	_, _ = e.cacheDB.Exec(`
-		INSERT INTO chats (chat_id, name, unread_count, last_message_ts, last_message_body)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(chat_id) DO UPDATE SET
-			name = CASE WHEN chats.name = chats.chat_id AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
-			unread_count = chats.unread_count + ?,
-			last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
-			last_message_body = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
-	`, chatID, chatName, unreadInc, ts, body, unreadInc)
+	if explicitUnread >= 0 {
+		_, _ = e.cacheDB.Exec(`
+			INSERT INTO chats (chat_id, name, unread_count, last_message_ts, last_message_body)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(chat_id) DO UPDATE SET
+				name = CASE WHEN excluded.name != '' AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+				unread_count = excluded.unread_count,
+				last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
+				last_message_body = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
+		`, chatID, chatName, explicitUnread, ts, body)
+	} else {
+		_, _ = e.cacheDB.Exec(`
+			INSERT INTO chats (chat_id, name, unread_count, last_message_ts, last_message_body)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(chat_id) DO UPDATE SET
+				name = CASE WHEN chats.name = chats.chat_id AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+				unread_count = chats.unread_count + ?,
+				last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
+				last_message_body = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
+		`, chatID, chatName, unreadInc, ts, body, unreadInc)
+	}
 }
 
 func (e *Engine) checkKey(candidate string) bool {
@@ -482,9 +563,10 @@ func (e *Engine) handleDefaultSessionRoutes(w http.ResponseWriter, r *http.Reque
 			var id, name, body string
 			var unread, ts int64
 			if err := rows.Scan(&id, &name, &unread, &ts, &body); err == nil {
+				resolvedName := e.resolveChatName(id, name)
 				out = append(out, map[string]any{
 					"id":          id,
-					"name":        name,
+					"name":        resolvedName,
 					"unreadCount": unread,
 					"lastMessage": map[string]any{
 						"body":      body,
@@ -568,7 +650,8 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 	}
 
 	chatStr := jid.ToNonAD().String()
-	e.saveMessage(resp.ID, chatStr, chatStr, chatStr, chatStr, true, req.Text, resp.Timestamp.Unix())
+	name := e.resolveChatName(chatStr, "")
+	e.saveMessage(resp.ID, chatStr, name, chatStr, chatStr, true, req.Text, resp.Timestamp.Unix(), -1)
 	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID})
 }
 
