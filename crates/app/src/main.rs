@@ -1246,6 +1246,7 @@ impl WahaDeskApp {
 
                 let active_acc = self.selected_account_id.clone();
                 egui::ScrollArea::vertical()
+                    .id_salt(("chat_msgs", &chat_id))
                     .max_height(scroll_h)
                     .auto_shrink([false; 2])
                     .stick_to_bottom(true)

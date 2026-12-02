@@ -288,7 +288,9 @@ impl Storage {
             "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(account_id, message_id) DO UPDATE SET
+               msg_type = excluded.msg_type,
                body = excluded.body,
+               media_ref = COALESCE(excluded.media_ref, messages.media_ref),
                ack = MAX(messages.ack, excluded.ack),
                is_edited = MAX(messages.is_edited, excluded.is_edited),
                is_revoked = MAX(messages.is_revoked, excluded.is_revoked)",
