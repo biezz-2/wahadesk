@@ -257,25 +257,31 @@ pub fn render_status_empty_panel(ui: &mut egui::Ui) {
         });
 }
 
+pub enum StatusViewerAction {
+    None,
+    OpenMedia { status_id: String },
+    SendReply { sender_jid: String, sender_name: String, text: String },
+}
+
 /// Screen 9: Status Viewer Fullscreen Overlay (1440x900, bg #0B0C0C)
-/// - Top Left Back Button (40x40, #1E2020)
-/// - Top Right Close Button (40x40, #1E2020)
-/// - Right Next Status Button (48x48, #1E2020)
-/// - Centered Status Stage Container (460x840, #141617)
+/// Renders REAL WhatsApp Status photo/video media, caption, and live WhatsApp reply bar.
 pub fn render_status_viewer_overlay(
     ctx: &egui::Context,
     statuses: &mut [StatusItem],
     active_idx: &mut Option<usize>,
+    media_textures: &HashMap<String, egui::TextureHandle>,
     reply_draft: &mut String,
-) -> Option<String> {
-    let idx = (*active_idx)?;
+) -> StatusViewerAction {
+    let Some(idx) = *active_idx else {
+        return StatusViewerAction::None;
+    };
     if idx >= statuses.len() {
         *active_idx = None;
-        return None;
+        return StatusViewerAction::None;
     }
     statuses[idx].viewed = true;
 
-    let mut notice = None;
+    let mut action = StatusViewerAction::None;
     let screen = ctx.screen_rect();
 
     egui::Area::new(egui::Id::new("figcraft_status_viewer_overlay"))
@@ -432,30 +438,135 @@ pub fn render_status_viewer_overlay(
                             });
                         });
 
-                        // Center stage content
+                        // Center stage content (real photo/video media + caption)
                         let mid_h = (stage_h - 190.0).max(160.0);
+                        let is_media = matches!(st.msg_type.as_str(), "image" | "video" | "gif");
+                        let is_video = matches!(st.msg_type.as_str(), "video" | "gif");
+                        let avail_w = ui.available_width();
+
                         ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), mid_h),
-                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                            egui::vec2(avail_w, mid_h),
+                            egui::Layout::top_down(egui::Align::Center),
                             |ui| {
-                                egui::Frame::new()
-                                    .fill(st.accent)
-                                    .corner_radius(egui::CornerRadius::same(14))
-                                    .inner_margin(egui::Margin::same(28))
-                                    .show(ui, |ui| {
+                                ui.add_space(12.0);
+                                if let Some(tex) = media_textures.get(&st.id) {
+                                    let tex_sz = tex.size_vec2();
+                                    let max_w = (avail_w - 16.0).max(160.0);
+                                    let max_h = (mid_h - 110.0).max(160.0);
+                                    let scale = (max_w / tex_sz.x.max(1.0))
+                                        .min(max_h / tex_sz.y.max(1.0))
+                                        .min(1.5);
+                                    let disp = egui::vec2(tex_sz.x * scale, tex_sz.y * scale);
+                                    let img_resp = ui.add(
+                                        egui::Image::new((tex.id(), disp))
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    if img_resp.on_hover_text("Klik untuk membuka media penuh").clicked() {
+                                        action = StatusViewerAction::OpenMedia {
+                                            status_id: st.id.clone(),
+                                        };
+                                    }
+                                    if is_video {
+                                        ui.add_space(10.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("▶ Putar Video Status")
+                                                        .strong()
+                                                        .size(13.0)
+                                                        .color(egui::Color32::from_rgb(0x0A, 0x0A, 0x0A)),
+                                                )
+                                                .fill(ACCENT_GREEN)
+                                                .corner_radius(egui::CornerRadius::same(18))
+                                                .min_size(egui::vec2(170.0, 34.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = StatusViewerAction::OpenMedia {
+                                                status_id: st.id.clone(),
+                                            };
+                                        }
+                                    }
+                                    let clean_cap = st
+                                        .caption
+                                        .trim_start_matches("[Gambar]")
+                                        .trim_start_matches("[Video]")
+                                        .trim_start_matches("[GIF]")
+                                        .trim();
+                                    if !clean_cap.is_empty() {
+                                        ui.add_space(10.0);
                                         ui.label(
-                                            egui::RichText::new(&st.caption)
-                                                .size(22.0)
+                                            egui::RichText::new(clean_cap)
+                                                .size(15.0)
                                                 .color(TEXT_BRIGHT),
                                         );
-                                    });
+                                    }
+                                } else if is_media {
+                                    ui.add_space(80.0);
+                                    ui.spinner();
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new(if is_video {
+                                            "Memuat video status..."
+                                        } else {
+                                            "Memuat foto status..."
+                                        })
+                                        .size(14.0)
+                                        .color(TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(12.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(if is_video {
+                                                    "▶ Unduh & Putar Video"
+                                                } else {
+                                                    "🖼 Unduh & Buka Foto"
+                                                })
+                                                .strong()
+                                                .size(13.0)
+                                                .color(egui::Color32::from_rgb(0x0A, 0x0A, 0x0A)),
+                                            )
+                                            .fill(ACCENT_GREEN)
+                                            .corner_radius(egui::CornerRadius::same(18))
+                                            .min_size(egui::vec2(180.0, 36.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = StatusViewerAction::OpenMedia {
+                                            status_id: st.id.clone(),
+                                        };
+                                    }
+                                    if !st.caption.is_empty() {
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            egui::RichText::new(&st.caption)
+                                                .size(14.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    }
+                                } else {
+                                    ui.add_space(60.0);
+                                    egui::Frame::new()
+                                        .fill(st.accent)
+                                        .corner_radius(egui::CornerRadius::same(14))
+                                        .inner_margin(egui::Margin::same(28))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&st.caption)
+                                                    .size(22.0)
+                                                    .color(TEXT_BRIGHT),
+                                            );
+                                        });
+                                }
                             },
                         );
 
-                        // Bottom reply input
+                        // Bottom reply input (sends real WhatsApp message!)
                         ui.horizontal(|ui| {
                             let resp = ui.add_sized(
-                                [ui.available_width() - 68.0, 38.0],
+                                [ui.available_width() - 78.0, 38.0],
                                 egui::TextEdit::singleline(reply_draft)
                                     .hint_text("Balas status...")
                                     .margin(egui::Margin::symmetric(12, 8)),
@@ -469,17 +580,18 @@ pub fn render_status_viewer_overlay(
                                             .color(egui::Color32::from_rgb(0x0A, 0x0A, 0x0A)),
                                     )
                                     .fill(ACCENT_GREEN)
-                                    .corner_radius(egui::CornerRadius::same(18)),
+                                    .corner_radius(egui::CornerRadius::same(18))
+                                    .min_size(egui::vec2(66.0, 36.0)),
                                 )
                                 .clicked()
                                 || (resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                             if send && !reply_draft.trim().is_empty() {
-                                notice = Some(format!(
-                                    "Balasan ke status {} dicatat: \"{}\"",
-                                    st.name,
-                                    reply_draft.trim()
-                                ));
+                                action = StatusViewerAction::SendReply {
+                                    sender_jid: st.sender_jid.clone(),
+                                    sender_name: st.name.clone(),
+                                    text: reply_draft.trim().to_string(),
+                                };
                                 reply_draft.clear();
                             }
                         });
@@ -487,5 +599,5 @@ pub fn render_status_viewer_overlay(
             });
         });
 
-    notice
+    action
 }

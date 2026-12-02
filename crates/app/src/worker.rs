@@ -864,7 +864,24 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        if acc.status == "SCAN_QR_CODE" {
+                                        let mut live_status = acc.status.clone();
+                                        if let Ok(sessions) = client.list_sessions(true).await {
+                                            if let Some(live) = sessions.iter().find(|s| s.name == acc.session_name) {
+                                                live_status = live.status.clone();
+                                                if live.status != acc.status {
+                                                    let mut updated_acc = acc.clone();
+                                                    updated_acc.status = live.status.clone();
+                                                    if live.me_id.is_some() {
+                                                        updated_acc.me_id = live.me_id.clone();
+                                                    }
+                                                    if live.me_push_name.is_some() {
+                                                        updated_acc.display_name = live.me_push_name.clone();
+                                                    }
+                                                    let _ = storage.upsert_account(&updated_acc).await;
+                                                }
+                                            }
+                                        }
+                                        if live_status == "SCAN_QR_CODE" {
                                             if let Ok(qr_raw) = client.get_qr(&acc.session_name).await {
                                                 emit(AppEvent::QrLoaded {
                                                     session_name: acc.session_name.clone(),

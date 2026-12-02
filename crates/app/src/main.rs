@@ -307,6 +307,8 @@ struct WahaDeskApp {
     label_filter_anchor: egui::Pos2,
     selected_label: Option<String>,
     favorite_chats: HashSet<String>,
+    muted_chats: HashSet<String>,
+    chat_labels: HashMap<String, HashSet<String>>,
     statuses: Vec<StatusItem>,
     active_status_idx: Option<usize>,
     status_reply_draft: String,
@@ -383,6 +385,8 @@ impl WahaDeskApp {
             label_filter_anchor: egui::pos2(0.0, 0.0),
             selected_label: None,
             favorite_chats: HashSet::new(),
+            muted_chats: HashSet::new(),
+            chat_labels: HashMap::new(),
             statuses: Vec::new(),
             active_status_idx: None,
             status_reply_draft: String::new(),
@@ -442,11 +446,11 @@ impl WahaDeskApp {
                     qr_raw,
                 } => {
                     let has_working = self.accounts.iter().any(|a| a.status == "WORKING");
-                    let is_selected_sess = self
-                        .current_account()
-                        .map(|a| a.session_name == session_name)
-                        .unwrap_or(false);
-                    if !has_working || self.explicit_qr_mode || is_selected_sess {
+                    let target_is_working = self
+                        .accounts
+                        .iter()
+                        .any(|a| a.session_name == session_name && a.status == "WORKING");
+                    if !target_is_working && (!has_working || self.explicit_qr_mode) {
                         self.qr_session = Some(session_name);
                         self.qr_texture = build_qr_texture(ctx, &qr_raw);
                         if self.explicit_qr_mode {
@@ -488,6 +492,17 @@ impl WahaDeskApp {
                                     let _ = self.worker.cmd_tx.send(AppCommand::FetchAvatar {
                                         account_id: acc_id.clone(),
                                         chat_id: rs.sender_jid.clone(),
+                                    });
+                                }
+                                if matches!(rs.msg_type.as_str(), "image" | "video" | "gif")
+                                    && !self.media_textures.contains_key(&rs.id)
+                                    && self.media_requested.insert(rs.id.clone())
+                                {
+                                    let _ = self.worker.cmd_tx.send(AppCommand::FetchMedia {
+                                        account_id: acc_id.clone(),
+                                        message_id: rs.id.clone(),
+                                        open_after: false,
+                                        thumb_only: true,
                                     });
                                 }
                             }
@@ -1022,7 +1037,33 @@ impl eframe::App for WahaDeskApp {
                 self.right_drawer = RightDrawerMode::None;
             }
             ui::overlays::ChatMenuAction::Notify(msg) => {
-                self.banner_info = Some(msg);
+                if msg.contains("disenyapkan") {
+                    if let Some(cid) = self.selected_chat_id.clone() {
+                        if self.muted_chats.remove(&cid) {
+                            self.banner_info = Some("Notifikasi obrolan diaktifkan kembali".into());
+                        } else {
+                            self.muted_chats.insert(cid);
+                            self.banner_info = Some("Notifikasi obrolan disenyapkan".into());
+                        }
+                    }
+                } else if msg.contains("label") {
+                    if let Some(cid) = self.selected_chat_id.clone() {
+                        let lbl = self
+                            .selected_label
+                            .clone()
+                            .unwrap_or_else(|| "Penting".to_string());
+                        self.chat_labels
+                            .entry(cid)
+                            .or_default()
+                            .insert(lbl.clone());
+                        self.banner_info = Some(format!("Obrolan ditambahkan ke daftar '{lbl}'"));
+                    }
+                } else if msg.contains("Privasi") {
+                    self.nav_tab = NavTab::Settings;
+                    self.settings_section = SettingsSection::Privacy;
+                } else {
+                    self.banner_info = Some(msg);
+                }
             }
             ui::overlays::ChatMenuAction::None => {}
         }
@@ -1038,13 +1079,41 @@ impl eframe::App for WahaDeskApp {
         }
 
         // Screen 9: Status Viewer Fullscreen Overlay (#0B0C0C)
-        if let Some(notice) = ui::status_view::render_status_viewer_overlay(
+        match ui::status_view::render_status_viewer_overlay(
             ctx,
             &mut self.statuses,
             &mut self.active_status_idx,
+            &self.media_textures,
             &mut self.status_reply_draft,
         ) {
-            self.banner_info = Some(notice);
+            ui::status_view::StatusViewerAction::OpenMedia { status_id } => {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    let _ = self.worker.cmd_tx.send(AppCommand::FetchMedia {
+                        account_id: acc_id,
+                        message_id: status_id,
+                        open_after: true,
+                        thumb_only: false,
+                    });
+                }
+            }
+            ui::status_view::StatusViewerAction::SendReply {
+                sender_jid,
+                sender_name,
+                text,
+            } => {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    if !sender_jid.is_empty() {
+                        let _ = self.worker.cmd_tx.send(AppCommand::SendMessage {
+                            account_id: acc_id,
+                            chat_id: sender_jid,
+                            text,
+                            reply_to: None,
+                        });
+                        self.banner_info = Some(format!("Balasan status dikirim ke {sender_name}"));
+                    }
+                }
+            }
+            ui::status_view::StatusViewerAction::None => {}
         }
 
         // Screens 14, 15, 16: Media Hub Modal (1152x812, radius 18px, scrim rgba(11,12,12,0.72))
@@ -1117,6 +1186,18 @@ impl WahaDeskApp {
                 ) {
                     ui::status_view::StatusSidebarAction::OpenStatus(idx) => {
                         self.active_status_idx = Some(idx);
+                        if let (Some(acc_id), Some(st)) = (self.selected_account_id.clone(), self.statuses.get(idx)) {
+                            if matches!(st.msg_type.as_str(), "image" | "video" | "gif")
+                                && !self.media_textures.contains_key(&st.id)
+                            {
+                                let _ = self.worker.cmd_tx.send(AppCommand::FetchMedia {
+                                    account_id: acc_id,
+                                    message_id: st.id.clone(),
+                                    open_after: false,
+                                    thumb_only: false,
+                                });
+                            }
+                        }
                     }
                     ui::status_view::StatusSidebarAction::Refresh => {
                         if let Some(acc_id) = self.selected_account_id.clone() {
@@ -1191,11 +1272,17 @@ impl WahaDeskApp {
                             self.selected_account_id = Some(acc.id.clone());
                             self.selected_chat_id = None;
                             self.messages.clear();
+                            if acc.status == "WORKING" {
+                                self.explicit_qr_mode = false;
+                                self.qr_texture = None;
+                                self.qr_session = None;
+                            }
                             let _ = self.worker.cmd_tx.send(AppCommand::SelectAccount {
                                 account_id: acc.id.clone(),
                             });
                         }
                         if acc.status == "SCAN_QR_CODE" && ui.small_button("QR").clicked() {
+                            self.explicit_qr_mode = true;
                             let _ = self.worker.cmd_tx.send(AppCommand::FetchQr {
                                 instance_id: acc.instance_id.clone(),
                                 session_name: acc.session_name.clone(),
@@ -1512,6 +1599,16 @@ impl WahaDeskApp {
                         };
                         if !matches_tab {
                             return false;
+                        }
+                        if let Some(ref lbl) = self.selected_label {
+                            let has_lbl = self
+                                .chat_labels
+                                .get(&c.chat_id)
+                                .map(|set| set.contains(lbl))
+                                .unwrap_or(false);
+                            if !has_lbl {
+                                return false;
+                            }
                         }
                         if !q_lower.is_empty() {
                             let in_name = c.name.to_ascii_lowercase().contains(&q_lower);
@@ -2902,6 +2999,11 @@ impl WahaDeskApp {
                                                 }
                                                 if ui.small_button("Buka Chat").clicked() {
                                                     self.selected_account_id = Some(acc.id.clone());
+                                                    if acc.status == "WORKING" {
+                                                        self.explicit_qr_mode = false;
+                                                        self.qr_texture = None;
+                                                        self.qr_session = None;
+                                                    }
                                                     self.nav_tab = NavTab::Chats;
                                                     let _ = self.worker.cmd_tx.send(
                                                         AppCommand::SelectAccount {
