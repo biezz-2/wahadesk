@@ -54,11 +54,15 @@ pub enum MediaHubTab {
 
 #[derive(Debug, Clone)]
 pub struct StatusItem {
-    #[allow(dead_code)]
     pub id: String,
+    pub sender_jid: String,
     pub name: String,
     pub timestamp_label: String,
     pub caption: String,
+    #[allow(dead_code)]
+    pub msg_type: String,
+    #[allow(dead_code)]
+    pub media_path: Option<String>,
     pub accent: egui::Color32,
     pub viewed: bool,
 }
@@ -91,67 +95,6 @@ pub const DEFAULT_LABELS: &[(&str, egui::Color32)] = &[
     ("Tindak lanjut", egui::Color32::from_rgb(0xA7, 0x91, 0xFF)),
     ("Prospek", egui::Color32::from_rgb(0x53, 0xBD, 0xEB)),
 ];
-
-pub fn default_status_items() -> Vec<StatusItem> {
-    vec![
-        StatusItem {
-            id: "st_1".into(),
-            name: "Nazriel muna".into(),
-            timestamp_label: "Hari ini pukul 21.40".into(),
-            caption: "Ngoding santai malam ini bareng tim.".into(),
-            accent: egui::Color32::from_rgb(0x2A, 0x39, 0x42),
-            viewed: false,
-        },
-        StatusItem {
-            id: "st_2".into(),
-            name: "malik マリク".into(),
-            timestamp_label: "Hari ini pukul 20.15".into(),
-            caption: "Deploy production mulus tanpa drama 🚀".into(),
-            accent: egui::Color32::from_rgb(0x3B, 0x4A, 0x54),
-            viewed: false,
-        },
-        StatusItem {
-            id: "st_3".into(),
-            name: "kang ihsan".into(),
-            timestamp_label: "Hari ini pukul 19.02".into(),
-            caption: "Ngopi dulu di Bandung sebelum standup.".into(),
-            accent: egui::Color32::from_rgb(0x24, 0x4A, 0x3E),
-            viewed: false,
-        },
-        StatusItem {
-            id: "st_4".into(),
-            name: "fdllhcy".into(),
-            timestamp_label: "Hari ini pukul 17.48".into(),
-            caption: "Review UI baru 1:1 persis kanvas!".into(),
-            accent: egui::Color32::from_rgb(0x4B, 0x3B, 0x5C),
-            viewed: false,
-        },
-        StatusItem {
-            id: "st_5".into(),
-            name: "HANIF_AVIATION".into(),
-            timestamp_label: "Hari ini pukul 16.10".into(),
-            caption: "Clear skies over West Java ✈️".into(),
-            accent: egui::Color32::from_rgb(0x33, 0x41, 0x55),
-            viewed: false,
-        },
-        StatusItem {
-            id: "st_6".into(),
-            name: "A sakhi".into(),
-            timestamp_label: "Kemarin pukul 23.12".into(),
-            caption: "Late night commit.".into(),
-            accent: egui::Color32::from_rgb(0x4D, 0x3D, 0x2A),
-            viewed: true,
-        },
-        StatusItem {
-            id: "st_7".into(),
-            name: "Nesa Putri".into(),
-            timestamp_label: "Kemarin pukul 21.05".into(),
-            caption: "Selamat istirahat semuanya ✨".into(),
-            accent: egui::Color32::from_rgb(0x2A, 0x4A, 0x4D),
-            viewed: true,
-        },
-    ]
-}
 
 /// Extract URLs (`http://` or `https://`) from a message body.
 pub fn extract_urls(text: &str) -> Vec<String> {

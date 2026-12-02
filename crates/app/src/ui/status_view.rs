@@ -1,15 +1,23 @@
 use crate::theme::*;
 use crate::ui::StatusItem;
 use eframe::egui;
+use std::collections::HashMap;
 
 /// Screen 8: Col 2 — Status List Drawer (412px, bg #161717)
 /// Returns Some(index) if user clicked a status to open Screen 9 (Status Viewer).
+pub enum StatusSidebarAction {
+    None,
+    OpenStatus(usize),
+    Refresh,
+}
+
 pub fn render_status_sidebar(
     ui: &mut egui::Ui,
     statuses: &[StatusItem],
+    avatar_textures: &HashMap<String, egui::TextureHandle>,
     my_name: &str,
-) -> Option<usize> {
-    let mut clicked_idx = None;
+) -> StatusSidebarAction {
+    let mut action = StatusSidebarAction::None;
 
     // 64px Status Header
     egui::Frame::new()
@@ -26,9 +34,16 @@ pub fn render_status_sidebar(
                         .color(TEXT_BRIGHT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("⋮").size(18.0).color(ICON_MUTED));
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new("+").size(20.0).color(ICON_MUTED));
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("↻").size(17.0).color(ICON_MUTED))
+                                .frame(false),
+                        )
+                        .on_hover_text("Segarkan pembaruan status asli")
+                        .clicked()
+                    {
+                        action = StatusSidebarAction::Refresh;
+                    }
                 });
             });
         });
@@ -94,36 +109,53 @@ pub fn render_status_sidebar(
                 ACCENT_TEAL,
             );
 
-            for (idx, st) in statuses.iter().enumerate().filter(|(_, s)| !s.viewed) {
-                if status_row(ui, st, true) {
-                    clicked_idx = Some(idx);
+            if statuses.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("Belum ada pembaruan status dari kontak Anda")
+                            .size(13.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Status WhatsApp baru akan muncul otomatis di sini.")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            } else {
+                for (idx, st) in statuses.iter().enumerate().filter(|(_, s)| !s.viewed) {
+                    if status_row(ui, st, avatar_textures.get(&st.sender_jid), true) {
+                        action = StatusSidebarAction::OpenStatus(idx);
+                    }
                 }
-            }
 
-            // Section TELAH DILIHAT (#8696A0)
-            let (sec2, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 40.0),
-                egui::Sense::hover(),
-            );
-            ui.painter().text(
-                egui::pos2(sec2.left() + 20.0, sec2.center().y),
-                egui::Align2::LEFT_CENTER,
-                "TELAH DILIHAT",
-                egui::FontId::proportional(12.5),
-                TEXT_SECONDARY,
-            );
+                // Section TELAH DILIHAT (#8696A0)
+                let (sec2, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 40.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().text(
+                    egui::pos2(sec2.left() + 20.0, sec2.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "TELAH DILIHAT",
+                    egui::FontId::proportional(12.5),
+                    TEXT_SECONDARY,
+                );
 
-            for (idx, st) in statuses.iter().enumerate().filter(|(_, s)| s.viewed) {
-                if status_row(ui, st, false) {
-                    clicked_idx = Some(idx);
+                for (idx, st) in statuses.iter().enumerate().filter(|(_, s)| s.viewed) {
+                    if status_row(ui, st, avatar_textures.get(&st.sender_jid), false) {
+                        action = StatusSidebarAction::OpenStatus(idx);
+                    }
                 }
             }
         });
 
-    clicked_idx
+    action
 }
 
-fn status_row(ui: &mut egui::Ui, st: &StatusItem, is_new: bool) -> bool {
+fn status_row(ui: &mut egui::Ui, st: &StatusItem, avatar: Option<&egui::TextureHandle>, is_new: bool) -> bool {
     let (r, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 68.0), egui::Sense::click());
     if resp.hovered() {
@@ -137,21 +169,31 @@ fn status_row(ui: &mut egui::Ui, st: &StatusItem, is_new: bool) -> bool {
     let ring_color = if is_new { ACCENT_GREEN } else { TEXT_SECONDARY };
     ui.painter()
         .circle_stroke(center, 24.0, egui::Stroke::new(2.2_f32, ring_color));
-    ui.painter().circle_filled(center, 20.5, st.accent);
-    let initials: String = st
-        .name
-        .split_whitespace()
-        .take(2)
-        .filter_map(|w| w.chars().next())
-        .collect::<String>()
-        .to_uppercase();
-    ui.painter().text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        initials,
-        egui::FontId::proportional(13.5),
-        TEXT_BRIGHT,
-    );
+    if let Some(tex) = avatar {
+        let av_rect = egui::Rect::from_center_size(center, egui::vec2(41.0, 41.0));
+        ui.painter().image(
+            tex.id(),
+            av_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        ui.painter().circle_filled(center, 20.5, st.accent);
+        let initials: String = st
+            .name
+            .split_whitespace()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .collect::<String>()
+            .to_uppercase();
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            initials,
+            egui::FontId::proportional(13.5),
+            TEXT_BRIGHT,
+        );
+    }
 
     ui.painter().text(
         egui::pos2(r.left() + 82.0, r.center().y - 10.0),

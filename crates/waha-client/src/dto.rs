@@ -267,3 +267,21 @@ mod tests {
         assert_eq!(info.me_id.as_deref(), Some("6281234567890@c.us"));
     }
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusDto {
+    pub id: String,
+    #[serde(default)]
+    pub sender_jid: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub msg_type: String,
+    #[serde(default)]
+    pub media_path: String,
+    #[serde(default)]
+    pub timestamp: i64,
+}

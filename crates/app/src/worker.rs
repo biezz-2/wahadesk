@@ -14,7 +14,7 @@ use wahadesk_core::{
 };
 use wahadesk_storage::{Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
-    spawn_ws_listener, KeyringStore, MessageDto, SendOutcome, WahaClient, WsAuthMode,
+    spawn_ws_listener, KeyringStore, MessageDto, SendOutcome, StatusDto, WahaClient, WsAuthMode,
     WsClientEvent, WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
 };
 
@@ -117,6 +117,9 @@ pub enum AppCommand {
     LoadStickers {
         account_id: String,
     },
+    LoadStatuses {
+        account_id: String,
+    },
     SearchLocal {
         account_id: String,
         query: String,
@@ -143,6 +146,7 @@ pub enum AppEvent {
         auto_select_account: Option<String>,
     },
     ConnectionTested(ConnectionTestResult),
+    StatusesLoaded(Vec<StatusDto>),
     InstanceSaved(WahaInstance),
     SessionsRefreshed {
         instance_id: String,
@@ -1437,6 +1441,28 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     });
                                                     ctx_bg.request_repaint();
                                                 }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            AppCommand::LoadStatuses { account_id } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        let evt_tx_bg = evt_tx.clone();
+                                        let ctx_bg = ctx.clone();
+                                        let sess = acc.session_name.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(list) = client.list_statuses(&sess).await {
+                                                let _ = evt_tx_bg.send(AppEvent::StatusesLoaded(list));
+                                                ctx_bg.request_repaint();
                                             }
                                         });
                                     }

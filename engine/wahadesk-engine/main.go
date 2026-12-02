@@ -746,6 +746,32 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		var stickersToSync []struct {
 			msgID, mime, protoB64 string
 		}
+		// Ingest real WhatsApp Status V3 updates from HistorySync
+		for _, wm := range evt.Data.GetStatusV3Messages() {
+			if wm == nil {
+				continue
+			}
+			em := extractMessageAndMedia(wm.GetMessage())
+			if em.body == "" {
+				continue
+			}
+			key := wm.GetKey()
+			msgID := key.GetID()
+			if msgID == "" {
+				continue
+			}
+			fromMe := key.GetFromMe()
+			fromJID := wm.GetParticipant()
+			if fromJID == "" {
+				fromJID = key.GetParticipant()
+			}
+			if fromJID == "" {
+				fromJID = key.GetRemoteJID()
+			}
+			ts := int64(wm.GetMessageTimestamp())
+			e.saveMessage(r.name, msgID, "status@broadcast", "Status", fromJID, "status@broadcast", fromMe, em, ts, -1, 0, 0, 0)
+		}
+
 		for _, conv := range evt.Data.GetConversations() {
 			chatID := conv.GetID()
 			if chatID == "" || strings.HasSuffix(chatID, "@broadcast") {
@@ -876,6 +902,9 @@ func (e *Engine) saveMessage(
 			quoted_body = CASE WHEN excluded.quoted_body != '' THEN excluded.quoted_body ELSE messages.quoted_body END
 	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, senderName, senderPhone, em.quotedID, em.quotedSender, em.quotedBody, ts)
 
+	if chatID == "status@broadcast" {
+		return
+	}
 	if explicitUnread >= 0 {
 		archVal := int64(0)
 		if archived > 0 {
@@ -1184,6 +1213,43 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 	}
 
 	switch {
+	case sub == "statuses":
+		rows, err := e.cacheDB.Query(`
+			SELECT message_id, from_jid, body, msg_type, media_local_path, timestamp, COALESCE(sender_name, '')
+			FROM messages
+			WHERE session_name = ? AND chat_id = 'status@broadcast'
+			ORDER BY timestamp DESC
+			LIMIT 100`, sessName)
+		if err != nil {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		defer rows.Close()
+		out := make([]map[string]any, 0)
+		for rows.Next() {
+			var id, fromJID, body, msgType, mediaPath, senderName string
+			var ts int64
+			if err := rows.Scan(&id, &fromJID, &body, &msgType, &mediaPath, &ts, &senderName); err != nil {
+				continue
+			}
+			if senderName == "" && fromJID != "" {
+				senderName = e.resolveChatName(sr, fromJID, "")
+			}
+			if senderName == "" {
+				senderName = formatPhoneFromJID(fromJID)
+			}
+			out = append(out, map[string]any{
+				"id":         id,
+				"senderJid":  fromJID,
+				"senderName": senderName,
+				"body":       body,
+				"msgType":    msgType,
+				"mediaPath":  mediaPath,
+				"timestamp":  ts,
+			})
+		}
+		writeJSON(w, http.StatusOK, out)
+
 	case sub == "auth/qr":
 		sr.mu.RLock()
 		qr := sr.latestQR

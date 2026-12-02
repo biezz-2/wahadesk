@@ -26,7 +26,7 @@ use theme::{
     WINDOW_DEFAULT_H, WINDOW_DEFAULT_W,
 };
 use ui::{
-    default_status_items, CalendarPickerState, ChatFilter, MediaHubTab, NavTab, RightDrawerMode,
+    CalendarPickerState, ChatFilter, MediaHubTab, NavTab, RightDrawerMode,
     SettingsSection, StatusItem,
 };
 
@@ -297,6 +297,7 @@ struct WahaDeskApp {
 
     // FigCraft 16-screen UI state
     bootstrapping: bool,
+    explicit_qr_mode: bool,
     right_drawer: RightDrawerMode,
     drawer_search_query: String,
     calendar: CalendarPickerState,
@@ -372,6 +373,7 @@ impl WahaDeskApp {
             banner_info: None,
             banner_error: None,
             bootstrapping: true,
+            explicit_qr_mode: false,
             right_drawer: RightDrawerMode::None,
             drawer_search_query: String::new(),
             calendar: CalendarPickerState::default(),
@@ -381,7 +383,7 @@ impl WahaDeskApp {
             label_filter_anchor: egui::pos2(0.0, 0.0),
             selected_label: None,
             favorite_chats: HashSet::new(),
-            statuses: default_status_items(),
+            statuses: Vec::new(),
             active_status_idx: None,
             status_reply_draft: String::new(),
             media_hub_open: false,
@@ -439,13 +441,93 @@ impl WahaDeskApp {
                     session_name,
                     qr_raw,
                 } => {
-                    self.qr_session = Some(session_name);
-                    self.qr_texture = build_qr_texture(ctx, &qr_raw);
-                    self.nav_tab = NavTab::Chats;
+                    let has_working = self.accounts.iter().any(|a| a.status == "WORKING");
+                    let is_selected_sess = self
+                        .current_account()
+                        .map(|a| a.session_name == session_name)
+                        .unwrap_or(false);
+                    if !has_working || self.explicit_qr_mode || is_selected_sess {
+                        self.qr_session = Some(session_name);
+                        self.qr_texture = build_qr_texture(ctx, &qr_raw);
+                        if self.explicit_qr_mode {
+                            self.nav_tab = NavTab::Chats;
+                        }
+                    }
                 }
                 AppEvent::QrCleared => {
+                    self.explicit_qr_mode = false;
                     self.qr_session = None;
                     self.qr_texture = None;
+                }
+                AppEvent::StatusesLoaded(list) => {
+                    let viewed_ids: HashSet<String> = self
+                        .statuses
+                        .iter()
+                        .filter(|st| st.viewed)
+                        .map(|st| st.id.clone())
+                        .collect();
+                    let today = Local::now().date_naive();
+                    let palette = [
+                        egui::Color32::from_rgb(0x2A, 0x39, 0x42),
+                        egui::Color32::from_rgb(0x3B, 0x4A, 0x54),
+                        egui::Color32::from_rgb(0x24, 0x4A, 0x3E),
+                        egui::Color32::from_rgb(0x4B, 0x3B, 0x5C),
+                        egui::Color32::from_rgb(0x33, 0x41, 0x55),
+                        egui::Color32::from_rgb(0x4D, 0x3D, 0x2A),
+                    ];
+                    let acc_id_opt = self.selected_account_id.clone();
+                    self.statuses = list
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, rs)| {
+                            if let Some(ref acc_id) = acc_id_opt {
+                                if !rs.sender_jid.is_empty()
+                                    && !self.avatar_textures.contains_key(&rs.sender_jid)
+                                    && self.avatar_requested.insert(rs.sender_jid.clone())
+                                {
+                                    let _ = self.worker.cmd_tx.send(AppCommand::FetchAvatar {
+                                        account_id: acc_id.clone(),
+                                        chat_id: rs.sender_jid.clone(),
+                                    });
+                                }
+                            }
+                            let ts_label = Local
+                                .timestamp_opt(rs.timestamp, 0)
+                                .single()
+                                .map(|dt| {
+                                    if dt.date_naive() == today {
+                                        format!("Hari ini pukul {}", dt.format("%H.%M"))
+                                    } else {
+                                        format!("{}", dt.format("%d/%m/%Y %H.%M"))
+                                    }
+                                })
+                                .unwrap_or_else(|| "Baru saja".to_string());
+                            let name = if rs.sender_name.is_empty() {
+                                rs.sender_jid
+                                    .split('@')
+                                    .next()
+                                    .unwrap_or("Kontak")
+                                    .to_string()
+                            } else {
+                                rs.sender_name
+                            };
+                            StatusItem {
+                                viewed: viewed_ids.contains(&rs.id),
+                                id: rs.id,
+                                sender_jid: rs.sender_jid,
+                                name,
+                                timestamp_label: ts_label,
+                                caption: rs.body,
+                                msg_type: rs.msg_type,
+                                media_path: if rs.media_path.is_empty() {
+                                    None
+                                } else {
+                                    Some(rs.media_path)
+                                },
+                                accent: palette[i % palette.len()],
+                            }
+                        })
+                        .collect();
                 }
                 AppEvent::ChatsLoaded {
                     account_id, chats, ..
@@ -733,15 +815,16 @@ impl eframe::App for WahaDeskApp {
             return;
         }
 
-        // Screen 1: WhatsApp Web — Login (Light Mode) when pairing QR is active (unless user opened Settings)
-        let qr_active = (self.qr_texture.is_some() || self.qr_session.is_some())
+        // Screen 1: WhatsApp Web — Login (Light Mode) ONLY when no account is connected OR user explicitly opened QR pairing
+        let has_connected = self.accounts.iter().any(|a| a.status == "WORKING");
+        let qr_active = (!has_connected || self.explicit_qr_mode)
+            && (self.qr_texture.is_some() || self.qr_session.is_some())
             && self.nav_tab != NavTab::Settings;
         if qr_active {
             let sess_title = self
                 .qr_session
                 .clone()
                 .unwrap_or_else(|| "default".to_string());
-            let has_connected = self.accounts.iter().any(|a| a.status == "WORKING");
             let mut login_action = ui::login_loading::LoginAction::None;
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::LOGIN_BG).inner_margin(egui::Margin::ZERO))
@@ -768,6 +851,7 @@ impl eframe::App for WahaDeskApp {
                     self.settings_section = SettingsSection::AccountsAndDevices;
                 }
                 ui::login_loading::LoginAction::CancelToChats => {
+                    self.explicit_qr_mode = false;
                     self.qr_texture = None;
                     self.qr_session = None;
                 }
@@ -850,6 +934,11 @@ impl eframe::App for WahaDeskApp {
                     let _ = self.worker.cmd_tx.send(AppCommand::LoadSecurityEvents);
                 } else if tab == NavTab::Status {
                     self.right_drawer = RightDrawerMode::None;
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        let _ = self.worker.cmd_tx.send(AppCommand::LoadStatuses {
+                            account_id: acc_id,
+                        });
+                    }
                 }
             }
             ui::nav_rail::NavRailAction::OpenMediaHub => {
@@ -1020,10 +1109,23 @@ impl WahaDeskApp {
                     [rect.right_top(), rect.right_bottom()],
                     egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
                 );
-                if let Some(idx) =
-                    ui::status_view::render_status_sidebar(ui, &self.statuses, &my_name)
-                {
-                    self.active_status_idx = Some(idx);
+                match ui::status_view::render_status_sidebar(
+                    ui,
+                    &self.statuses,
+                    &self.avatar_textures,
+                    &my_name,
+                ) {
+                    ui::status_view::StatusSidebarAction::OpenStatus(idx) => {
+                        self.active_status_idx = Some(idx);
+                    }
+                    ui::status_view::StatusSidebarAction::Refresh => {
+                        if let Some(acc_id) = self.selected_account_id.clone() {
+                            let _ = self.worker.cmd_tx.send(AppCommand::LoadStatuses {
+                                account_id: acc_id,
+                            });
+                        }
+                    }
+                    ui::status_view::StatusSidebarAction::None => {}
                 }
             });
 

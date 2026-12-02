@@ -75,7 +75,8 @@ pub fn render_login_screen(
                                             )
                                             .fill(LOGIN_CARD)
                                             .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
-                                            .corner_radius(egui::CornerRadius::same(18)),
+                                            .corner_radius(egui::CornerRadius::same(18))
+                                            .min_size(egui::vec2(144.0, 36.0)),
                                         )
                                         .clicked()
                                     {
@@ -149,7 +150,8 @@ pub fn render_login_screen(
                                                     )
                                                     .fill(ACCENT_GREEN)
                                                     .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
-                                                    .corner_radius(egui::CornerRadius::same(20)),
+                                                    .corner_radius(egui::CornerRadius::same(22))
+                                                    .min_size(egui::vec2(148.0, 44.0)),
                                                 )
                                                 .clicked()
                                             {
@@ -238,16 +240,7 @@ pub fn render_login_screen(
                                             ui.add_space(12.0);
                                         }
 
-                                        ui.add_space(14.0);
-                                        ui.horizontal(|ui| {
-                                            ui.checkbox(
-                                                stay_logged_in,
-                                                egui::RichText::new("Stay logged in on this device")
-                                                    .size(13.5)
-                                                    .color(LOGIN_TEXT),
-                                            );
-                                        });
-                                        ui.add_space(8.0);
+                                        ui.add_space(12.0);
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -281,7 +274,7 @@ pub fn render_login_screen(
                                                 .show(ui, |ui| {
                                                     ui.image((
                                                         tex.id(),
-                                                        egui::vec2(228.0, 228.0),
+                                                        egui::vec2(240.0, 240.0),
                                                     ));
                                                 });
                                         } else {
@@ -306,6 +299,13 @@ pub fn render_login_screen(
                                         }
 
                                         ui.add_space(12.0);
+                                        ui.checkbox(
+                                            stay_logged_in,
+                                            egui::RichText::new("Stay logged in on this device")
+                                                .size(13.0)
+                                                .color(LOGIN_TEXT),
+                                        );
+                                        ui.add_space(10.0);
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -314,7 +314,9 @@ pub fn render_login_screen(
                                                         .color(LOGIN_TEXT),
                                                 )
                                                 .fill(egui::Color32::from_rgb(0xF0, 0xF2, 0xF5))
-                                                .corner_radius(egui::CornerRadius::same(16)),
+                                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xD1, 0xD7, 0xDB)))
+                                                .corner_radius(egui::CornerRadius::same(17))
+                                                .min_size(egui::vec2(138.0, 34.0)),
                                             )
                                             .clicked()
                                         {

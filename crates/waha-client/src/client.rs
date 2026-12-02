@@ -1,6 +1,6 @@
 use crate::dto::{
     ChatOverviewDto, MessageDto, QrResponseDto, SendMediaRequest, SendTextRequest,
-    SendTextResponse, SessionSummaryDto, StickerDto,
+    SendTextResponse, SessionSummaryDto, StatusDto, StickerDto,
 };
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -455,6 +455,24 @@ impl WahaClient {
             local_path,
             filename,
         })
+    }
+
+    pub async fn list_statuses(&self, session: &str) -> Result<Vec<StatusDto>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "statuses"], &[])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        self.read_bounded_json(resp).await
     }
 
     pub async fn list_stickers(&self, session: &str) -> Result<Vec<StickerDto>, WahaClientError> {

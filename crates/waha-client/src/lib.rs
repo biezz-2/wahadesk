@@ -7,6 +7,6 @@ pub use client::{
     DownloadedMedia, SendOutcome, WahaClient, WahaClientError, MAX_JSON_BODY_BYTES,
     MAX_MEDIA_BODY_BYTES, MAX_PARALLEL_REQUESTS,
 };
-pub use dto::{ChatOverviewDto, MessageDto, SessionSummaryDto, StickerDto, WsEnvelopeDto};
+pub use dto::{ChatOverviewDto, MessageDto, SessionSummaryDto, StatusDto, StickerDto, WsEnvelopeDto};
 pub use keyring_store::{KeyringError, KeyringStore};
 pub use ws::{spawn_ws_listener, WsAuthMode, WsClientEvent, WsConfig, WS_EVENT_QUEUE_CAPACITY};
