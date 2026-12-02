@@ -105,6 +105,20 @@ pub struct Message {
     pub timestamp: i64,
     pub is_edited: bool,
     pub is_revoked: bool,
+    #[serde(default)]
+    pub sender_jid: Option<String>,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub sender_phone: Option<String>,
+    #[serde(default)]
+    pub quoted_id: Option<String>,
+    #[serde(default)]
+    pub quoted_sender: Option<String>,
+    #[serde(default)]
+    pub quoted_body: Option<String>,
+    #[serde(default)]
+    pub reaction: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

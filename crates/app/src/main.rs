@@ -152,6 +152,19 @@ fn format_short_time(ts: i64) -> String {
     }
 }
 
+fn sender_name_color(seed: &str) -> egui::Color32 {
+    const COLORS: [egui::Color32; 6] = [
+        egui::Color32::from_rgb(233, 150, 122), // warm coral
+        egui::Color32::from_rgb(83, 189, 235),  // sky blue
+        egui::Color32::from_rgb(37, 211, 102),  // whatsapp green
+        egui::Color32::from_rgb(229, 130, 178), // rose pink
+        egui::Color32::from_rgb(245, 195, 75),  // amber gold
+        egui::Color32::from_rgb(165, 148, 249), // soft violet
+    ];
+    let hash = seed.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+    COLORS[hash % COLORS.len()]
+}
+
 fn avatar_color(seed: &str) -> egui::Color32 {
     const PALETTE: [egui::Color32; 6] = [
         egui::Color32::from_rgb(0, 128, 105),
@@ -276,7 +289,8 @@ struct WahaDeskApp {
     chats: Vec<Chat>,
     selected_chat_id: Option<String>,
     messages: Vec<Message>,
-    scroll_to_bottom_pending: bool,
+    scroll_to_bottom_frames: u8,
+    reply_target: Option<(String, String, String)>,
 
     // Media textures & synced stickers in memory
     media_textures: HashMap<String, egui::TextureHandle>,
@@ -348,7 +362,8 @@ impl WahaDeskApp {
             chats: Vec::new(),
             selected_chat_id: None,
             messages: Vec::new(),
-            scroll_to_bottom_pending: false,
+            scroll_to_bottom_frames: 0,
+            reply_target: None,
             media_textures: HashMap::new(),
             media_requested: HashSet::new(),
             avatar_textures: HashMap::new(),
@@ -460,7 +475,7 @@ impl WahaDeskApp {
                     if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
                         self.selected_chat_id = Some(chat_id);
                         self.messages = messages;
-                        self.scroll_to_bottom_pending = true;
+                        self.scroll_to_bottom_frames = 4;
                         if self.auto_download_media {
                             self.request_missing_media(&account_id);
                         }
@@ -515,7 +530,7 @@ impl WahaDeskApp {
                                 *existing = message;
                             } else {
                                 self.messages.push(message);
-                                self.scroll_to_bottom_pending = true;
+                                self.scroll_to_bottom_frames = 4;
                             }
                             if is_media
                                 && self.auto_download_media
@@ -695,10 +710,12 @@ impl WahaDeskApp {
         };
         self.sending_in_flight = true;
         self.ambiguous_send_warning = false;
+        let reply_to = self.reply_target.take();
         let _ = self.worker.cmd_tx.send(AppCommand::SendMessage {
             account_id,
             chat_id,
             text: self.composer_text.trim().to_string(),
+            reply_to,
         });
     }
 }
@@ -1372,6 +1389,9 @@ impl WahaDeskApp {
                         ui.add_space(10.0);
                         let max_bubble_w = (ui.available_width() * 0.68).clamp(240.0, 620.0);
 
+                        let is_multi_party =
+                            chat_id.ends_with("@g.us") || chat_id.ends_with("@newsletter");
+
                         for msg in self.messages.clone() {
                             let is_out = msg.direction == MessageDirection::Outbound;
                             let mut text = if msg.is_revoked {
@@ -1385,30 +1405,130 @@ impl WahaDeskApp {
                             let time_str = format_short_time(msg.timestamp);
                             let bubble_fill = if is_out { BG_BUBBLE_OUT } else { BG_BUBBLE_IN };
 
+                            let sender_display = msg
+                                .sender_name
+                                .as_deref()
+                                .or(msg.sender_phone.as_deref())
+                                .unwrap_or(&chat_title)
+                                .to_string();
+
+                            // Lazy-fetch group sender profile photo
+                            if is_multi_party && !is_out {
+                                if let (Some(ref acc_id), Some(ref sjid)) =
+                                    (&active_acc, &msg.sender_jid)
+                                {
+                                    if !self.avatar_textures.contains_key(sjid)
+                                        && self.avatar_requested.insert(sjid.clone())
+                                    {
+                                        let _ = self.worker.cmd_tx.send(AppCommand::FetchAvatar {
+                                            account_id: acc_id.clone(),
+                                            chat_id: sjid.clone(),
+                                        });
+                                    }
+                                }
+                            }
+
                             ui.horizontal(|ui| {
-                                ui.add_space(16.0);
+                                ui.add_space(12.0);
                                 let align = if is_out {
                                     egui::Layout::right_to_left(egui::Align::Min)
                                 } else {
                                     egui::Layout::left_to_right(egui::Align::Min)
                                 };
                                 ui.with_layout(align, |ui| {
-                                    ui.add_space(16.0);
-                                    egui::Frame::new()
+                                    if is_out {
+                                        ui.add_space(14.0);
+                                    } else if is_multi_party {
+                                        let s_photo = msg
+                                            .sender_jid
+                                            .as_deref()
+                                            .and_then(|j| self.avatar_textures.get(j));
+                                        draw_avatar_or_photo(ui, &sender_display, 15.0, s_photo);
+                                        ui.add_space(6.0);
+                                    }
+
+                                    let frame_resp = egui::Frame::new()
                                         .fill(bubble_fill)
                                         .corner_radius(10.0)
                                         .inner_margin(egui::Margin::symmetric(12, 8))
                                         .show(ui, |ui| {
                                             ui.set_max_width(max_bubble_w);
                                             ui.vertical(|ui| {
-                                                // Inline Image / Sticker rendering (FR-011)
+                                                // Group / Channel Sender Header: ~ Name + Phone
+                                                if is_multi_party && !is_out {
+                                                    let s_color = sender_name_color(&sender_display);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!("~ {sender_display}"))
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(s_color),
+                                                        );
+                                                        if let Some(ref phone) = msg.sender_phone {
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(phone)
+                                                                            .size(11.0)
+                                                                            .color(TEXT_MUTED),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.add_space(3.0);
+                                                }
+
+                                                // Quoted Reply Card with colored left accent bar
+                                                if let Some(ref q_body) = msg.quoted_body {
+                                                    let q_sender = msg
+                                                        .quoted_sender
+                                                        .as_deref()
+                                                        .unwrap_or("Pesan dibalas");
+                                                    let q_color = sender_name_color(q_sender);
+                                                    let q_bg = if is_out {
+                                                        egui::Color32::from_rgb(2, 75, 62)
+                                                    } else {
+                                                        egui::Color32::from_rgb(24, 34, 41)
+                                                    };
+                                                    egui::Frame::new()
+                                                        .fill(q_bg)
+                                                        .corner_radius(6.0)
+                                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                let (bar_rect, _) = ui.allocate_exact_size(
+                                                                    egui::vec2(3.5, 32.0),
+                                                                    egui::Sense::hover(),
+                                                                );
+                                                                ui.painter().rect_filled(bar_rect, 2.0, q_color);
+                                                                ui.vertical(|ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(q_sender)
+                                                                            .size(11.5)
+                                                                            .strong()
+                                                                            .color(q_color),
+                                                                    );
+                                                                    ui.label(
+                                                                        egui::RichText::new(truncate_preview(q_body, 60))
+                                                                            .size(12.0)
+                                                                            .color(TEXT_MUTED),
+                                                                    );
+                                                                });
+                                                            });
+                                                        });
+                                                    ui.add_space(4.0);
+                                                }
+
+                                                // Inline Image / Sticker / Video / GIF rendering
                                                 if let Some(tex) =
                                                     self.media_textures.get(&msg.message_id)
                                                 {
                                                     let max_dim = if msg.msg_type == "sticker" {
                                                         140.0
                                                     } else {
-                                                        280.0
+                                                        300.0
                                                     };
                                                     let sz = tex.size_vec2();
                                                     let scale = (max_dim / sz.x.max(sz.y).max(1.0))
@@ -1500,36 +1620,110 @@ impl WahaDeskApp {
 
                                                 if !text.is_empty() && text != "[Stiker]" {
                                                     ui.label(
-                                                        egui::RichText::new(text)
+                                                        egui::RichText::new(&text)
                                                             .size(14.0)
                                                             .color(TEXT_PRIMARY),
                                                     );
                                                 }
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Min),
-                                                    |ui| {
-                                                        let meta = if is_out {
-                                                            format!("{time_str} ✓")
-                                                        } else {
-                                                            time_str
-                                                        };
-                                                        ui.label(
-                                                            egui::RichText::new(meta)
-                                                                .size(10.5)
-                                                                .color(TEXT_MUTED),
+                                                ui.horizontal(|ui| {
+                                                    if let Some(ref react) = msg.reaction {
+                                                        egui::Frame::new()
+                                                            .fill(BG_SIDEBAR)
+                                                            .corner_radius(10.0)
+                                                            .inner_margin(egui::Margin::symmetric(6, 1))
+                                                            .show(ui, |ui| {
+                                                                ui.label(egui::RichText::new(react).size(12.0));
+                                                            });
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Min),
+                                                        |ui| {
+                                                            let meta = if is_out {
+                                                                format!("{time_str} ✓")
+                                                            } else {
+                                                                time_str
+                                                            };
+                                                            ui.label(
+                                                                egui::RichText::new(meta)
+                                                                    .size(10.5)
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+
+                                    // Right-click Context Menu (Reply, React, Copy, Open Media, Info)
+                                    frame_resp.context_menu(|ui| {
+                                        ui.horizontal(|ui| {
+                                            for emoji in ["👍", "❤️", "😂", "😮", "😢", "🙏"] {
+                                                if ui.button(emoji).clicked() {
+                                                    if let Some(ref acc_id) = active_acc {
+                                                        let _ = self.worker.cmd_tx.send(
+                                                            AppCommand::ReactMessage {
+                                                                account_id: acc_id.clone(),
+                                                                chat_id: chat_id.clone(),
+                                                                message_id: msg.message_id.clone(),
+                                                                sender_jid: msg.sender_jid.clone(),
+                                                                emoji: emoji.to_string(),
+                                                            },
                                                         );
+                                                    }
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        ui.separator();
+                                        if ui.button("Balas (Reply)").clicked() {
+                                            self.reply_target = Some((
+                                                msg.message_id.clone(),
+                                                msg.sender_jid
+                                                    .clone()
+                                                    .unwrap_or_else(|| sender_display.clone()),
+                                                text.clone(),
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Salin Teks").clicked() {
+                                            ctx.copy_text(text.clone());
+                                            self.banner_info = Some("Teks pesan disalin ke clipboard.".into());
+                                            ui.close_menu();
+                                        }
+                                        if msg.msg_type != "text"
+                                            && ui.button("Unduh / Buka Media").clicked()
+                                        {
+                                            if let Some(ref acc_id) = active_acc {
+                                                let _ = self.worker.cmd_tx.send(
+                                                    AppCommand::FetchMedia {
+                                                        account_id: acc_id.clone(),
+                                                        message_id: msg.message_id.clone(),
+                                                        open_after: true,
+                                                        thumb_only: false,
                                                     },
                                                 );
-                                            });
-                                        });
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Info Pesan").clicked() {
+                                            self.banner_info = Some(format!(
+                                                "Pengirim: {sender_display} | Tipe: {} | Waktu: {}",
+                                                msg.msg_type,
+                                                format_short_time(msg.timestamp)
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                    });
                                 });
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(5.0);
                         }
                         ui.add_space(8.0);
-                        if self.scroll_to_bottom_pending {
+                        if self.scroll_to_bottom_frames > 0 {
                             ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                            self.scroll_to_bottom_pending = false;
+                            self.scroll_to_bottom_frames -= 1;
                         }
                     });
 
@@ -1619,6 +1813,26 @@ impl WahaDeskApp {
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        if let Some((_, ref rsender, ref rbody)) = self.reply_target.clone() {
+                            egui::Frame::new()
+                                .fill(BG_SIDEBAR)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(
+                                            ACCENT_GREEN,
+                                            format!("Membalas {rsender}: {}", truncate_preview(rbody, 55)),
+                                        );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("x").clicked() {
+                                                self.reply_target = None;
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
                         if self.ambiguous_send_warning {
                             ui.colored_label(
                                 egui::Color32::from_rgb(245, 195, 75),

@@ -117,6 +117,20 @@ pub struct MessageDto {
     pub msg_type: Option<String>,
     #[serde(rename = "mediaRef", default)]
     pub media_ref: Option<String>,
+    #[serde(rename = "senderJid", default)]
+    pub sender_jid: Option<String>,
+    #[serde(rename = "senderName", default)]
+    pub sender_name: Option<String>,
+    #[serde(rename = "senderPhone", default)]
+    pub sender_phone: Option<String>,
+    #[serde(rename = "quotedId", default)]
+    pub quoted_id: Option<String>,
+    #[serde(rename = "quotedSender", default)]
+    pub quoted_sender: Option<String>,
+    #[serde(rename = "quotedBody", default)]
+    pub quoted_body: Option<String>,
+    #[serde(default)]
+    pub reaction: Option<String>,
 }
 
 impl MessageDto {
@@ -142,6 +156,13 @@ impl MessageDto {
             timestamp: self.timestamp.unwrap_or(0),
             is_edited: false,
             is_revoked: false,
+            sender_jid: self.sender_jid.filter(|s| !s.is_empty()),
+            sender_name: self.sender_name.filter(|s| !s.is_empty()),
+            sender_phone: self.sender_phone.filter(|s| !s.is_empty()),
+            quoted_id: self.quoted_id.filter(|s| !s.is_empty()),
+            quoted_sender: self.quoted_sender.filter(|s| !s.is_empty()),
+            quoted_body: self.quoted_body.filter(|s| !s.is_empty()),
+            reaction: self.reaction.filter(|s| !s.is_empty()),
         }
     }
 }
@@ -163,6 +184,12 @@ pub struct SendTextRequest<'a> {
     #[serde(rename = "chatId")]
     pub chat_id: &'a str,
     pub text: &'a str,
+    #[serde(rename = "replyToId", skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<&'a str>,
+    #[serde(rename = "replyToSender", skip_serializing_if = "Option::is_none")]
+    pub reply_to_sender: Option<&'a str>,
+    #[serde(rename = "replyToBody", skip_serializing_if = "Option::is_none")]
+    pub reply_to_body: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize)]

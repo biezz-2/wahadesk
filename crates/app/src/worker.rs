@@ -78,6 +78,14 @@ pub enum AppCommand {
         account_id: String,
         chat_id: String,
         text: String,
+        reply_to: Option<(String, String, String)>,
+    },
+    ReactMessage {
+        account_id: String,
+        chat_id: String,
+        message_id: String,
+        sender_jid: Option<String>,
+        emoji: String,
     },
     SendMediaFile {
         account_id: String,
@@ -125,7 +133,7 @@ pub enum AppCommand {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::large_enum_variant)]
 pub enum AppEvent {
     LoadedState {
         instances: Vec<WahaInstance>,
@@ -948,10 +956,53 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     from_cache: true,
                                 });
                             }
+                            AppCommand::ReactMessage {
+                                account_id,
+                                chat_id,
+                                message_id,
+                                sender_jid,
+                                emoji,
+                            } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client
+                                            .send_reaction(
+                                                &acc.session_name,
+                                                &chat_id,
+                                                &message_id,
+                                                sender_jid.as_deref(),
+                                                &emoji,
+                                            )
+                                            .await
+                                        {
+                                            Ok(()) => {
+                                                backfill_chat(
+                                                    &storage,
+                                                    &keyring,
+                                                    embedded_api_key.as_deref(),
+                                                    &account_id,
+                                                    &chat_id,
+                                                    &emit,
+                                                )
+                                                .await;
+                                            }
+                                            Err(e) => emit(AppEvent::Error(format!("Gagal kirim reaksi: {e}"))),
+                                        }
+                                    }
+                                }
+                            }
                             AppCommand::SendMessage {
                                 account_id,
                                 chat_id,
                                 text,
+                                reply_to,
                             } => {
                                 if let Err(e) = rate_limiter.check_and_record(&account_id) {
                                     emit(AppEvent::SendResult {
@@ -985,7 +1036,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     }
                                 };
 
-                                match client.send_text(&acc.session_name, &chat_id, &text).await {
+                                let (rid, rsender, rbody) = match &reply_to {
+                                    Some((id, snd, b)) => (Some(id.as_str()), Some(snd.as_str()), Some(b.as_str())),
+                                    None => (None, None, None),
+                                };
+                                match client.send_text_with_reply(&acc.session_name, &chat_id, &text, rid, rsender, rbody).await {
                                     Ok(SendOutcome::Sent { message_id }) => {
                                         let msg = Message {
                                             account_id: acc.id.clone(),
@@ -1001,6 +1056,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             timestamp: Utc::now().timestamp(),
                                             is_edited: false,
                                             is_revoked: false,
+                                            sender_jid: None,
+                                            sender_name: None,
+                                            sender_phone: None,
+                                            quoted_id: None,
+                                            quoted_sender: None,
+                                            quoted_body: None,
+                                            reaction: None,
                                         };
                                         let _ = storage.upsert_message(&msg).await;
                                         if let Ok(fresh) =
@@ -1129,6 +1191,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     timestamp: Utc::now().timestamp(),
                                                     is_edited: false,
                                                     is_revoked: false,
+                                                    sender_jid: None,
+                                                    sender_name: None,
+                                                    sender_phone: None,
+                                                    quoted_id: None,
+                                                    quoted_sender: None,
+                                                    quoted_body: None,
+                                                    reaction: None,
                                                 };
                                                 let _ = storage.upsert_message(&msg).await;
                                                 if let Ok(fresh) =
@@ -1194,6 +1263,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                             timestamp: Utc::now().timestamp(),
                                                             is_edited: false,
                                                             is_revoked: false,
+                                                            sender_jid: None,
+                                                            sender_name: None,
+                                                            sender_phone: None,
+                                                            quoted_id: None,
+                                                            quoted_sender: None,
+                                                            quoted_body: None,
+                                                            reaction: None,
                                                         };
                                                         let _ = storage.upsert_message(&msg).await;
                                                         if let Ok(fresh) =
@@ -1261,6 +1337,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     timestamp: Utc::now().timestamp(),
                                                     is_edited: false,
                                                     is_revoked: false,
+                                                    sender_jid: None,
+                                                    sender_name: None,
+                                                    sender_phone: None,
+                                                    quoted_id: None,
+                                                    quoted_sender: None,
+                                                    quoted_body: None,
+                                                    reaction: None,
                                                 };
                                                 let _ = storage.upsert_message(&msg).await;
                                                 if let Ok(fresh) =
@@ -1677,7 +1760,7 @@ async fn backfill_chat<F>(
         .ok()
         .flatten();
     if let Ok(msgs) = client
-        .list_messages(&acc.id, &acc.session_name, chat_id, 50, since_ts)
+        .list_messages(&acc.id, &acc.session_name, chat_id, 50, None)
         .await
     {
         let mut max_ts = since_ts.unwrap_or(0);

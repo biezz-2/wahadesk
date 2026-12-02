@@ -294,15 +294,22 @@ impl Storage {
     /// Idempotent message upsert keyed by `(account_id, message_id)` (FR-007, FR-009).
     pub async fn upsert_message(&self, msg: &Message) -> Result<(), StorageError> {
         sqlx::query(
-            "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(account_id, message_id) DO UPDATE SET
                msg_type = excluded.msg_type,
                body = excluded.body,
                media_ref = COALESCE(excluded.media_ref, messages.media_ref),
                ack = MAX(messages.ack, excluded.ack),
                is_edited = MAX(messages.is_edited, excluded.is_edited),
-               is_revoked = MAX(messages.is_revoked, excluded.is_revoked)",
+               is_revoked = MAX(messages.is_revoked, excluded.is_revoked),
+               sender_jid = COALESCE(excluded.sender_jid, messages.sender_jid),
+               sender_name = COALESCE(excluded.sender_name, messages.sender_name),
+               sender_phone = COALESCE(excluded.sender_phone, messages.sender_phone),
+               quoted_id = COALESCE(excluded.quoted_id, messages.quoted_id),
+               quoted_sender = COALESCE(excluded.quoted_sender, messages.quoted_sender),
+               quoted_body = COALESCE(excluded.quoted_body, messages.quoted_body),
+               reaction = COALESCE(excluded.reaction, messages.reaction)",
         )
         .bind(&msg.account_id)
         .bind(&msg.message_id)
@@ -315,6 +322,13 @@ impl Storage {
         .bind(msg.timestamp)
         .bind(if msg.is_edited { 1i64 } else { 0i64 })
         .bind(if msg.is_revoked { 1i64 } else { 0i64 })
+        .bind(&msg.sender_jid)
+        .bind(&msg.sender_name)
+        .bind(&msg.sender_phone)
+        .bind(&msg.quoted_id)
+        .bind(&msg.quoted_sender)
+        .bind(&msg.quoted_body)
+        .bind(&msg.reaction)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -332,7 +346,7 @@ impl Storage {
         let safe_offset = offset.max(0);
 
         let rows = sqlx::query(
-            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction
              FROM messages
              WHERE account_id = ?1 AND chat_id = ?2
              ORDER BY timestamp DESC
@@ -359,6 +373,13 @@ impl Storage {
                 timestamp: row.try_get("timestamp")?,
                 is_edited: row.try_get::<i64, _>("is_edited")? != 0,
                 is_revoked: row.try_get::<i64, _>("is_revoked")? != 0,
+                sender_jid: row.try_get("sender_jid")?,
+                sender_name: row.try_get("sender_name")?,
+                sender_phone: row.try_get("sender_phone")?,
+                quoted_id: row.try_get("quoted_id")?,
+                quoted_sender: row.try_get("quoted_sender")?,
+                quoted_body: row.try_get("quoted_body")?,
+                reaction: row.try_get("reaction")?,
             });
         }
         out.reverse();
@@ -376,7 +397,7 @@ impl Storage {
         let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
 
         let rows = sqlx::query(
-            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction
              FROM messages
              WHERE account_id = ?1 AND body LIKE ?2 ESCAPE '\\'
              ORDER BY timestamp DESC
@@ -402,6 +423,13 @@ impl Storage {
                 timestamp: row.try_get("timestamp")?,
                 is_edited: row.try_get::<i64, _>("is_edited")? != 0,
                 is_revoked: row.try_get::<i64, _>("is_revoked")? != 0,
+                sender_jid: row.try_get("sender_jid")?,
+                sender_name: row.try_get("sender_name")?,
+                sender_phone: row.try_get("sender_phone")?,
+                quoted_id: row.try_get("quoted_id")?,
+                quoted_sender: row.try_get("quoted_sender")?,
+                quoted_body: row.try_get("quoted_body")?,
+                reaction: row.try_get("reaction")?,
             });
         }
         Ok(out)
@@ -617,6 +645,13 @@ mod tests {
             timestamp: Utc::now().timestamp(),
             is_edited: false,
             is_revoked: false,
+            sender_jid: None,
+            sender_name: None,
+            sender_phone: None,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+            reaction: None,
         };
 
         let mut new_count = 0usize;
@@ -671,6 +706,13 @@ mod tests {
                 timestamp: Utc::now().timestamp(),
                 is_edited: false,
                 is_revoked: false,
+                sender_jid: None,
+                sender_name: None,
+                sender_phone: None,
+                quoted_id: None,
+                quoted_sender: None,
+                quoted_body: None,
+                reaction: None,
             })
             .await
             .unwrap();

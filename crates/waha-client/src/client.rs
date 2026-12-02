@@ -499,6 +499,19 @@ impl WahaClient {
         chat_id: &str,
         text: &str,
     ) -> Result<SendOutcome, WahaClientError> {
+        self.send_text_with_reply(session, chat_id, text, None, None, None)
+            .await
+    }
+
+    pub async fn send_text_with_reply(
+        &self,
+        session: &str,
+        chat_id: &str,
+        text: &str,
+        reply_to_id: Option<&str>,
+        reply_to_sender: Option<&str>,
+        reply_to_body: Option<&str>,
+    ) -> Result<SendOutcome, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
@@ -510,6 +523,9 @@ impl WahaClient {
             session,
             chat_id,
             text,
+            reply_to_id,
+            reply_to_sender,
+            reply_to_body,
         };
         let resp = match self
             .http
@@ -575,6 +591,39 @@ impl WahaClient {
         let parsed: SendTextResponse = self.read_bounded_json(resp).await?;
         Ok((parsed.id, parsed.media_ref))
     }
+    pub async fn send_reaction(
+        &self,
+        session: &str,
+        chat_id: &str,
+        message_id: &str,
+        sender_jid: Option<&str>,
+        emoji: &str,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", "react"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(&serde_json::json!({
+                "session": session,
+                "chatId": chat_id,
+                "messageId": message_id,
+                "senderJid": sender_jid.unwrap_or(""),
+                "emoji": emoji,
+            }))
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        Ok(())
+    }
+
 }
 
 fn map_reqwest_error(e: reqwest::Error) -> WahaClientError {
