@@ -2,9 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wahadesk_core::{Chat, Message, MessageDirection, SessionInfo};
 
-/// Parses WAHA `GET /api/sessions` response safely:
-/// - `engine` is parsed as `Value` (object `{"engine": "NOWEB"}` or string), fixing A2.
-/// - Unknown fields are ignored and unknown `status` values are preserved verbatim (FR-004).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionSummaryDto {
     pub name: String,
@@ -108,6 +105,8 @@ pub struct MessageDto {
     pub ack: Option<i64>,
     #[serde(rename = "type", default)]
     pub msg_type: Option<String>,
+    #[serde(rename = "mediaRef", default)]
+    pub media_ref: Option<String>,
 }
 
 impl MessageDto {
@@ -128,13 +127,24 @@ impl MessageDto {
             },
             msg_type: self.msg_type.unwrap_or_else(|| "text".to_string()),
             body: self.body.unwrap_or_default(),
-            media_ref: None,
+            media_ref: self.media_ref.filter(|s| !s.is_empty()),
             ack: self.ack.unwrap_or(0),
             timestamp: self.timestamp.unwrap_or(0),
             is_edited: false,
             is_revoked: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StickerDto {
+    pub sha256: String,
+    #[serde(rename = "localPath", default)]
+    pub local_path: String,
+    #[serde(default)]
+    pub mimetype: String,
+    #[serde(rename = "isFavorite", default)]
+    pub is_favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,10 +155,25 @@ pub struct SendTextRequest<'a> {
     pub text: &'a str,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SendMediaRequest<'a> {
+    pub session: &'a str,
+    #[serde(rename = "chatId")]
+    pub chat_id: &'a str,
+    pub kind: &'a str,
+    pub filename: &'a str,
+    pub mimetype: &'a str,
+    #[serde(rename = "dataBase64")]
+    pub data_base64: String,
+    pub caption: &'a str,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SendTextResponse {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(rename = "mediaRef", default)]
+    pub media_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -171,7 +196,6 @@ pub struct WsEnvelopeDto {
 }
 
 impl WsEnvelopeDto {
-    /// Derives a deterministic dedupe ID per PRD Bagian 10 (`seen_events`).
     pub fn dedupe_event_id(&self) -> String {
         if let Some(ref id) = self.id {
             return id.clone();

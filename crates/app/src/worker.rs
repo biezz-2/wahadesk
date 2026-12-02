@@ -8,13 +8,14 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 use wahadesk_core::{
-    validate_endpoint_url, Account, Chat, ConnectionKind, ConnectionTestResult, Message,
-    MessageDirection, OutboundRateLimiter, SecurityEvent, SessionInfo, SyncCursor, WahaInstance,
+    validate_endpoint_url, validate_session_name, Account, Chat, ConnectionKind,
+    ConnectionTestResult, Message, MessageDirection, OutboundRateLimiter, SecurityEvent,
+    SessionInfo, SyncCursor, WahaInstance,
 };
 use wahadesk_storage::{Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
     spawn_ws_listener, KeyringStore, MessageDto, SendOutcome, WahaClient, WsAuthMode,
-    WsClientEvent, WsConfig, WsEnvelopeDto,
+    WsClientEvent, WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub enum WsConnectionState {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub enum AppCommand {
     Bootstrap,
     TestConnection {
@@ -39,6 +41,12 @@ pub enum AppCommand {
         kind: ConnectionKind,
         api_key: String,
         custom_ca_pem_path: Option<String>,
+    },
+    AddEmbeddedAccount {
+        session_name: String,
+    },
+    LogoutAccount {
+        account_id: String,
     },
     RefreshSessions {
         instance_id: String,
@@ -71,6 +79,31 @@ pub enum AppCommand {
         chat_id: String,
         text: String,
     },
+    SendMediaFile {
+        account_id: String,
+        chat_id: String,
+        path: PathBuf,
+        kind_override: Option<String>,
+    },
+    SendStickerByHash {
+        account_id: String,
+        chat_id: String,
+        sha256: String,
+    },
+    SendVoiceBytes {
+        account_id: String,
+        chat_id: String,
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    FetchMedia {
+        account_id: String,
+        message_id: String,
+        open_after: bool,
+    },
+    LoadStickers {
+        account_id: String,
+    },
     SearchLocal {
         account_id: String,
         query: String,
@@ -82,6 +115,7 @@ pub enum AppCommand {
         instance_id: String,
     },
     UpdateRetentionDays(i64),
+    UpdateMediaDir(String),
     LoadSecurityEvents,
 }
 
@@ -92,6 +126,7 @@ pub enum AppEvent {
         instances: Vec<WahaInstance>,
         accounts: Vec<Account>,
         retention_days: i64,
+        media_dir: String,
         auto_select_account: Option<String>,
     },
     ConnectionTested(ConnectionTestResult),
@@ -122,6 +157,16 @@ pub enum AppEvent {
         chat_id: String,
         message: Message,
     },
+    MediaImageLoaded {
+        message_id: String,
+        image: egui::ColorImage,
+        local_path: Option<String>,
+    },
+    MediaFileReady {
+        message_id: String,
+        local_path: String,
+    },
+    StickersLoaded(Vec<(String, egui::ColorImage)>),
     SessionStatusUpdated {
         account_id: String,
         status: String,
@@ -166,15 +211,13 @@ impl ActiveWs {
     }
 }
 
-/// Spawns the background Tokio worker so zero I/O or keyring calls happen on the render thread (A4, NFR-01).
-/// Uses event-driven `ctx.request_repaint()` instead of fixed timers (A10, NFR-02).
 pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
     let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<AppCommand>();
     let (evt_tx, evt_rx) = std_mpsc::channel::<AppEvent>();
 
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(3)
             .enable_all()
             .build()
             .expect("gagal membuat Tokio runtime");
@@ -277,7 +320,6 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
 
                                 handle_waha_ws_event(&storage, &inst_id, env, &emit).await;
 
-                                // Auto-fetch visual QR when engine enters SCAN_QR_CODE
                                 if ev_kind == "session.status" || ev_kind == "history.synced" {
                                     match new_status.as_deref() {
                                         Some("SCAN_QR_CODE") => {
@@ -342,9 +384,19 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     .unwrap_or(DEFAULT_RETENTION_DAYS);
                                 let _ = storage.prune_older_than(retention_days).await;
 
-                                // Start embedded WhatsApp engine automatically
+                                let saved_media_dir = storage
+                                    .get_setting("media_dir")
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .filter(|s| !s.trim().is_empty());
+                                let effective_media_dir = saved_media_dir
+                                    .clone()
+                                    .unwrap_or_else(|| data_dir.join("media").to_string_lossy().to_string());
+
                                 if embedded_engine.is_none() {
-                                    match EmbeddedEngine::start(&data_dir) {
+                                    let custom_path = saved_media_dir.as_deref().map(PathBuf::from);
+                                    match EmbeddedEngine::start(&data_dir, custom_path.as_deref()) {
                                         Ok(eng) => {
                                             let base_url = eng.base_url.clone();
                                             let api_key = eng.api_key.clone();
@@ -363,7 +415,6 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             };
                                             let _ = storage.upsert_instance(&inst).await;
 
-                                            // Wait briefly for embedded HTTP server to come up
                                             if let Ok(client) = WahaClient::new(
                                                 &base_url,
                                                 ConnectionKind::Local,
@@ -380,24 +431,32 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                 }
 
                                                 for s in &sessions {
+                                                    let acc_id = format!("{EMBEDDED_INSTANCE_ID}:{}", s.name);
                                                     let acc = Account {
-                                                        id: EMBEDDED_ACCOUNT_ID.into(),
+                                                        id: acc_id.clone(),
                                                         instance_id: EMBEDDED_INSTANCE_ID.into(),
                                                         session_name: s.name.clone(),
                                                         me_id: s.me_id.clone(),
                                                         display_name: s
                                                             .me_push_name
                                                             .clone()
-                                                            .or_else(|| Some("WhatsApp Lokal".into())),
+                                                            .or_else(|| Some(format!("WhatsApp ({})", s.name))),
                                                         status: s.status.clone(),
                                                         engine_name: s.engine_name.clone(),
                                                         read_only: false,
                                                         updated_at: Utc::now(),
                                                     };
                                                     let _ = storage.upsert_account(&acc).await;
+
+                                                    if let Ok(remote_chats) =
+                                                        client.list_chats(&acc_id, &s.name, 50, 0).await
+                                                    {
+                                                        for c in &remote_chats {
+                                                            let _ = storage.upsert_chat(c).await;
+                                                        }
+                                                    }
                                                 }
 
-                                                // Start WebSocket immediately so QR & messages stream live
                                                 if let Ok(active) = start_ws_for_instance(
                                                     &storage,
                                                     &keyring,
@@ -411,14 +470,6 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     active_ws.insert(EMBEDDED_INSTANCE_ID.into(), active);
                                                 }
 
-                                                // Sync existing chats from embedded engine immediately on startup
-                                                if let Ok(remote_chats) = client.list_chats(EMBEDDED_ACCOUNT_ID, "default", 50, 0).await {
-                                                    for c in &remote_chats {
-                                                        let _ = storage.upsert_chat(c).await;
-                                                    }
-                                                }
-
-                                                // Try fetching initial QR if pairing is needed
                                                 for _ in 0..10 {
                                                     if let Ok(qr_raw) = client.get_qr("default").await {
                                                         emit(AppEvent::QrLoaded {
@@ -428,9 +479,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                         break;
                                                     }
                                                     if let Ok(s) = client.list_sessions(true).await {
-                                                        if s.first().map(|x| x.status.as_str()) == Some("WORKING") {
+                                                        if s.iter().any(|x| x.name == "default" && x.status == "WORKING") {
                                                             emit(AppEvent::QrCleared);
-                                                            if let Ok(remote_chats) = client.list_chats(EMBEDDED_ACCOUNT_ID, "default", 50, 0).await {
+                                                            if let Ok(remote_chats) =
+                                                                client.list_chats(EMBEDDED_ACCOUNT_ID, "default", 50, 0).await
+                                                            {
                                                                 for c in &remote_chats {
                                                                     let _ = storage.upsert_chat(c).await;
                                                                 }
@@ -444,7 +497,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         }
                                         Err(e) => {
                                             emit(AppEvent::StatusNotice(format!(
-                                                "Engine tertanam tidak aktif ({e}). Kamu tetap bisa menggunakan WAHA Remote di menu Pengaturan."
+                                                "Engine tertanam tidak aktif ({e}). Kamu tetap bisa menggunakan WAHA Remote di Pengaturan."
                                             )));
                                         }
                                     }
@@ -473,8 +526,100 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     instances,
                                     accounts,
                                     retention_days,
+                                    media_dir: effective_media_dir,
                                     auto_select_account: auto_select,
                                 });
+                            }
+                            AppCommand::AddEmbeddedAccount { session_name } => {
+                                let clean = session_name.trim().to_string();
+                                if let Err(e) = validate_session_name(&clean) {
+                                    emit(AppEvent::Error(e.to_string()));
+                                    continue;
+                                }
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    EMBEDDED_INSTANCE_ID,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(e));
+                                        continue;
+                                    }
+                                };
+                                if let Err(e) = client.create_session(&clean).await {
+                                    emit(AppEvent::Error(format!("Gagal membuat akun '{clean}': {e}")));
+                                    continue;
+                                }
+
+                                let acc_id = format!("{EMBEDDED_INSTANCE_ID}:{clean}");
+                                let acc = Account {
+                                    id: acc_id.clone(),
+                                    instance_id: EMBEDDED_INSTANCE_ID.into(),
+                                    session_name: clean.clone(),
+                                    me_id: None,
+                                    display_name: Some(format!("WhatsApp ({clean})")),
+                                    status: "SCAN_QR_CODE".into(),
+                                    engine_name: Some("EMBEDDED-WHATSMEOW".into()),
+                                    read_only: false,
+                                    updated_at: Utc::now(),
+                                };
+                                let _ = storage.upsert_account(&acc).await;
+                                active_account_id = Some(acc_id.clone());
+                                active_chat_id = None;
+
+                                let instances = storage.list_instances().await.unwrap_or_default();
+                                let accounts = storage.list_accounts().await.unwrap_or_default();
+                                emit(AppEvent::LoadedState {
+                                    instances,
+                                    accounts,
+                                    retention_days: DEFAULT_RETENTION_DAYS,
+                                    media_dir: data_dir.join("media").to_string_lossy().to_string(),
+                                    auto_select_account: Some(acc_id),
+                                });
+
+                                // Wait briefly for QR code of the newly created session
+                                for _ in 0..15 {
+                                    if let Ok(qr_raw) = client.get_qr(&clean).await {
+                                        emit(AppEvent::QrLoaded {
+                                            session_name: clean.clone(),
+                                            qr_raw,
+                                        });
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                }
+                            }
+                            AppCommand::LogoutAccount { account_id } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        let _ = client.logout_session(&acc.session_name).await;
+                                    }
+                                    let _ = storage.delete_account_and_data(&account_id).await;
+                                    emit(AppEvent::AccountWiped {
+                                        account_id,
+                                        guidance: "Akun telah logout dan cache lokalnya dihapus.".into(),
+                                    });
+                                    let instances = storage.list_instances().await.unwrap_or_default();
+                                    let accounts = storage.list_accounts().await.unwrap_or_default();
+                                    emit(AppEvent::LoadedState {
+                                        instances,
+                                        accounts,
+                                        retention_days: DEFAULT_RETENTION_DAYS,
+                                        media_dir: data_dir.join("media").to_string_lossy().to_string(),
+                                        auto_select_account: None,
+                                    });
+                                }
                             }
                             AppCommand::TestConnection {
                                 base_url,
@@ -554,6 +699,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             instances,
                                             accounts,
                                             retention_days: DEFAULT_RETENTION_DAYS,
+                                            media_dir: data_dir.join("media").to_string_lossy().to_string(),
                                             auto_select_account: None,
                                         });
                                     }
@@ -883,6 +1029,314 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     }
                                 }
                             }
+                            AppCommand::SendMediaFile {
+                                account_id,
+                                chat_id,
+                                path,
+                                kind_override,
+                            } => {
+                                if let Err(e) = rate_limiter.check_and_record(&account_id) {
+                                    emit(AppEvent::Error(e.to_string()));
+                                    continue;
+                                }
+                                let bytes = match std::fs::read(&path) {
+                                    Ok(b) if b.len() <= MAX_MEDIA_BODY_BYTES => b,
+                                    Ok(_) => {
+                                        emit(AppEvent::Error("Ukuran file melebihi batas 25 MB (FR-011).".into()));
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!("Gagal membaca file: {e}")));
+                                        continue;
+                                    }
+                                };
+                                let filename = path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("file")
+                                    .to_string();
+                                let ext = path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let (kind, mime) = match kind_override.as_deref() {
+                                    Some("sticker") => ("sticker", "image/webp"),
+                                    Some("voice") => ("voice", "audio/wav"),
+                                    _ => match ext.as_str() {
+                                        "jpg" | "jpeg" => ("image", "image/jpeg"),
+                                        "png" => ("image", "image/png"),
+                                        "webp" => ("sticker", "image/webp"),
+                                        "ogg" => ("voice", "audio/ogg; codecs=opus"),
+                                        "mp3" => ("audio", "audio/mpeg"),
+                                        "wav" => ("voice", "audio/wav"),
+                                        "pdf" => ("document", "application/pdf"),
+                                        _ => ("document", "application/octet-stream"),
+                                    },
+                                };
+
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client
+                                            .send_media(
+                                                &acc.session_name,
+                                                &chat_id,
+                                                kind,
+                                                &filename,
+                                                mime,
+                                                &bytes,
+                                                "",
+                                            )
+                                            .await
+                                        {
+                                            Ok((msg_id, media_ref)) => {
+                                                let body = match kind {
+                                                    "image" => "[Foto]".to_string(),
+                                                    "sticker" => "[Stiker]".to_string(),
+                                                    "voice" | "audio" => "[Voice Note]".to_string(),
+                                                    _ => format!("[Dokumen] {filename}"),
+                                                };
+                                                let msg = Message {
+                                                    account_id: acc.id.clone(),
+                                                    message_id: msg_id.unwrap_or_else(|| {
+                                                        format!("local-{}", Uuid::new_v4())
+                                                    }),
+                                                    chat_id: chat_id.clone(),
+                                                    direction: MessageDirection::Outbound,
+                                                    msg_type: if kind == "voice" { "audio" } else { kind }.into(),
+                                                    body,
+                                                    media_ref,
+                                                    ack: 1,
+                                                    timestamp: Utc::now().timestamp(),
+                                                    is_edited: false,
+                                                    is_revoked: false,
+                                                };
+                                                let _ = storage.upsert_message(&msg).await;
+                                                if let Ok(fresh) =
+                                                    storage.list_messages(&acc.id, &chat_id, 50, 0).await
+                                                {
+                                                    emit(AppEvent::MessagesLoaded {
+                                                        account_id: acc.id.clone(),
+                                                        chat_id: chat_id.clone(),
+                                                        messages: fresh,
+                                                        from_cache: false,
+                                                    });
+                                                }
+                                            }
+                                            Err(e) => emit(AppEvent::Error(format!("Gagal kirim media: {e}"))),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::SendStickerByHash {
+                                account_id,
+                                chat_id,
+                                sha256,
+                            } => {
+                                if let Err(e) = rate_limiter.check_and_record(&account_id) {
+                                    emit(AppEvent::Error(e.to_string()));
+                                    continue;
+                                }
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client.download_sticker(&sha256).await {
+                                            Ok(bytes) => {
+                                                match client
+                                                    .send_media(
+                                                        &acc.session_name,
+                                                        &chat_id,
+                                                        "sticker",
+                                                        "sticker.webp",
+                                                        "image/webp",
+                                                        &bytes,
+                                                        "",
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok((msg_id, media_ref)) => {
+                                                        let msg = Message {
+                                                            account_id: acc.id.clone(),
+                                                            message_id: msg_id.unwrap_or_else(|| {
+                                                                format!("local-{}", Uuid::new_v4())
+                                                            }),
+                                                            chat_id: chat_id.clone(),
+                                                            direction: MessageDirection::Outbound,
+                                                            msg_type: "sticker".into(),
+                                                            body: "[Stiker]".into(),
+                                                            media_ref,
+                                                            ack: 1,
+                                                            timestamp: Utc::now().timestamp(),
+                                                            is_edited: false,
+                                                            is_revoked: false,
+                                                        };
+                                                        let _ = storage.upsert_message(&msg).await;
+                                                        if let Ok(fresh) =
+                                                            storage.list_messages(&acc.id, &chat_id, 50, 0).await
+                                                        {
+                                                            emit(AppEvent::MessagesLoaded {
+                                                                account_id: acc.id.clone(),
+                                                                chat_id: chat_id.clone(),
+                                                                messages: fresh,
+                                                                from_cache: false,
+                                                            });
+                                                        }
+                                                    }
+                                                    Err(e) => emit(AppEvent::Error(format!("Gagal kirim stiker: {e}"))),
+                                                }
+                                            }
+                                            Err(e) => emit(AppEvent::Error(format!("Gagal muat stiker: {e}"))),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::SendVoiceBytes {
+                                account_id,
+                                chat_id,
+                                filename,
+                                bytes,
+                            } => {
+                                if let Err(e) = rate_limiter.check_and_record(&account_id) {
+                                    emit(AppEvent::Error(e.to_string()));
+                                    continue;
+                                }
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client
+                                            .send_media(
+                                                &acc.session_name,
+                                                &chat_id,
+                                                "voice",
+                                                &filename,
+                                                "audio/wav",
+                                                &bytes,
+                                                "",
+                                            )
+                                            .await
+                                        {
+                                            Ok((msg_id, media_ref)) => {
+                                                let msg = Message {
+                                                    account_id: acc.id.clone(),
+                                                    message_id: msg_id.unwrap_or_else(|| {
+                                                        format!("local-{}", Uuid::new_v4())
+                                                    }),
+                                                    chat_id: chat_id.clone(),
+                                                    direction: MessageDirection::Outbound,
+                                                    msg_type: "audio".into(),
+                                                    body: "[Voice Note]".into(),
+                                                    media_ref,
+                                                    ack: 1,
+                                                    timestamp: Utc::now().timestamp(),
+                                                    is_edited: false,
+                                                    is_revoked: false,
+                                                };
+                                                let _ = storage.upsert_message(&msg).await;
+                                                if let Ok(fresh) =
+                                                    storage.list_messages(&acc.id, &chat_id, 50, 0).await
+                                                {
+                                                    emit(AppEvent::MessagesLoaded {
+                                                        account_id: acc.id.clone(),
+                                                        chat_id: chat_id.clone(),
+                                                        messages: fresh,
+                                                        from_cache: false,
+                                                    });
+                                                }
+                                            }
+                                            Err(e) => emit(AppEvent::Error(format!("Gagal kirim voice note: {e}"))),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::FetchMedia {
+                                account_id,
+                                message_id,
+                                open_after,
+                            } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client.download_media(&acc.session_name, &message_id).await {
+                                            Ok(dl) => {
+                                                if open_after {
+                                                    if let Some(lp) = dl.local_path.clone() {
+                                                        let _ = open::that(&lp);
+                                                        emit(AppEvent::MediaFileReady {
+                                                            message_id,
+                                                            local_path: lp,
+                                                        });
+                                                    }
+                                                } else if let Some(img) = decode_color_image(&dl.bytes) {
+                                                    emit(AppEvent::MediaImageLoaded {
+                                                        message_id,
+                                                        image: img,
+                                                        local_path: dl.local_path,
+                                                    });
+                                                } else if let Some(lp) = dl.local_path {
+                                                    emit(AppEvent::MediaFileReady {
+                                                        message_id,
+                                                        local_path: lp,
+                                                    });
+                                                }
+                                            }
+                                            Err(e) => {
+                                                if open_after {
+                                                    emit(AppEvent::Error(format!("Gagal mengunduh media: {e}")));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::LoadStickers { account_id } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        if let Ok(list) = client.list_stickers(&acc.session_name).await {
+                                            let mut decoded = Vec::new();
+                                            for item in list.into_iter().take(40) {
+                                                if let Ok(bytes) = client.download_sticker(&item.sha256).await {
+                                                    if let Some(img) = decode_color_image(&bytes) {
+                                                        decoded.push((item.sha256, img));
+                                                    }
+                                                }
+                                            }
+                                            emit(AppEvent::StickersLoaded(decoded));
+                                        }
+                                    }
+                                }
+                            }
                             AppCommand::SearchLocal { account_id, query } => {
                                 match storage.search_messages(&account_id, &query, 50).await {
                                     Ok(results) => emit(AppEvent::SearchResults(results)),
@@ -894,7 +1348,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     Ok(()) => {
                                         emit(AppEvent::AccountWiped {
                                             account_id,
-                                            guidance: "Cache pesan dan metadata akun lokal telah dihapus. Cabut juga perangkat tertaut di WhatsApp ponsel bila diperlukan.".into(),
+                                            guidance: "Cache pesan dan metadata akun lokal telah dihapus.".into(),
                                         });
                                         let instances = storage.list_instances().await.unwrap_or_default();
                                         let accounts = storage.list_accounts().await.unwrap_or_default();
@@ -902,6 +1356,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             instances,
                                             accounts,
                                             retention_days: DEFAULT_RETENTION_DAYS,
+                                            media_dir: data_dir.join("media").to_string_lossy().to_string(),
                                             auto_select_account: None,
                                         });
                                     }
@@ -916,6 +1371,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     embedded_engine.take();
                                     embedded_api_key = None;
                                     let _ = std::fs::remove_dir_all(data_dir.join("engine"));
+                                    let _ = std::fs::remove_dir_all(data_dir.join("media"));
                                 } else if let Ok(instances) = storage.list_instances().await {
                                     if let Some(inst) = instances.into_iter().find(|i| i.id == instance_id) {
                                         let _ = keyring.delete_secret(&inst.keyring_entry);
@@ -926,7 +1382,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         emit(AppEvent::QrCleared);
                                         emit(AppEvent::InstanceWiped {
                                             instance_id,
-                                            guidance: "Instance, seluruh cache lokal, sesi lokal, dan secret di OS Keyring telah dihapus (FR-017).".into(),
+                                            guidance: "Instance, seluruh cache lokal, media, sesi lokal, dan secret di OS Keyring telah dihapus (FR-017).".into(),
                                         });
                                         let instances = storage.list_instances().await.unwrap_or_default();
                                         let accounts = storage.list_accounts().await.unwrap_or_default();
@@ -934,6 +1390,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             instances,
                                             accounts,
                                             retention_days: DEFAULT_RETENTION_DAYS,
+                                            media_dir: data_dir.join("media").to_string_lossy().to_string(),
                                             auto_select_account: None,
                                         });
                                     }
@@ -950,6 +1407,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     "Retensi diperbarui menjadi {clamped} hari ({pruned} entri lama dipangkas)."
                                 )));
                             }
+                            AppCommand::UpdateMediaDir(dir_str) => {
+                                let trimmed = dir_str.trim().to_string();
+                                let _ = storage.set_setting("media_dir", &trimmed).await;
+                                emit(AppEvent::StatusNotice(format!(
+                                    "Folder media disimpan ({trimmed}). Mulai ulang WahaDesk agar engine memakai folder baru."
+                                )));
+                            }
                             AppCommand::LoadSecurityEvents => {
                                 let evs = storage.list_security_events(50).await.unwrap_or_default();
                                 emit(AppEvent::SecurityEventsLoaded(evs));
@@ -963,6 +1427,23 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
     });
 
     WorkerHandle { cmd_tx, evt_rx }
+}
+
+fn decode_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    // Enforce FR-011 16-megapixel decompression bomb cap
+    if (w as u64) * (h as u64) > 16_000_000 {
+        return None;
+    }
+    let resized = if w > 512 || h > 512 {
+        dyn_img.thumbnail(512, 512)
+    } else {
+        dyn_img
+    };
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
 fn normalize_chat_id(raw: &str) -> String {

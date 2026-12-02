@@ -1,9 +1,10 @@
 use crate::dto::{
-    ChatOverviewDto, MessageDto, QrResponseDto, SendTextRequest, SendTextResponse,
-    SessionSummaryDto,
+    ChatOverviewDto, MessageDto, QrResponseDto, SendMediaRequest, SendTextRequest,
+    SendTextResponse, SessionSummaryDto, StickerDto,
 };
+use base64::Engine as _;
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::{Certificate, Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use std::path::Path;
@@ -19,10 +20,12 @@ use wahadesk_core::{
 
 /// Maximum JSON response size: 5 MB (NFR-06, fixes A6).
 pub const MAX_JSON_BODY_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum media download/upload size: 25 MB (FR-011, NFR-06).
+pub const MAX_MEDIA_BODY_BYTES: usize = 25 * 1024 * 1024;
 /// Maximum concurrent HTTP requests per instance: 4 (NFR-06, T8).
 pub const MAX_PARALLEL_REQUESTS: usize = 4;
 /// Default request timeout: 10 seconds (FR-001).
-pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Error)]
 pub enum WahaClientError {
@@ -32,7 +35,7 @@ pub enum WahaClientError {
     CustomCa(String),
     #[error("Gagal membangun HTTP client: {0}")]
     Build(String),
-    #[error("Respons melebihi batas ukuran 5 MB (NFR-06)")]
+    #[error("Respons melebihi batas ukuran yang diizinkan (NFR-06)")]
     ResponseTooLarge,
     #[error("Redirect ditolak oleh kebijakan keamanan (FR-002)")]
     RedirectBlocked,
@@ -57,10 +60,16 @@ pub enum WahaClientError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
     Sent { message_id: Option<String> },
-    /// FR-008: Do NOT auto-retry on ambiguous timeout; ask user to verify first.
     AmbiguousTimeout,
-    /// FR-022: Key lacks `send` scope; UI switches composer to read-only.
     ReadOnly403,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedMedia {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub local_path: Option<String>,
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,13 +89,11 @@ impl WahaClient {
     ) -> Result<Self, WahaClientError> {
         let validated_url = validate_endpoint_url(base_url, mode)?;
 
-        // Never disables TLS verification (ADR-08, FR-020).
-        // Redirects are strictly disabled so API keys are never forwarded (FR-002 case 9).
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
             .connect_timeout(Duration::from_secs(5))
-            .user_agent("WahaDesk/0.2");
+            .user_agent("WahaDesk/0.3");
 
         if let Some(ca_path) = custom_ca_pem_path {
             let pem_bytes = std::fs::read(ca_path)
@@ -115,8 +122,9 @@ impl WahaClient {
     fn auth_headers(&self) -> Result<HeaderMap, WahaClientError> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let key_val = HeaderValue::from_str(&self.api_key)
-            .map_err(|_| WahaClientError::Build("API key mengandung karakter header tidak valid".into()))?;
+        let key_val = HeaderValue::from_str(&self.api_key).map_err(|_| {
+            WahaClientError::Build("API key mengandung karakter header tidak valid".into())
+        })?;
         headers.insert("X-Api-Key", key_val);
         Ok(headers)
     }
@@ -141,8 +149,11 @@ impl WahaClient {
         Ok(url)
     }
 
-    /// Reads response body with strict 5 MB streaming limit (NFR-06, fixes A6).
-    async fn read_bounded_json<T: DeserializeOwned>(&self, resp: Response) -> Result<T, WahaClientError> {
+    async fn read_bounded_bytes(
+        &self,
+        resp: Response,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, HeaderMap), WahaClientError> {
         let status = resp.status();
         if status.is_redirection() {
             return Err(WahaClientError::RedirectBlocked);
@@ -158,16 +169,17 @@ impl WahaClient {
         }
 
         if let Some(len) = resp.content_length() {
-            if len as usize > MAX_JSON_BODY_BYTES {
+            if len as usize > max_bytes {
                 return Err(WahaClientError::ResponseTooLarge);
             }
         }
 
+        let headers = resp.headers().clone();
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(map_reqwest_error)?;
-            if buf.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(WahaClientError::ResponseTooLarge);
             }
             buf.extend_from_slice(&chunk);
@@ -184,10 +196,14 @@ impl WahaClient {
             });
         }
 
+        Ok((buf, headers))
+    }
+
+    async fn read_bounded_json<T: DeserializeOwned>(&self, resp: Response) -> Result<T, WahaClientError> {
+        let (buf, _) = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
         serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
     }
 
-    /// Tests connection within 10s and maps to categorized FR-001 outcomes.
     pub async fn test_connection(&self) -> ConnectionTestResult {
         match self.list_sessions(true).await {
             Ok(sessions) => ConnectionTestResult::Ok {
@@ -202,7 +218,6 @@ impl WahaClient {
         }
     }
 
-    /// Lists WAHA sessions (`GET /api/sessions`), optionally including STOPPED sessions (FR-004).
     pub async fn list_sessions(&self, include_stopped: bool) -> Result<Vec<SessionInfo>, WahaClientError> {
         let _permit = self
             .limiter
@@ -226,7 +241,65 @@ impl WahaClient {
         Ok(dtos.into_iter().map(SessionSummaryDto::into_domain).collect())
     }
 
-    /// Fetches QR pairing value in-memory only (FR-005). Never writes QR to disk or log.
+    /// Creates a new session (H1 multi-account support).
+    pub async fn create_session(&self, name: &str) -> Result<(), WahaClientError> {
+        let name = validate_session_name(name)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", "sessions"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        Ok(())
+    }
+
+    pub async fn logout_session(&self, session: &str) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", "sessions", session, "logout"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        Ok(())
+    }
+
+    pub async fn delete_session(&self, session: &str) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", "sessions", session], &[])?;
+        let resp = self
+            .http
+            .delete(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        Ok(())
+    }
+
     pub async fn get_qr(&self, session: &str) -> Result<String, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
@@ -248,7 +321,6 @@ impl WahaClient {
             .ok_or_else(|| WahaClientError::Decode("QR payload kosong dari WAHA".into()))
     }
 
-    /// Lists chats via `GET /api/{session}/chats/overview` capped at 50 items (FR-006, A-06).
     pub async fn list_chats(
         &self,
         account_id: &str,
@@ -281,7 +353,6 @@ impl WahaClient {
             .collect())
     }
 
-    /// Lists messages with optional `filter.timestamp.gte` cursor backfill (FR-007).
     pub async fn list_messages(
         &self,
         account_id: &str,
@@ -316,8 +387,83 @@ impl WahaClient {
             .collect())
     }
 
-    /// Sends a plain text message (FR-008, FR-022, fixes A9).
-    /// Message text is never logged. Ambiguous timeouts are surfaced without auto-retry.
+    pub async fn download_media(
+        &self,
+        session: &str,
+        message_id: &str,
+    ) -> Result<DownloadedMedia, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "media", message_id], &[])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let (bytes, headers) = self.read_bounded_bytes(resp, MAX_MEDIA_BODY_BYTES).await?;
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let local_path = headers
+            .get("x-media-local-path")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let filename = headers
+            .get("x-media-filename")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        Ok(DownloadedMedia {
+            bytes,
+            content_type,
+            local_path,
+            filename,
+        })
+    }
+
+    pub async fn list_stickers(&self, session: &str) -> Result<Vec<StickerDto>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "stickers"], &[])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        self.read_bounded_json(resp).await
+    }
+
+    pub async fn download_sticker(&self, sha256: &str) -> Result<Vec<u8>, WahaClientError> {
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", "stickers", sha256], &[])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let (bytes, _) = self.read_bounded_bytes(resp, MAX_MEDIA_BODY_BYTES).await?;
+        Ok(bytes)
+    }
+
     pub async fn send_text(
         &self,
         session: &str,
@@ -357,6 +503,48 @@ impl WahaClient {
         Ok(SendOutcome::Sent {
             message_id: parsed.id,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media(
+        &self,
+        session: &str,
+        chat_id: &str,
+        kind: &str,
+        filename: &str,
+        mimetype: &str,
+        raw_bytes: &[u8],
+        caption: &str,
+    ) -> Result<(Option<String>, Option<String>), WahaClientError> {
+        let session = validate_session_name(session)?;
+        if raw_bytes.len() > MAX_MEDIA_BODY_BYTES {
+            return Err(WahaClientError::ResponseTooLarge);
+        }
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", "sendMedia"], &[])?;
+        let payload = SendMediaRequest {
+            session,
+            chat_id,
+            kind,
+            filename,
+            mimetype,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+            caption,
+        };
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let parsed: SendTextResponse = self.read_bounded_json(resp).await?;
+        Ok((parsed.id, parsed.media_ref))
     }
 }
 

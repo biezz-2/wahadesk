@@ -15,7 +15,7 @@ pub struct EmbeddedEngine {
 impl EmbeddedEngine {
     /// Locates and launches the embedded `wahadesk-engine` sidecar on a random loopback port
     /// with a fresh per-launch API key passed via environment variable (never in CLI args).
-    pub fn start(data_dir: &Path) -> Result<Self, String> {
+    pub fn start(data_dir: &Path, custom_media_dir: Option<&Path>) -> Result<Self, String> {
         let bin_path = find_engine_binary().ok_or_else(|| {
             "Binary engine tertanam (wahadesk-engine) tidak ditemukan di samping aplikasi atau folder dist/."
                 .to_string()
@@ -41,8 +41,14 @@ impl EmbeddedEngine {
         cmd.arg("--listen")
             .arg(&listen_addr)
             .arg("--data-dir")
-            .arg(&engine_data)
-            .env("WAHADESK_ENGINE_KEY", &api_key)
+            .arg(&engine_data);
+
+        if let Some(mdir) = custom_media_dir {
+            let _ = std::fs::create_dir_all(mdir);
+            cmd.arg("--media-dir").arg(mdir);
+        }
+
+        cmd.env("WAHADESK_ENGINE_KEY", &api_key)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -86,7 +92,6 @@ fn find_engine_binary() -> Option<PathBuf> {
             if beside.is_file() {
                 return Some(beside);
             }
-            // When running via `target/release/wahadesk.exe`, check repo root `dist/`
             if let Some(root) = dir.parent().and_then(|p| p.parent()) {
                 let in_dist = root.join("dist").join(bin_name);
                 if in_dist.is_file() {

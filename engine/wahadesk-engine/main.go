@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -13,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,14 +33,27 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const maxMediaBytes = 25 * 1024 * 1024 // 25 MB (FR-011)
+
+var sessionNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+type SessionRunner struct {
+	name     string
+	mu       sync.RWMutex
+	status   string
+	latestQR string
+	client   *whatsmeow.Client
+	dbPath   string
+	cancel   context.CancelFunc
+}
+
 type Engine struct {
 	mu       sync.RWMutex
 	apiKey   string
 	dataDir  string
-	status   string
-	latestQR string
-	client   *whatsmeow.Client
+	mediaDir string
 	cacheDB  *sql.DB
+	sessions map[string]*SessionRunner
 
 	wsMu      sync.Mutex
 	wsClients map[*websocket.Conn]struct{}
@@ -52,6 +69,7 @@ type wsEnvelope struct {
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:38421", "Loopback listen address")
 	dataDir := flag.String("data-dir", "./wahadesk-engine-data", "Directory for local session and cache SQLite files")
+	mediaDir := flag.String("media-dir", "", "Optional custom directory for downloaded media & stickers")
 	apiKeyFlag := flag.String("api-key", "", "Mandatory API key (or set WAHADESK_ENGINE_KEY)")
 	flag.Parse()
 
@@ -75,17 +93,21 @@ func main() {
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatalf("failed to create data-dir: %v", err)
 	}
+	resolvedMediaDir := strings.TrimSpace(*mediaDir)
+	if resolvedMediaDir == "" {
+		resolvedMediaDir = filepath.Join(filepath.Dir(*dataDir), "media")
+	}
+	_ = os.MkdirAll(resolvedMediaDir, 0o700)
+	_ = os.MkdirAll(filepath.Join(resolvedMediaDir, "stickers"), 0o700)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	eng, err := newEngine(ctx, *dataDir, apiKey)
+	eng, err := newEngine(ctx, *dataDir, resolvedMediaDir, apiKey)
 	if err != nil {
 		log.Fatalf("failed to initialize engine: %v", err)
 	}
 	defer eng.Close()
-
-	go eng.startWhatsApp(ctx)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
@@ -93,10 +115,11 @@ func main() {
 	})
 	mux.HandleFunc("/ws", eng.handleWS)
 	mux.HandleFunc("/api/sessions", eng.withAuth(eng.handleSessions))
-	mux.HandleFunc("/api/sessions/default/start", eng.withAuth(eng.handleStartSession))
-	mux.HandleFunc("/api/sessions/default/logout", eng.withAuth(eng.handleLogoutSession))
+	mux.HandleFunc("/api/sessions/", eng.withAuth(eng.handleSessionActions))
 	mux.HandleFunc("/api/sendText", eng.withAuth(eng.handleSendText))
-	mux.HandleFunc("/api/default/", eng.withAuth(eng.handleDefaultSessionRoutes))
+	mux.HandleFunc("/api/sendMedia", eng.withAuth(eng.handleSendMedia))
+	mux.HandleFunc("/api/stickers/", eng.withAuth(eng.handleServeSticker))
+	mux.HandleFunc("/api/", eng.withAuth(eng.handleSessionScopedRoutes))
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
@@ -125,25 +148,8 @@ func main() {
 	}
 }
 
-func newEngine(ctx context.Context, dataDir, apiKey string) (*Engine, error) {
-	sessionPath := filepath.Join(dataDir, "engine-session.db")
-	sessionDSN := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)", filepath.ToSlash(sessionPath))
-	rawSessionDB, err := sql.Open("sqlite", sessionDSN)
-	if err != nil {
-		return nil, err
-	}
-	rawSessionDB.SetMaxOpenConns(1)
-
-	container := sqlstore.NewWithDB(rawSessionDB, "sqlite3", nil)
-	if err := container.Upgrade(ctx); err != nil {
-		return nil, fmt.Errorf("upgrade whatsmeow store: %w", err)
-	}
-	deviceStore, err := container.GetFirstDevice(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get device: %w", err)
-	}
-
-	cachePath := filepath.Join(dataDir, "engine-cache.db")
+func newEngine(ctx context.Context, dataDir, mediaDir, apiKey string) (*Engine, error) {
+	cachePath := filepath.Join(dataDir, "engine-cache-v2.db")
 	cacheDSN := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)", filepath.ToSlash(cachePath))
 	cacheDB, err := sql.Open("sqlite", cacheDSN)
 	if err != nil {
@@ -155,117 +161,273 @@ func newEngine(ctx context.Context, dataDir, apiKey string) (*Engine, error) {
 		return nil, err
 	}
 
-	client := whatsmeow.NewClient(deviceStore, nil)
 	eng := &Engine{
 		apiKey:    apiKey,
 		dataDir:   dataDir,
-		status:    "STARTING",
-		client:    client,
+		mediaDir:  mediaDir,
 		cacheDB:   cacheDB,
+		sessions:  make(map[string]*SessionRunner),
 		wsClients: make(map[*websocket.Conn]struct{}),
 	}
-	client.AddEventHandler(eng.onWAEvent)
+
+	// Migrate legacy cache data if engine-cache.db exists and v2 is empty
+	eng.migrateLegacyCacheIfNeeded()
+
+	// Discover existing sessions (preserve legacy engine-session.db as "default")
+	discovered := []string{"default"}
+	if entries, err := os.ReadDir(dataDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, "engine-session-") && strings.HasSuffix(name, ".db") {
+				sess := strings.TrimSuffix(strings.TrimPrefix(name, "engine-session-"), ".db")
+				if sess != "" && sess != "default" && sessionNameRe.MatchString(sess) {
+					discovered = append(discovered, sess)
+				}
+			}
+		}
+	}
+
+	for _, sessName := range discovered {
+		if _, err := eng.ensureSession(ctx, sessName); err != nil {
+			log.Printf("failed to boot session %s: %v", sessName, err)
+		}
+	}
+
 	return eng, nil
+}
+
+func (e *Engine) migrateLegacyCacheIfNeeded() {
+	var count int
+	_ = e.cacheDB.QueryRow(`SELECT COUNT(*) FROM chats`).Scan(&count)
+	if count > 0 {
+		return
+	}
+	legacyPath := filepath.Join(e.dataDir, "engine-cache.db")
+	if _, err := os.Stat(legacyPath); err != nil {
+		return
+	}
+	legacyDSN := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", filepath.ToSlash(legacyPath))
+	ldb, err := sql.Open("sqlite", legacyDSN)
+	if err != nil {
+		return
+	}
+	defer ldb.Close()
+
+	if rows, err := ldb.Query(`SELECT chat_id, name, unread_count, last_message_ts, last_message_body FROM chats`); err == nil {
+		for rows.Next() {
+			var id, name, body string
+			var unread, ts int64
+			if rows.Scan(&id, &name, &unread, &ts, &body) == nil {
+				_, _ = e.cacheDB.Exec(`
+					INSERT OR IGNORE INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
+					VALUES ('default', ?, ?, ?, ?, ?)
+				`, id, name, unread, ts, body)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := ldb.Query(`SELECT message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, timestamp FROM messages`); err == nil {
+		for rows.Next() {
+			var mid, cid, from, to, body, mtype string
+			var fromMe int
+			var ts int64
+			if rows.Scan(&mid, &cid, &from, &to, &fromMe, &body, &mtype, &ts) == nil {
+				_, _ = e.cacheDB.Exec(`
+					INSERT OR IGNORE INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, timestamp)
+					VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?)
+				`, mid, cid, from, to, fromMe, body, mtype, ts)
+			}
+		}
+		rows.Close()
+	}
 }
 
 func initCacheSchema(db *sql.DB) error {
 	_, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS chats (
-			chat_id TEXT PRIMARY KEY NOT NULL,
+			session_name TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
 			name TEXT NOT NULL,
 			unread_count INTEGER NOT NULL DEFAULT 0,
 			last_message_ts INTEGER NOT NULL DEFAULT 0,
-			last_message_body TEXT NOT NULL DEFAULT ''
+			last_message_body TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (session_name, chat_id)
 		);
 		CREATE TABLE IF NOT EXISTS messages (
-			message_id TEXT PRIMARY KEY NOT NULL,
+			session_name TEXT NOT NULL,
+			message_id TEXT NOT NULL,
 			chat_id TEXT NOT NULL,
 			from_jid TEXT NOT NULL,
 			to_jid TEXT NOT NULL,
 			from_me INTEGER NOT NULL DEFAULT 0,
 			body TEXT NOT NULL,
 			msg_type TEXT NOT NULL DEFAULT 'text',
-			timestamp INTEGER NOT NULL DEFAULT 0
+			media_mime TEXT NOT NULL DEFAULT '',
+			media_filename TEXT NOT NULL DEFAULT '',
+			media_local_path TEXT NOT NULL DEFAULT '',
+			media_proto_b64 TEXT NOT NULL DEFAULT '',
+			timestamp INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (session_name, message_id)
 		);
-		CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, timestamp DESC);
+		CREATE INDEX IF NOT EXISTS idx_messages_sess_chat_ts ON messages(session_name, chat_id, timestamp DESC);
+
+		CREATE TABLE IF NOT EXISTS stickers (
+			sha256 TEXT PRIMARY KEY NOT NULL,
+			session_name TEXT NOT NULL,
+			local_path TEXT NOT NULL,
+			mimetype TEXT NOT NULL DEFAULT 'image/webp',
+			is_favorite INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);
 	`)
 	return err
 }
 
-func (e *Engine) Close() {
-	if e.client != nil {
-		e.client.Disconnect()
+func (e *Engine) sessionDBPath(sessionName string) string {
+	if sessionName == "default" {
+		return filepath.Join(e.dataDir, "engine-session.db")
 	}
+	return filepath.Join(e.dataDir, fmt.Sprintf("engine-session-%s.db", sessionName))
+}
+
+func (e *Engine) ensureSession(parentCtx context.Context, sessionName string) (*SessionRunner, error) {
+	if !sessionNameRe.MatchString(sessionName) {
+		return nil, fmt.Errorf("invalid session name")
+	}
+
+	e.mu.Lock()
+	if existing, ok := e.sessions[sessionName]; ok {
+		e.mu.Unlock()
+		return existing, nil
+	}
+	e.mu.Unlock()
+
+	dbPath := e.sessionDBPath(sessionName)
+	sessionDSN := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
+	rawSessionDB, err := sql.Open("sqlite", sessionDSN)
+	if err != nil {
+		return nil, err
+	}
+	rawSessionDB.SetMaxOpenConns(1)
+
+	container := sqlstore.NewWithDB(rawSessionDB, "sqlite3", nil)
+	if err := container.Upgrade(parentCtx); err != nil {
+		return nil, fmt.Errorf("upgrade whatsmeow store: %w", err)
+	}
+	deviceStore, err := container.GetFirstDevice(parentCtx)
+	if err != nil {
+		return nil, fmt.Errorf("get device: %w", err)
+	}
+
+	sessCtx, cancel := context.WithCancel(parentCtx)
+	client := whatsmeow.NewClient(deviceStore, nil)
+	runner := &SessionRunner{
+		name:   sessionName,
+		status: "STARTING",
+		client: client,
+		dbPath: dbPath,
+		cancel: cancel,
+	}
+	client.AddEventHandler(func(evt any) {
+		e.onWAEvent(runner, evt)
+	})
+
+	e.mu.Lock()
+	e.sessions[sessionName] = runner
+	e.mu.Unlock()
+
+	go e.startSessionWhatsApp(sessCtx, runner)
+	return runner, nil
+}
+
+func (e *Engine) getSession(name string) (*SessionRunner, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	r, ok := e.sessions[name]
+	return r, ok
+}
+
+func (e *Engine) Close() {
+	e.mu.Lock()
+	for _, r := range e.sessions {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		if r.client != nil {
+			r.client.Disconnect()
+		}
+	}
+	e.mu.Unlock()
 	if e.cacheDB != nil {
 		_ = e.cacheDB.Close()
 	}
 }
 
-func (e *Engine) setStatus(status string) {
-	e.mu.Lock()
-	e.status = status
+func (e *Engine) setSessionStatus(r *SessionRunner, status string) {
+	r.mu.Lock()
+	r.status = status
 	if status == "WORKING" {
-		e.latestQR = ""
+		r.latestQR = ""
 	}
-	e.mu.Unlock()
+	r.mu.Unlock()
 	e.broadcast(wsEnvelope{
-		ID:      fmt.Sprintf("status-%d", time.Now().UnixNano()),
+		ID:      fmt.Sprintf("status-%s-%d", r.name, time.Now().UnixNano()),
 		Event:   "session.status",
-		Session: "default",
+		Session: r.name,
 		Payload: map[string]string{"status": status},
 	})
 }
 
-func (e *Engine) startWhatsApp(ctx context.Context) {
-	if e.client.Store.ID == nil {
-		qrChan, err := e.client.GetQRChannel(ctx)
+func (e *Engine) startSessionWhatsApp(ctx context.Context, r *SessionRunner) {
+	if r.client.Store.ID == nil {
+		qrChan, err := r.client.GetQRChannel(ctx)
 		if err != nil {
-			log.Printf("qr channel error: %v", err)
-			e.setStatus("FAILED")
+			log.Printf("[%s] qr channel error: %v", r.name, err)
+			e.setSessionStatus(r, "FAILED")
 			return
 		}
-		if err := e.client.Connect(); err != nil {
-			log.Printf("connect error: %v", err)
-			e.setStatus("FAILED")
+		if err := r.client.Connect(); err != nil {
+			log.Printf("[%s] connect error: %v", r.name, err)
+			e.setSessionStatus(r, "FAILED")
 			return
 		}
 		for evt := range qrChan {
 			switch evt.Event {
 			case "code":
-				e.mu.Lock()
-				e.latestQR = evt.Code
-				e.status = "SCAN_QR_CODE"
-				e.mu.Unlock()
+				r.mu.Lock()
+				r.latestQR = evt.Code
+				r.status = "SCAN_QR_CODE"
+				r.mu.Unlock()
 				e.broadcast(wsEnvelope{
-					ID:      fmt.Sprintf("qr-%d", time.Now().UnixNano()),
+					ID:      fmt.Sprintf("qr-%s-%d", r.name, time.Now().UnixNano()),
 					Event:   "session.status",
-					Session: "default",
+					Session: r.name,
 					Payload: map[string]string{"status": "SCAN_QR_CODE"},
 				})
 			case "success":
-				e.setStatus("WORKING")
+				e.setSessionStatus(r, "WORKING")
 			case "timeout":
-				e.mu.Lock()
-				e.latestQR = ""
-				e.mu.Unlock()
-				e.setStatus("STOPPED")
+				r.mu.Lock()
+				r.latestQR = ""
+				r.mu.Unlock()
+				e.setSessionStatus(r, "STOPPED")
 			}
 		}
 	} else {
-		if err := e.client.Connect(); err != nil {
-			log.Printf("reconnect error: %v", err)
-			e.setStatus("FAILED")
+		if err := r.client.Connect(); err != nil {
+			log.Printf("[%s] reconnect error: %v", r.name, err)
+			e.setSessionStatus(r, "FAILED")
 		}
 	}
 }
 
-func (e *Engine) resolveChatName(chatID, fallback string) string {
+func (e *Engine) resolveChatName(r *SessionRunner, chatID, fallback string) string {
 	if fallback != "" && fallback != chatID {
 		return fallback
 	}
-	if e.client != nil && e.client.Store != nil && e.client.Store.Contacts != nil {
+	if r != nil && r.client != nil && r.client.Store != nil && r.client.Store.Contacts != nil {
 		if jid, err := types.ParseJID(chatID); err == nil {
-			if info, err := e.client.Store.Contacts.GetContact(context.Background(), jid); err == nil && info.Found {
+			if info, err := r.client.Store.Contacts.GetContact(context.Background(), jid); err == nil && info.Found {
 				if info.FullName != "" {
 					return info.FullName
 				}
@@ -284,27 +446,108 @@ func (e *Engine) resolveChatName(chatID, fallback string) string {
 	return chatID
 }
 
-func (e *Engine) onWAEvent(rawEvt any) {
+type extractedMedia struct {
+	msgType  string
+	body     string
+	mime     string
+	filename string
+	protoB64 string
+}
+
+func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
+	if m == nil {
+		return extractedMedia{}
+	}
+	if s := m.GetConversation(); s != "" {
+		return extractedMedia{msgType: "text", body: s}
+	}
+	if ext := m.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
+		return extractedMedia{msgType: "text", body: ext.GetText()}
+	}
+	if img := m.GetImageMessage(); img != nil {
+		b, _ := proto.Marshal(img)
+		body := "[Foto]"
+		if cap := img.GetCaption(); cap != "" {
+			body = "[Foto] " + cap
+		}
+		return extractedMedia{
+			msgType:  "image",
+			body:     body,
+			mime:     img.GetMimetype(),
+			protoB64: base64.StdEncoding.EncodeToString(b),
+		}
+	}
+	if stk := m.GetStickerMessage(); stk != nil {
+		b, _ := proto.Marshal(stk)
+		return extractedMedia{
+			msgType:  "sticker",
+			body:     "[Stiker]",
+			mime:     stk.GetMimetype(),
+			protoB64: base64.StdEncoding.EncodeToString(b),
+		}
+	}
+	if doc := m.GetDocumentMessage(); doc != nil {
+		b, _ := proto.Marshal(doc)
+		fname := doc.GetFileName()
+		if fname == "" {
+			fname = "dokumen"
+		}
+		body := "[Dokumen] " + fname
+		if cap := doc.GetCaption(); cap != "" {
+			body = body + " — " + cap
+		}
+		return extractedMedia{
+			msgType:  "document",
+			body:     body,
+			mime:     doc.GetMimetype(),
+			filename: fname,
+			protoB64: base64.StdEncoding.EncodeToString(b),
+		}
+	}
+	if aud := m.GetAudioMessage(); aud != nil {
+		b, _ := proto.Marshal(aud)
+		body := "[Voice Note]"
+		if !aud.GetPTT() {
+			body = "[Audio]"
+		}
+		return extractedMedia{
+			msgType:  "audio",
+			body:     body,
+			mime:     aud.GetMimetype(),
+			protoB64: base64.StdEncoding.EncodeToString(b),
+		}
+	}
+	if vid := m.GetVideoMessage(); vid != nil {
+		body := "[Video]"
+		if cap := vid.GetCaption(); cap != "" {
+			body = "[Video] " + cap
+		}
+		return extractedMedia{msgType: "video", body: body, mime: vid.GetMimetype()}
+	}
+	return extractedMedia{}
+}
+
+func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
-		e.setStatus("WORKING")
+		e.setSessionStatus(r, "WORKING")
 	case *events.Disconnected:
-		e.setStatus("STARTING")
+		e.setSessionStatus(r, "STARTING")
 	case *events.LoggedOut:
-		e.mu.Lock()
-		e.latestQR = ""
-		e.mu.Unlock()
-		e.setStatus("STOPPED")
+		r.mu.Lock()
+		r.latestQR = ""
+		r.mu.Unlock()
+		e.setSessionStatus(r, "STOPPED")
 	case *events.Message:
-		body := extractText(evt.Message)
-		if body == "" {
+		em := extractMessageAndMedia(evt.Message)
+		if em.body == "" {
 			return
 		}
 		chatID := evt.Info.Chat.ToNonAD().String()
 		fromJID := evt.Info.Sender.ToNonAD().String()
 		toJID := chatID
-		if !evt.Info.IsFromMe && e.client.Store.ID != nil {
-			toJID = e.client.Store.ID.ToNonAD().String()
+		if !evt.Info.IsFromMe && r.client.Store.ID != nil {
+			toJID = r.client.Store.ID.ToNonAD().String()
 		}
 		ts := evt.Info.Timestamp.Unix()
 		msgID := evt.Info.ID
@@ -312,21 +555,27 @@ func (e *Engine) onWAEvent(rawEvt any) {
 		if evt.Info.IsFromMe {
 			fallbackName = ""
 		}
-		name := e.resolveChatName(chatID, fallbackName)
-		e.saveMessage(msgID, chatID, name, fromJID, toJID, evt.Info.IsFromMe, body, ts, -1)
+		name := e.resolveChatName(r, chatID, fallbackName)
+		e.saveMessage(r.name, msgID, chatID, name, fromJID, toJID, evt.Info.IsFromMe, em, ts, -1)
+
+		// Auto-collect incoming/outgoing stickers into permanent sticker library
+		if em.msgType == "sticker" && em.protoB64 != "" {
+			go e.downloadAndStoreMedia(r, msgID, em.msgType, em.mime, em.protoB64, true)
+		}
+
 		e.broadcast(wsEnvelope{
 			ID:      msgID,
 			Event:   "message",
-			Session: "default",
+			Session: r.name,
 			Payload: map[string]any{
 				"id":        msgID,
 				"from":      chatID,
 				"to":        chatID,
 				"fromMe":    evt.Info.IsFromMe,
-				"body":      body,
+				"body":      em.body,
 				"timestamp": ts,
 				"ack":       1,
-				"type":      "text",
+				"type":      em.msgType,
 			},
 		})
 	case *events.HistorySync:
@@ -334,6 +583,9 @@ func (e *Engine) onWAEvent(rawEvt any) {
 			return
 		}
 		syncedCount := 0
+		var stickersToSync []struct {
+			msgID, mime, protoB64 string
+		}
 		for _, conv := range evt.Data.GetConversations() {
 			chatID := conv.GetID()
 			if chatID == "" || strings.HasSuffix(chatID, "@broadcast") {
@@ -343,7 +595,7 @@ func (e *Engine) onWAEvent(rawEvt any) {
 			if rawName == "" {
 				rawName = conv.GetDisplayName()
 			}
-			name := e.resolveChatName(chatID, rawName)
+			name := e.resolveChatName(r, chatID, rawName)
 			unread := int64(conv.GetUnreadCount())
 
 			var lastTS int64
@@ -353,8 +605,8 @@ func (e *Engine) onWAEvent(rawEvt any) {
 				if wm == nil {
 					continue
 				}
-				body := extractText(wm.GetMessage())
-				if body == "" {
+				em := extractMessageAndMedia(wm.GetMessage())
+				if em.body == "" {
 					continue
 				}
 				key := wm.GetKey()
@@ -366,28 +618,42 @@ func (e *Engine) onWAEvent(rawEvt any) {
 				ts := int64(wm.GetMessageTimestamp())
 				if ts >= lastTS {
 					lastTS = ts
-					lastBody = body
+					lastBody = em.body
 				}
-				e.saveMessage(msgID, chatID, name, chatID, chatID, fromMe, body, ts, unread)
+				e.saveMessage(r.name, msgID, chatID, name, chatID, chatID, fromMe, em, ts, unread)
+				if em.msgType == "sticker" && em.protoB64 != "" && len(stickersToSync) < 30 {
+					stickersToSync = append(stickersToSync, struct {
+						msgID, mime, protoB64 string
+					}{msgID, em.mime, em.protoB64})
+				}
 				syncedCount++
 			}
 			if lastTS == 0 && conv.GetConversationTimestamp() > 0 {
 				lastTS = int64(conv.GetConversationTimestamp())
 				_, _ = e.cacheDB.Exec(`
-					INSERT INTO chats (chat_id, name, unread_count, last_message_ts, last_message_body)
-					VALUES (?, ?, ?, ?, ?)
-					ON CONFLICT(chat_id) DO UPDATE SET
+					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
+					VALUES (?, ?, ?, ?, ?, ?)
+					ON CONFLICT(session_name, chat_id) DO UPDATE SET
 						name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
 						unread_count = excluded.unread_count,
 						last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts)
-				`, chatID, name, unread, lastTS, lastBody)
+				`, r.name, chatID, name, unread, lastTS, lastBody)
 			}
 		}
-		// Notify desktop UI immediately so chat list auto-refreshes after HistorySync!
+
+		// Background download recent stickers from history into sticker library
+		if len(stickersToSync) > 0 {
+			go func() {
+				for _, s := range stickersToSync {
+					e.downloadAndStoreMedia(r, s.msgID, "sticker", s.mime, s.protoB64, true)
+				}
+			}()
+		}
+
 		e.broadcast(wsEnvelope{
-			ID:      fmt.Sprintf("history-%d", time.Now().UnixNano()),
+			ID:      fmt.Sprintf("history-%s-%d", r.name, time.Now().UnixNano()),
 			Event:   "history.synced",
-			Session: "default",
+			Session: r.name,
 			Payload: map[string]any{
 				"status":   "WORKING",
 				"messages": syncedCount,
@@ -396,44 +662,7 @@ func (e *Engine) onWAEvent(rawEvt any) {
 	}
 }
 
-func extractText(m *waE2E.Message) string {
-	if m == nil {
-		return ""
-	}
-	if s := m.GetConversation(); s != "" {
-		return s
-	}
-	if ext := m.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
-		return ext.GetText()
-	}
-	if img := m.GetImageMessage(); img != nil {
-		if cap := img.GetCaption(); cap != "" {
-			return "[Foto] " + cap
-		}
-		return "[Foto]"
-	}
-	if vid := m.GetVideoMessage(); vid != nil {
-		if cap := vid.GetCaption(); cap != "" {
-			return "[Video] " + cap
-		}
-		return "[Video]"
-	}
-	if doc := m.GetDocumentMessage(); doc != nil {
-		if cap := doc.GetCaption(); cap != "" {
-			return "[Dokumen] " + cap
-		}
-		return "[Dokumen]"
-	}
-	if m.GetAudioMessage() != nil {
-		return "[Pesan Suara]"
-	}
-	if m.GetStickerMessage() != nil {
-		return "[Stiker]"
-	}
-	return ""
-}
-
-func (e *Engine) saveMessage(msgID, chatID, chatName, fromJID, toJID string, fromMe bool, body string, ts int64, explicitUnread int64) {
+func (e *Engine) saveMessage(sessionName, msgID, chatID, chatName, fromJID, toJID string, fromMe bool, em extractedMedia, ts int64, explicitUnread int64) {
 	fromMeInt := 0
 	unreadInc := int64(1)
 	if fromMe {
@@ -441,32 +670,138 @@ func (e *Engine) saveMessage(msgID, chatID, chatName, fromJID, toJID string, fro
 		unreadInc = 0
 	}
 	_, _ = e.cacheDB.Exec(`
-		INSERT INTO messages (message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, timestamp)
-		VALUES (?, ?, ?, ?, ?, ?, 'text', ?)
-		ON CONFLICT(message_id) DO UPDATE SET body = excluded.body
-	`, msgID, chatID, fromJID, toJID, fromMeInt, body, ts)
+		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, timestamp)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_name, message_id) DO UPDATE SET
+			body = excluded.body,
+			media_proto_b64 = CASE WHEN excluded.media_proto_b64 != '' THEN excluded.media_proto_b64 ELSE messages.media_proto_b64 END
+	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, ts)
 
 	if explicitUnread >= 0 {
 		_, _ = e.cacheDB.Exec(`
-			INSERT INTO chats (chat_id, name, unread_count, last_message_ts, last_message_body)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(chat_id) DO UPDATE SET
+			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(session_name, chat_id) DO UPDATE SET
 				name = CASE WHEN excluded.name != '' AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
 				unread_count = excluded.unread_count,
 				last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
 				last_message_body = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
-		`, chatID, chatName, explicitUnread, ts, body)
+		`, sessionName, chatID, chatName, explicitUnread, ts, em.body)
 	} else {
 		_, _ = e.cacheDB.Exec(`
-			INSERT INTO chats (chat_id, name, unread_count, last_message_ts, last_message_body)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(chat_id) DO UPDATE SET
+			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(session_name, chat_id) DO UPDATE SET
 				name = CASE WHEN chats.name = chats.chat_id AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
 				unread_count = chats.unread_count + ?,
 				last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
 				last_message_body = CASE WHEN excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
-		`, chatID, chatName, unreadInc, ts, body, unreadInc)
+		`, sessionName, chatID, chatName, unreadInc, ts, em.body, unreadInc)
 	}
+}
+
+func extForMime(mime, fallbackName string) string {
+	lower := strings.ToLower(mime)
+	switch {
+	case strings.Contains(lower, "jpeg") || strings.Contains(lower, "jpg"):
+		return ".jpg"
+	case strings.Contains(lower, "png"):
+		return ".png"
+	case strings.Contains(lower, "webp"):
+		return ".webp"
+	case strings.Contains(lower, "ogg"):
+		return ".ogg"
+	case strings.Contains(lower, "mpeg") || strings.Contains(lower, "mp3"):
+		return ".mp3"
+	case strings.Contains(lower, "wav"):
+		return ".wav"
+	case strings.Contains(lower, "pdf"):
+		return ".pdf"
+	}
+	if ext := filepath.Ext(fallbackName); len(ext) > 1 && len(ext) <= 8 {
+		return ext
+	}
+	return ".bin"
+}
+
+func (e *Engine) downloadAndStoreMedia(r *SessionRunner, msgID, msgType, mime, protoB64 string, isStickerLib bool) (string, []byte, error) {
+	rawProto, err := base64.StdEncoding.DecodeString(protoB64)
+	if err != nil {
+		return "", nil, err
+	}
+
+	var downloadable whatsmeow.DownloadableMessage
+	switch msgType {
+	case "image":
+		m := &waE2E.ImageMessage{}
+		if err := proto.Unmarshal(rawProto, m); err != nil {
+			return "", nil, err
+		}
+		downloadable = m
+	case "sticker":
+		m := &waE2E.StickerMessage{}
+		if err := proto.Unmarshal(rawProto, m); err != nil {
+			return "", nil, err
+		}
+		downloadable = m
+	case "document":
+		m := &waE2E.DocumentMessage{}
+		if err := proto.Unmarshal(rawProto, m); err != nil {
+			return "", nil, err
+		}
+		downloadable = m
+	case "audio":
+		m := &waE2E.AudioMessage{}
+		if err := proto.Unmarshal(rawProto, m); err != nil {
+			return "", nil, err
+		}
+		downloadable = m
+	default:
+		return "", nil, fmt.Errorf("unsupported media type %s", msgType)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	data, err := r.client.Download(ctx, downloadable)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(data) > maxMediaBytes {
+		return "", nil, fmt.Errorf("media exceeds 25 MB limit")
+	}
+
+	sum := sha256.Sum256(data)
+	hashHex := hex.EncodeToString(sum[:])
+	ext := extForMime(mime, "")
+
+	var targetDir string
+	if isStickerLib || msgType == "sticker" {
+		targetDir = filepath.Join(e.mediaDir, "stickers")
+	} else {
+		targetDir = filepath.Join(e.mediaDir, r.name)
+	}
+	_ = os.MkdirAll(targetDir, 0o700)
+	localPath := filepath.Join(targetDir, hashHex+ext)
+
+	if _, err := os.Stat(localPath); os.IsNotExist(err) {
+		if err := os.WriteFile(localPath, data, 0o600); err != nil {
+			return "", nil, err
+		}
+	}
+
+	_, _ = e.cacheDB.Exec(`
+		UPDATE messages SET media_local_path = ? WHERE session_name = ? AND message_id = ?
+	`, localPath, r.name, msgID)
+
+	if isStickerLib || msgType == "sticker" {
+		_, _ = e.cacheDB.Exec(`
+			INSERT INTO stickers (sha256, session_name, local_path, mimetype, is_favorite, updated_at)
+			VALUES (?, ?, ?, ?, 1, ?)
+			ON CONFLICT(sha256) DO UPDATE SET updated_at = excluded.updated_at
+		`, hashHex, r.name, localPath, mime, time.Now().Unix())
+	}
+
+	return localPath, data, nil
 }
 
 func (e *Engine) checkKey(candidate string) bool {
@@ -487,72 +822,232 @@ func (e *Engine) withAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (e *Engine) handleSessions(w http.ResponseWriter, r *http.Request) {
-	e.mu.RLock()
-	status := e.status
-	e.mu.RUnlock()
+	switch r.Method {
+	case http.MethodGet:
+		e.mu.RLock()
+		out := make([]map[string]any, 0, len(e.sessions))
+		for _, sr := range e.sessions {
+			sr.mu.RLock()
+			status := sr.status
+			sr.mu.RUnlock()
+			var me any = nil
+			if sr.client.Store.ID != nil {
+				me = map[string]any{
+					"id":       sr.client.Store.ID.ToNonAD().String(),
+					"pushName": sr.client.Store.PushName,
+				}
+			}
+			out = append(out, map[string]any{
+				"name":   sr.name,
+				"status": status,
+				"engine": map[string]string{"engine": "EMBEDDED-WHATSMEOW"},
+				"me":     me,
+			})
+		}
+		e.mu.RUnlock()
+		writeJSON(w, http.StatusOK, out)
 
-	var me any = nil
-	if e.client.Store.ID != nil {
-		me = map[string]any{
-			"id":       e.client.Store.ID.ToNonAD().String(),
-			"pushName": e.client.Store.PushName,
+	case http.MethodPost:
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		name := strings.TrimSpace(req.Name)
+		if !sessionNameRe.MatchString(name) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session name"})
+			return
+		}
+		sr, err := e.ensureSession(context.Background(), name)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"name": sr.name, "status": "STARTING"})
+
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (e *Engine) handleSessionActions(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) < 1 || parts[0] == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	sessName := parts[0]
+	sr, ok := e.getSession(sessName)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+
+	if r.Method == http.MethodDelete && len(parts) == 1 {
+		if sr.client.IsLoggedIn() {
+			_ = sr.client.Logout(context.Background())
+		}
+		if sr.cancel != nil {
+			sr.cancel()
+		}
+		sr.client.Disconnect()
+		e.mu.Lock()
+		delete(e.sessions, sessName)
+		e.mu.Unlock()
+		_ = os.Remove(sr.dbPath)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		return
+	}
+
+	if len(parts) == 2 && r.Method == http.MethodPost {
+		switch parts[1] {
+		case "start":
+			if !sr.client.IsConnected() {
+				go e.startSessionWhatsApp(context.Background(), sr)
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "starting"})
+			return
+		case "logout":
+			if sr.client.IsLoggedIn() {
+				_ = sr.client.Logout(context.Background())
+			}
+			sr.client.Disconnect()
+			e.setSessionStatus(sr, "STOPPED")
+			writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+			return
 		}
 	}
-
-	writeJSON(w, http.StatusOK, []map[string]any{
-		{
-			"name":   "default",
-			"status": status,
-			"engine": map[string]string{"engine": "EMBEDDED-WHATSMEOW"},
-			"me":     me,
-		},
-	})
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown session action"})
 }
 
-func (e *Engine) handleStartSession(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+func (e *Engine) handleServeSticker(w http.ResponseWriter, r *http.Request) {
+	hash := strings.TrimPrefix(r.URL.Path, "/api/stickers/")
+	if len(hash) != 64 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid sticker hash"})
 		return
 	}
-	if !e.client.IsConnected() {
-		go e.startWhatsApp(context.Background())
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "starting"})
-}
-
-func (e *Engine) handleLogoutSession(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	var localPath, mime string
+	err := e.cacheDB.QueryRow(`SELECT local_path, mimetype FROM stickers WHERE sha256 = ?`, hash).Scan(&localPath, &mime)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "sticker not found"})
 		return
 	}
-	if e.client.IsLoggedIn() {
-		_ = e.client.Logout(context.Background())
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "sticker file missing"})
+		return
 	}
-	e.client.Disconnect()
-	e.setStatus("STOPPED")
-	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+	if mime == "" {
+		mime = "image/webp"
+	}
+	w.Header().Set("Content-Type", mime)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
-func (e *Engine) handleDefaultSessionRoutes(w http.ResponseWriter, r *http.Request) {
-	sub := strings.TrimPrefix(r.URL.Path, "/api/default/")
+func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "endpoint not found"})
+		return
+	}
+	sessName := rest[:slash]
+	sub := rest[slash+1:]
+
+	sr, ok := e.getSession(sessName)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+
 	switch {
 	case sub == "auth/qr":
-		e.mu.RLock()
-		qr := e.latestQR
-		e.mu.RUnlock()
+		sr.mu.RLock()
+		qr := sr.latestQR
+		sr.mu.RUnlock()
 		if qr == "" {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "QR belum tersedia"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"value": qr})
 
+	case sub == "stickers":
+		rows, err := e.cacheDB.Query(`
+			SELECT sha256, local_path, mimetype, is_favorite
+			FROM stickers ORDER BY updated_at DESC LIMIT 60
+		`)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		defer rows.Close()
+		out := make([]map[string]any, 0)
+		for rows.Next() {
+			var hash, lp, mime string
+			var fav int
+			if rows.Scan(&hash, &lp, &mime, &fav) == nil {
+				out = append(out, map[string]any{
+					"sha256":     hash,
+					"localPath":  lp,
+					"mimetype":   mime,
+					"isFavorite": fav != 0,
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
+
+	case strings.HasPrefix(sub, "media/"):
+		msgID := strings.TrimPrefix(sub, "media/")
+		var msgType, mime, fname, localPath, protoB64 string
+		err := e.cacheDB.QueryRow(`
+			SELECT msg_type, media_mime, media_filename, media_local_path, media_proto_b64
+			FROM messages WHERE session_name = ? AND message_id = ?
+		`, sessName, msgID).Scan(&msgType, &mime, &fname, &localPath, &protoB64)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "media metadata not found"})
+			return
+		}
+		var data []byte
+		if localPath != "" {
+			if b, rerr := os.ReadFile(localPath); rerr == nil {
+				data = b
+			}
+		}
+		if len(data) == 0 {
+			if protoB64 == "" {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "media payload unavailable"})
+				return
+			}
+			lp, b, derr := e.downloadAndStoreMedia(sr, msgID, msgType, mime, protoB64, msgType == "sticker")
+			if derr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": derr.Error()})
+				return
+			}
+			localPath = lp
+			data = b
+		}
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", mime)
+		w.Header().Set("X-Media-Local-Path", localPath)
+		if fname != "" {
+			w.Header().Set("X-Media-Filename", fname)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+
 	case sub == "chats/overview":
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 50, 1, 50)
 		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 100000)
 		rows, err := e.cacheDB.Query(`
 			SELECT chat_id, name, unread_count, last_message_ts, last_message_body
-			FROM chats ORDER BY last_message_ts DESC LIMIT ? OFFSET ?
-		`, limit, offset)
+			FROM chats WHERE session_name = ? ORDER BY last_message_ts DESC LIMIT ? OFFSET ?
+		`, sessName, limit, offset)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -563,7 +1058,7 @@ func (e *Engine) handleDefaultSessionRoutes(w http.ResponseWriter, r *http.Reque
 			var id, name, body string
 			var unread, ts int64
 			if err := rows.Scan(&id, &name, &unread, &ts, &body); err == nil {
-				resolvedName := e.resolveChatName(id, name)
+				resolvedName := e.resolveChatName(sr, id, name)
 				out = append(out, map[string]any{
 					"id":          id,
 					"name":        resolvedName,
@@ -582,11 +1077,11 @@ func (e *Engine) handleDefaultSessionRoutes(w http.ResponseWriter, r *http.Reque
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 50, 1, 50)
 		sinceTS := int64(parseBoundedInt(r.URL.Query().Get("filter.timestamp.gte"), 0, 0, 2147483647))
 		rows, err := e.cacheDB.Query(`
-			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, timestamp
+			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, media_local_path, timestamp
 			FROM messages
-			WHERE chat_id = ? AND timestamp >= ?
+			WHERE session_name = ? AND chat_id = ? AND timestamp >= ?
 			ORDER BY timestamp DESC LIMIT ?
-		`, chatID, sinceTS, limit)
+		`, sessName, chatID, sinceTS, limit)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -594,10 +1089,10 @@ func (e *Engine) handleDefaultSessionRoutes(w http.ResponseWriter, r *http.Reque
 		defer rows.Close()
 		out := make([]map[string]any, 0)
 		for rows.Next() {
-			var id, from, to, body, mtype string
+			var id, from, to, body, mtype, localPath string
 			var fromMe int
 			var ts int64
-			if err := rows.Scan(&id, &from, &to, &fromMe, &body, &mtype, &ts); err == nil {
+			if err := rows.Scan(&id, &from, &to, &fromMe, &body, &mtype, &localPath, &ts); err == nil {
 				out = append(out, map[string]any{
 					"id":        id,
 					"from":      chatID,
@@ -607,6 +1102,7 @@ func (e *Engine) handleDefaultSessionRoutes(w http.ResponseWriter, r *http.Reque
 					"timestamp": ts,
 					"ack":       1,
 					"type":      mtype,
+					"mediaRef":  localPath,
 				})
 			}
 		}
@@ -623,36 +1119,209 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ChatID string `json:"chatId"`
-		Text   string `json:"text"`
+		Session string `json:"session"`
+		ChatID  string `json:"chatId"`
+		Text    string `json:"text"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if strings.TrimSpace(req.ChatID) == "" || strings.TrimSpace(req.Text) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "chatId and text required"})
+	if req.Session == "" {
+		req.Session = "default"
+	}
+	sr, ok := e.getSession(req.Session)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 		return
 	}
-
 	jid, err := parseTargetJID(req.ChatID)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-
-	resp, err := e.client.SendMessage(r.Context(), jid, &waE2E.Message{
+	resp, err := sr.client.SendMessage(r.Context(), jid, &waE2E.Message{
 		Conversation: proto.String(req.Text),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	chatStr := jid.ToNonAD().String()
+	name := e.resolveChatName(sr, chatStr, "")
+	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{msgType: "text", body: req.Text}, resp.Timestamp.Unix(), -1)
+	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID})
+}
+
+func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Session    string `json:"session"`
+		ChatID     string `json:"chatId"`
+		Kind       string `json:"kind"` // image | document | sticker | voice
+		Filename   string `json:"filename"`
+		Mimetype   string `json:"mimetype"`
+		DataBase64 string `json:"dataBase64"`
+		Caption    string `json:"caption"`
+	}
+	// Limit JSON payload (~35 MB base64 for 25 MB raw file)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 36*1024*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid media payload"})
+		return
+	}
+	if req.Session == "" {
+		req.Session = "default"
+	}
+	sr, ok := e.getSession(req.Session)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	rawBytes, err := base64.StdEncoding.DecodeString(req.DataBase64)
+	if err != nil || len(rawBytes) == 0 || len(rawBytes) > maxMediaBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid or oversized media (>25MB)"})
+		return
+	}
+	jid, err := parseTargetJID(req.ChatID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var waMediaType whatsmeow.MediaType
+	switch req.Kind {
+	case "image", "sticker":
+		waMediaType = whatsmeow.MediaImage
+	case "voice", "audio":
+		waMediaType = whatsmeow.MediaAudio
+	default:
+		waMediaType = whatsmeow.MediaDocument
+	}
+
+	uploaded, err := sr.client.Upload(r.Context(), rawBytes, waMediaType)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upload failed: " + err.Error()})
+		return
+	}
+
+	mime := req.Mimetype
+	if mime == "" {
+		mime = http.DetectContentType(rawBytes)
+	}
+	var waMsg *waE2E.Message
+	var body string
+	var msgType string
+
+	switch req.Kind {
+	case "image":
+		msgType = "image"
+		body = "[Foto]"
+		if req.Caption != "" {
+			body = "[Foto] " + req.Caption
+		}
+		waMsg = &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				Mimetype:      proto.String(mime),
+				Caption:       proto.String(req.Caption),
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(rawBytes))),
+			},
+		}
+	case "sticker":
+		msgType = "sticker"
+		body = "[Stiker]"
+		waMsg = &waE2E.Message{
+			StickerMessage: &waE2E.StickerMessage{
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				Mimetype:      proto.String("image/webp"),
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(rawBytes))),
+			},
+		}
+	case "voice", "audio":
+		msgType = "audio"
+		body = "[Voice Note]"
+		waMsg = &waE2E.Message{
+			AudioMessage: &waE2E.AudioMessage{
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				Mimetype:      proto.String(mime),
+				PTT:           proto.Bool(req.Kind == "voice"),
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(rawBytes))),
+			},
+		}
+	default:
+		msgType = "document"
+		fname := req.Filename
+		if fname == "" {
+			fname = "file"
+		}
+		body = "[Dokumen] " + fname
+		waMsg = &waE2E.Message{
+			DocumentMessage: &waE2E.DocumentMessage{
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				Mimetype:      proto.String(mime),
+				FileName:      proto.String(fname),
+				Title:         proto.String(fname),
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(rawBytes))),
+			},
+		}
+	}
+
+	resp, err := sr.client.SendMessage(r.Context(), jid, waMsg)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+
+	// Store content-addressed local copy
+	sum := sha256.Sum256(rawBytes)
+	hashHex := hex.EncodeToString(sum[:])
+	ext := extForMime(mime, req.Filename)
+	dir := filepath.Join(e.mediaDir, sr.name)
+	if msgType == "sticker" {
+		dir = filepath.Join(e.mediaDir, "stickers")
+	}
+	_ = os.MkdirAll(dir, 0o700)
+	localPath := filepath.Join(dir, hashHex+ext)
+	_ = os.WriteFile(localPath, rawBytes, 0o600)
 
 	chatStr := jid.ToNonAD().String()
-	name := e.resolveChatName(chatStr, "")
-	e.saveMessage(resp.ID, chatStr, name, chatStr, chatStr, true, req.Text, resp.Timestamp.Unix(), -1)
-	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID})
+	name := e.resolveChatName(sr, chatStr, "")
+	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{
+		msgType:  msgType,
+		body:     body,
+		mime:     mime,
+		filename: req.Filename,
+	}, resp.Timestamp.Unix(), -1)
+	_, _ = e.cacheDB.Exec(`UPDATE messages SET media_local_path = ? WHERE session_name = ? AND message_id = ?`, localPath, sr.name, resp.ID)
+
+	if msgType == "sticker" {
+		_, _ = e.cacheDB.Exec(`
+			INSERT INTO stickers (sha256, session_name, local_path, mimetype, is_favorite, updated_at)
+			VALUES (?, ?, ?, ?, 1, ?)
+			ON CONFLICT(sha256) DO UPDATE SET updated_at = excluded.updated_at
+		`, hashHex, sr.name, localPath, mime, time.Now().Unix())
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID, "mediaRef": localPath})
 }
 
 func parseTargetJID(raw string) (types.JID, error) {
