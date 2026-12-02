@@ -242,6 +242,7 @@ struct WahaDeskApp {
     chats: Vec<Chat>,
     selected_chat_id: Option<String>,
     messages: Vec<Message>,
+    scroll_to_bottom_pending: bool,
 
     // Media textures & synced stickers in memory
     media_textures: HashMap<String, egui::TextureHandle>,
@@ -311,6 +312,7 @@ impl WahaDeskApp {
             chats: Vec::new(),
             selected_chat_id: None,
             messages: Vec::new(),
+            scroll_to_bottom_pending: false,
             media_textures: HashMap::new(),
             media_requested: HashSet::new(),
             stickers: Vec::new(),
@@ -420,6 +422,7 @@ impl WahaDeskApp {
                     if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
                         self.selected_chat_id = Some(chat_id);
                         self.messages = messages;
+                        self.scroll_to_bottom_pending = true;
                         if self.auto_download_media {
                             self.request_missing_media(&account_id);
                         }
@@ -471,6 +474,7 @@ impl WahaDeskApp {
                                 *existing = message;
                             } else {
                                 self.messages.push(message);
+                                self.scroll_to_bottom_pending = true;
                             }
                             if is_media
                                 && self.auto_download_media
@@ -1369,6 +1373,10 @@ impl WahaDeskApp {
                             ui.add_space(4.0);
                         }
                         ui.add_space(8.0);
+                        if self.scroll_to_bottom_pending {
+                            ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                            self.scroll_to_bottom_pending = false;
+                        }
                     });
 
                 // Optional Sticker Drawer right above composer bar
