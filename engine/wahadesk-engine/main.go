@@ -315,7 +315,8 @@ func initCacheSchema(db *sql.DB) error {
 	} {
 		_, _ = db.Exec(alter)
 	}
-	return nil
+	// Pohon komunitas persisten + relasi chats.community_* (issue 7).
+	return ensureCommunitySchema(db)
 }
 
 func (e *Engine) sessionDBPath(sessionName string) string {
@@ -453,57 +454,6 @@ func (e *Engine) startSessionWhatsApp(ctx context.Context, r *SessionRunner) {
 			log.Printf("[%s] reconnect error: %v", r.name, err)
 			e.setSessionStatus(r, "FAILED")
 		}
-	}
-}
-
-// / Syncs real group names and subscribed WhatsApp Channels (@newsletter) after connecting.
-func (e *Engine) syncGroupsAndChannels(r *SessionRunner) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	updatedAny := false
-	if groups, err := r.client.GetJoinedGroups(ctx); err == nil {
-		for _, g := range groups {
-			gid := g.JID.ToNonAD().String()
-			gname := strings.TrimSpace(g.Name)
-			if gid != "" && gname != "" {
-				_, _ = e.cacheDB.Exec(`
-					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
-					VALUES (?, ?, ?, 0, 0, '')
-					ON CONFLICT(session_name, chat_id) DO UPDATE SET name = excluded.name
-				`, r.name, gid, gname)
-				updatedAny = true
-			}
-		}
-	}
-
-	if newsletters, err := r.client.GetSubscribedNewsletters(ctx); err == nil {
-		for _, nl := range newsletters {
-			nid := nl.ID.ToNonAD().String()
-			nname := strings.TrimSpace(nl.ThreadMeta.Name.Text)
-			if nname == "" {
-				nname = nid
-			}
-			if nid != "" {
-				_, _ = e.cacheDB.Exec(`
-					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
-					VALUES (?, ?, ?, 0, 0, '', 1)
-					ON CONFLICT(session_name, chat_id) DO UPDATE SET
-						name = excluded.name,
-						is_channel = 1
-				`, r.name, nid, nname)
-				updatedAny = true
-			}
-		}
-	}
-
-	if updatedAny {
-		e.broadcast(wsEnvelope{
-			ID:      fmt.Sprintf("groups-%s-%d", r.name, time.Now().UnixNano()),
-			Event:   "history.synced",
-			Session: r.name,
-			Payload: map[string]any{"status": "WORKING"},
-		})
 	}
 }
 
@@ -725,6 +675,19 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		r.latestQR = ""
 		r.mu.Unlock()
 		e.setSessionStatus(r, "STOPPED")
+	case *events.JoinedGroup:
+		// Grup/komunitas baru diikuti: segarkan pohon komunitas.
+		go e.syncGroupsAndChannels(r)
+	case *events.GroupInfo:
+		// Perubahan relasi/nama grup (link/unlink ke komunitas, rename,
+		// hapus) membuat pohon basi; sinkronkan ulang di latar.
+		if evt.Link != nil || evt.Unlink != nil || evt.Name != nil || evt.Delete != nil {
+			go e.syncGroupsAndChannels(r)
+		}
+	case *events.NewsletterJoin:
+		e.onNewsletterJoin(r, evt)
+	case *events.NewsletterLeave:
+		e.onNewsletterLeave(r, evt)
 	case *events.Receipt:
 		e.handleReceiptEvent(r, evt)
 	case *events.Message:
@@ -1459,8 +1422,9 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 150, 1, 200)
 		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 100000)
 		rows, err := e.cacheDB.Query(`
-			SELECT chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel
-			FROM chats WHERE session_name = ?
+			SELECT chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel,
+				COALESCE(community_jid, ''), COALESCE(community_name, ''), COALESCE(is_announcement, 0)
+			FROM chats WHERE session_name = ? AND COALESCE(is_community_parent, 0) = 0
 			ORDER BY is_pinned DESC, last_message_ts DESC LIMIT ? OFFSET ?
 		`, sessName, limit, offset)
 		if err != nil {
@@ -1470,17 +1434,27 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		defer rows.Close()
 		out := make([]map[string]any, 0)
 		for rows.Next() {
-			var id, name, body string
-			var unread, ts, archived, pinned, isChan int64
-			if err := rows.Scan(&id, &name, &unread, &ts, &body, &archived, &pinned, &isChan); err == nil {
+			var id, name, body, communityJID, communityName string
+			var unread, ts, archived, pinned, isChan, isAnn int64
+			if err := rows.Scan(&id, &name, &unread, &ts, &body, &archived, &pinned, &isChan, &communityJID, &communityName, &isAnn); err == nil {
 				resolvedName := e.resolveChatName(sr, id, name)
+				var commJID, commName any
+				if communityJID != "" && communityJID != id {
+					commJID = communityJID
+					if communityName != "" {
+						commName = communityName
+					}
+				}
 				out = append(out, map[string]any{
-					"id":          id,
-					"name":        resolvedName,
-					"unreadCount": unread,
-					"archived":    archived != 0,
-					"pinned":      pinned != 0,
-					"isChannel":   isChan != 0 || strings.HasSuffix(id, "@newsletter"),
+					"id":             id,
+					"name":           resolvedName,
+					"unreadCount":    unread,
+					"archived":       archived != 0,
+					"pinned":         pinned != 0,
+					"isChannel":      isChan != 0 || strings.HasSuffix(id, "@newsletter"),
+					"communityJid":   commJID,
+					"communityName":  commName,
+					"isAnnouncement": isAnn != 0,
 					"lastMessage": map[string]any{
 						"body":      body,
 						"timestamp": ts,

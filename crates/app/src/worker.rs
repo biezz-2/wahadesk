@@ -395,6 +395,9 @@ pub enum AppEvent {
         ack: i64,
     },
     CommunitiesLoaded(Vec<CommunitySummary>),
+    CommunitiesFailed {
+        error: String,
+    },
     LabelsLoaded {
         labels: Vec<ChatLabel>,
         chat_labels: HashMap<String, Vec<String>>,
@@ -2176,22 +2179,50 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 }
                             }
                             AppCommand::LoadCommunities { account_id } => {
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
-                                    {
-                                        match client.list_communities(&acc.session_name).await {
-                                            Ok(list) => emit(AppEvent::CommunitiesLoaded(list)),
-                                            Err(e) => emit(AppEvent::StatusNotice(format!(
-                                                "Komunitas tidak tersedia: {e}"
-                                            ))),
-                                        }
+                                // Pohon tersimpan tampil seketika; fetch live
+                                // menyusul dan kegagalannya jujur (bukan
+                                // halaman kosong senyap).
+                                if let Ok(cached) = storage.list_communities(&account_id).await {
+                                    if !cached.is_empty() {
+                                        emit(AppEvent::CommunitiesLoaded(cached));
                                     }
+                                }
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::CommunitiesFailed {
+                                        error: "Akun tidak ditemukan.".into(),
+                                    });
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::CommunitiesFailed {
+                                            error: format!("Klien engine tidak tersedia: {e}"),
+                                        });
+                                        continue;
+                                    }
+                                };
+                                match client.list_communities(&acc.session_name).await {
+                                    Ok(list) => {
+                                        if let Err(e) =
+                                            storage.replace_communities(&account_id, &list).await
+                                        {
+                                            emit(AppEvent::StatusNotice(format!(
+                                                "Komunitas dimuat tetapi gagal disimpan lokal: {e}"
+                                            )));
+                                        }
+                                        emit(AppEvent::CommunitiesLoaded(list));
+                                    }
+                                    Err(e) => emit(AppEvent::CommunitiesFailed {
+                                        error: format!("{e}"),
+                                    }),
                                 }
                             }
                             AppCommand::SetChatArchived {

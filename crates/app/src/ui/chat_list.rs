@@ -420,8 +420,24 @@ impl WahaDeskApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(rich_medium("Saluran (Channels)", 15.5, TEXT_BRIGHT));
+                                    let channel_total = self
+                                        .chats
+                                        .iter()
+                                        .filter(|c| {
+                                            !c.is_archived
+                                                && (c.is_channel
+                                                    || c.chat_id.ends_with("@newsletter"))
+                                        })
+                                        .count();
                                     ui.label(rich_regular(
-                                        "Pembaruan saluran WhatsApp yang Anda ikuti",
+                                        if channel_total > 0 {
+                                            format!(
+                                                "{channel_total} saluran yang Anda ikuti"
+                                            )
+                                        } else {
+                                            "Pembaruan saluran WhatsApp yang Anda ikuti"
+                                                .to_string()
+                                        },
                                         12.0,
                                         TEXT_SECONDARY,
                                     ));
@@ -704,11 +720,16 @@ impl WahaDeskApp {
                             let avatar_center =
                                 egui::pos2(row_rect.left() + 16.0 + 23.0, row_rect.center().y);
                             if let Some(ref cjid) = chat.community_jid {
-                                let parent_name = self
-                                    .communities
-                                    .iter()
-                                    .find(|cm| &cm.jid == cjid)
-                                    .map(|cm| cm.name.as_str())
+                                let parent_name = chat
+                                    .community_name
+                                    .as_deref()
+                                    .filter(|n| !n.trim().is_empty())
+                                    .or_else(|| {
+                                        self.communities
+                                            .iter()
+                                            .find(|cm| &cm.jid == cjid)
+                                            .map(|cm| cm.name.as_str())
+                                    })
                                     .unwrap_or("Komunitas");
                                 paint_stacked_community_avatar(
                                     ui,

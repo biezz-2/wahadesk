@@ -953,11 +953,30 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
     );
 
     let communities = vec![CommunitySummary {
-        jid: comm_demo_jid,
+        jid: comm_demo_jid.clone(),
         name: "Komunitas Demo".to_string(),
         description: "Komunitas developer Rust & desktop UI Indonesia".to_string(),
         announcement_jid: Some(chat_dev_pinned),
-        joined_subgroups: vec![chat_grup_demo.clone(), chat_project],
+        announcement_name: Some("Pengumuman Demo".to_string()),
+        announcement_joined: true,
+        joined_subgroups: vec![chat_grup_demo.clone(), chat_project.clone()],
+        joined_subgroup_details: vec![
+            GroupMetadata {
+                chat_id: chat_grup_demo.clone(),
+                name: "Grup Demo Komunitas".to_string(),
+                community_jid: Some(comm_demo_jid.clone()),
+                community_name: Some("Komunitas Demo".to_string()),
+                ..Default::default()
+            },
+            GroupMetadata {
+                chat_id: chat_project,
+                name: "Pameran Proyek Demo".to_string(),
+                community_jid: Some(comm_demo_jid.clone()),
+                community_name: Some("Komunitas Demo".to_string()),
+                ..Default::default()
+            },
+        ],
+        error: None,
         joinable_subgroups: vec![GroupMetadata {
             chat_id: "120363000000000088@g.us".to_string(),
             name: "Demo — Lowongan & Karier".to_string(),
