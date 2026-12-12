@@ -98,7 +98,8 @@ fn main() -> eframe::Result<()> {
         viewport = viewport
             .with_min_inner_size([window_w, window_h])
             .with_max_inner_size([window_w, window_h])
-            .with_resizable(false);
+            .with_resizable(false)
+            .with_visible(false);
     } else {
         viewport = viewport.with_min_inner_size([900.0, 580.0]);
     }
