@@ -1412,12 +1412,14 @@ impl WahaDeskApp {
                                     }
                                 })
                                 .unwrap_or_else(|| "Baru saja".to_string());
-                            let name = if rs.sender_name.is_empty() {
-                                rs.sender_jid
-                                    .split('@')
-                                    .next()
-                                    .unwrap_or("Kontak")
-                                    .to_string()
+                            let name = if wahadesk_core::is_placeholder_name(
+                                &rs.sender_name,
+                                &rs.sender_jid,
+                            ) {
+                                wahadesk_core::format_phone_from_jid(&rs.sender_jid)
+                                    .unwrap_or_else(|| {
+                                        wahadesk_core::display_label_for_jid(&rs.sender_jid)
+                                    })
                             } else {
                                 rs.sender_name
                             };

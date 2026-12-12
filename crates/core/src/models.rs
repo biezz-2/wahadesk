@@ -80,6 +80,13 @@ pub struct Chat {
     pub description: Option<String>,
     #[serde(default)]
     pub participant_count: i64,
+    /// Formatted phone when known (never derived from a LID).
+    #[serde(default)]
+    pub phone: Option<String>,
+    /// Alternate LID JID when canonicalized to PN; lets storage merge
+    /// legacy LID-keyed rows into this chat.
+    #[serde(default)]
+    pub lid: Option<String>,
 }
 
 impl Chat {

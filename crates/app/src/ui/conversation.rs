@@ -407,11 +407,10 @@ impl WahaDeskApp {
                 } else if is_channel {
                     "Saluran WhatsApp".to_string()
                 } else {
-                    let phone_hint = chat_id.split('@').next().unwrap_or("");
-                    if phone_hint.chars().all(|c| c.is_ascii_digit()) && !phone_hint.is_empty() {
-                        format!("+{phone_hint} · klik untuk info kontak")
-                    } else {
-                        "Klik untuk info kontak".to_string()
+                    // Only PN JIDs yield a phone; LID digits never show.
+                    match wahadesk_core::format_phone_from_jid(&chat_id) {
+                        Some(phone) => format!("{phone} · klik untuk info kontak"),
+                        None => "Klik untuk info kontak".to_string(),
                     }
                 };
 
@@ -1043,12 +1042,41 @@ impl WahaDeskApp {
                             let bubble_fill = if is_out { BG_BUBBLE_OUT } else { BG_BUBBLE_IN };
                             let corners = bubble_corner_radius(is_out, is_continuation);
 
-                            let sender_display = msg
-                                .sender_name
+                            // Sanitize legacy digit/LID sender identity.
+                            let sender_jid_ref = msg.sender_jid.as_deref().unwrap_or("");
+                            let sender_display = match msg.sender_name.as_deref() {
+                                Some(name)
+                                    if !wahadesk_core::is_placeholder_name(
+                                        name,
+                                        sender_jid_ref,
+                                    ) =>
+                                {
+                                    name.to_string()
+                                }
+                                _ => wahadesk_core::format_phone_from_jid(sender_jid_ref)
+                                    .unwrap_or_else(|| {
+                                        if sender_jid_ref.is_empty() {
+                                            chat_title.clone()
+                                        } else {
+                                            wahadesk_core::display_label_for_jid(
+                                                sender_jid_ref,
+                                            )
+                                        }
+                                    }),
+                            };
+                            let phone_display = msg
+                                .sender_phone
                                 .as_deref()
-                                .or(msg.sender_phone.as_deref())
-                                .unwrap_or(&chat_title)
-                                .to_string();
+                                .filter(|ph| {
+                                    *ph != sender_display
+                                        && !(wahadesk_core::is_lid_jid(sender_jid_ref)
+                                            && ph
+                                                .chars()
+                                                .filter(|c| c.is_ascii_digit())
+                                                .collect::<String>()
+                                                == wahadesk_core::jid_user(sender_jid_ref))
+                                })
+                                .map(str::to_string);
 
                             // Sender avatars are still fetched for the group
                             // info drawer, but no longer drawn beside the
@@ -1118,7 +1146,7 @@ impl WahaDeskApp {
                             let max_content_w = (max_bubble_w - 2.0 * BUBBLE_PAD_X).max(120.0);
                             let header_needed = is_multi_party && !is_out && !is_continuation;
                             let phone_w = if header_needed {
-                                msg.sender_phone
+                                phone_display
                                     .as_deref()
                                     .map(|ph| measure_text_width(ctx, ph, font_regular(11.0)))
                                     .unwrap_or(0.0)
@@ -1280,7 +1308,7 @@ impl WahaDeskApp {
                                                                         &sender_display,
                                                                     );
                                                                     if let Some(ref phone) =
-                                                                        msg.sender_phone
+                                                                        phone_display
                                                                     {
                                                                         ui.with_layout(
                                                                             egui::Layout::right_to_left(

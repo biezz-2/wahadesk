@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wahadesk_core::{Chat, Message, MessageDirection, SessionInfo};
+use wahadesk_core::{
+    display_label_for_jid, format_phone_from_jid, is_lid_jid, is_phone_jid,
+    is_placeholder_name, jid_user, Chat, Message, MessageDirection, SessionInfo,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionSummaryDto {
@@ -62,6 +65,13 @@ pub struct ChatOverviewDto {
     pub is_channel: bool,
     #[serde(rename = "lastMessage", default)]
     pub last_message: Option<LastMessageDto>,
+    /// Additive identity fields from embedded engine (issue 1).
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub lid: Option<String>,
+    #[serde(rename = "pnJid", default)]
+    pub pn_jid: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,19 +84,44 @@ pub struct LastMessageDto {
 
 impl ChatOverviewDto {
     pub fn into_domain(self, account_id: &str) -> Chat {
+        // Canonicalize LID chats to PN when mapping resolved; keep LID
+        // for storage merging of legacy rows.
+        let (chat_id, lid) = if is_lid_jid(&self.id) {
+            match self.pn_jid.as_deref().filter(|pn| is_phone_jid(pn)) {
+                Some(pn) => (pn.to_string(), Some(self.id.clone())),
+                None => (self.id.clone(), self.lid.clone()),
+            }
+        } else {
+            (self.id.clone(), self.lid.clone())
+        };
+        let phone = self
+            .phone
+            .filter(|p| !p.trim().is_empty())
+            .filter(|p| {
+                !(is_lid_jid(&chat_id)
+                    && p.chars().filter(|c| c.is_ascii_digit()).collect::<String>()
+                        == jid_user(&chat_id))
+            })
+            .or_else(|| format_phone_from_jid(&chat_id));
         let display = self
             .name
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| self.id.clone());
+            .filter(|n| !is_placeholder_name(n, &chat_id))
+            .unwrap_or_else(|| {
+                phone
+                    .clone()
+                    .unwrap_or_else(|| display_label_for_jid(&chat_id))
+            });
         let (last_ts, last_preview) = match self.last_message {
             Some(lm) => (lm.timestamp, lm.body),
             None => (None, None),
         };
-        let is_channel = self.is_channel || self.id.ends_with("@newsletter");
+        let is_channel = self.is_channel || chat_id.ends_with("@newsletter");
         Chat {
             account_id: account_id.to_string(),
-            chat_id: self.id,
+            chat_id,
             name: display,
+            phone,
+            lid,
             unread_count: self.unread_count.unwrap_or(0),
             last_message_ts: last_ts,
             last_message_preview: last_preview,
@@ -153,6 +188,7 @@ impl MessageDto {
         } else {
             self.from.unwrap_or_else(|| fallback_chat_id.to_string())
         };
+        let sender_jid = self.sender_jid.clone().filter(|s| !s.is_empty());
         Message {
             account_id: account_id.to_string(),
             message_id: self.id,
@@ -169,11 +205,39 @@ impl MessageDto {
             timestamp: self.timestamp.unwrap_or(0),
             is_edited: false,
             is_revoked: false,
-            sender_jid: self.sender_jid.filter(|s| !s.is_empty()),
-            sender_name: self.sender_name.filter(|s| !s.is_empty()),
-            sender_phone: self.sender_phone.filter(|s| !s.is_empty()),
+            sender_jid: sender_jid.clone(),
+            sender_name: self.sender_name.filter(|s| !s.trim().is_empty()).map(|s| {
+                let sender = sender_jid.as_deref().unwrap_or("");
+                if is_placeholder_name(&s, sender) {
+                    format_phone_from_jid(sender)
+                        .unwrap_or_else(|| display_label_for_jid(sender))
+                } else {
+                    s
+                }
+            }),
+            sender_phone: self
+                .sender_phone
+                .filter(|s| !s.trim().is_empty())
+                .filter(|s| match sender_jid.as_deref() {
+                    Some(jid) if is_lid_jid(jid) => {
+                        s.chars().filter(|c| c.is_ascii_digit()).collect::<String>()
+                            != jid_user(jid)
+                    }
+                    _ => true,
+                }),
             quoted_id: self.quoted_id.filter(|s| !s.is_empty()),
-            quoted_sender: self.quoted_sender.filter(|s| !s.is_empty()),
+            quoted_sender: self
+                .quoted_sender
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    if is_lid_jid(&s) {
+                        display_label_for_jid(&s)
+                    } else if let Some(phone) = format_phone_from_jid(&s) {
+                        phone
+                    } else {
+                        s
+                    }
+                }),
             quoted_body: self.quoted_body.filter(|s| !s.is_empty()),
             reaction: self.reaction.filter(|s| !s.is_empty()),
             is_starred: false,
@@ -285,6 +349,53 @@ mod tests {
         assert_eq!(info.status, "WORKING");
         assert_eq!(info.engine_name.as_deref(), Some("NOWEB"));
         assert_eq!(info.me_id.as_deref(), Some("6281234567890@c.us"));
+    }
+
+    #[test]
+    fn lid_chat_canonicalizes_to_pn_with_saved_name() {
+        let json = r#"{
+            "id": "621234567890123@lid", "name": "Joko Contoh",
+            "phone": "+62 812-3456-7890", "lid": "621234567890123@lid",
+            "pnJid": "6281234567890@s.whatsapp.net", "unreadCount": 2
+        }"#;
+        let chat = serde_json::from_str::<ChatOverviewDto>(json)
+            .unwrap()
+            .into_domain("acc");
+        assert_eq!(chat.chat_id, "6281234567890@s.whatsapp.net");
+        assert_eq!(chat.lid.as_deref(), Some("621234567890123@lid"));
+        assert_eq!(chat.name, "Joko Contoh");
+        assert_eq!(chat.phone.as_deref(), Some("+62 812-3456-7890"));
+    }
+
+    #[test]
+    fn unmapped_lid_never_shows_digits() {
+        let json = r#"{
+            "id": "621234567890123@lid", "name": "621234567890123",
+            "phone": "+62 123-4567-890123"
+        }"#;
+        let chat = serde_json::from_str::<ChatOverviewDto>(json)
+            .unwrap()
+            .into_domain("acc");
+        assert_eq!(chat.name, "Pengguna WhatsApp");
+        assert_eq!(chat.phone, None);
+    }
+
+    #[test]
+    fn message_sender_placeholder_heals() {
+        let json = r#"{
+            "id": "m1", "from": "120363000000000001@g.us",
+            "to": "120363000000000001@g.us", "fromMe": false, "body": "halo",
+            "senderJid": "621234567890123@lid",
+            "senderName": "621234567890123",
+            "senderPhone": "+621234567890123",
+            "quotedSender": "987654321098765@lid"
+        }"#;
+        let msg = serde_json::from_str::<MessageDto>(json)
+            .unwrap()
+            .into_domain("acc", "120363000000000001@g.us");
+        assert_eq!(msg.sender_name.as_deref(), Some("Pengguna WhatsApp"));
+        assert_eq!(msg.sender_phone, None);
+        assert_eq!(msg.quoted_sender.as_deref(), Some("Pengguna WhatsApp"));
     }
 }
 

@@ -188,12 +188,10 @@ fn render_group_info_drawer(
                                 format!("Grup · {} pesan tersinkron", messages.len())
                             }
                         } else {
-                            let phone = chat_id.split('@').next().unwrap_or(chat_id);
-                            if phone.chars().all(|c| c.is_ascii_digit()) && !phone.is_empty() {
-                                format!("+{phone}")
-                            } else {
-                                chat_id.to_string()
-                            }
+                            wahadesk_core::format_phone_from_jid(chat_id)
+                                .unwrap_or_else(|| {
+                                    wahadesk_core::display_label_for_jid(chat_id)
+                                })
                         };
                         ui.label(rich_regular(sub, 13.0, TEXT_SECONDARY));
                         ui.add_space(16.0);

@@ -7,8 +7,9 @@ use std::str::FromStr;
 use thiserror::Error;
 use uuid::Uuid;
 use wahadesk_core::{
-    Account, Chat, ChatLabel, ConnectionKind, MediaHubItem, MediaHubSort, MediaHubTabKind, Message,
-    MessageDirection, SecurityEvent, SyncCursor, WahaInstance,
+    better_display_name, display_label_for_jid, is_lid_jid, is_placeholder_name, jid_user,
+    Account, Chat, ChatLabel, ConnectionKind, MediaHubItem, MediaHubSort, MediaHubTabKind,
+    Message, MessageDirection, SecurityEvent, SyncCursor, WahaInstance,
 };
 
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -25,7 +26,7 @@ pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Prospek", "#53BDEB"),
 ];
 
-const LATEST_MIGRATION_VERSION: i64 = 6;
+const LATEST_MIGRATION_VERSION: i64 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRecord {
@@ -375,6 +376,8 @@ impl Storage {
             community_jid: row.try_get("community_jid")?,
             description: row.try_get("description")?,
             participant_count: row.try_get("participant_count")?,
+            phone: row.try_get("phone").unwrap_or(None),
+            lid: row.try_get("lid").unwrap_or(None),
         })
     }
 
@@ -409,15 +412,38 @@ impl Storage {
     }
 
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        // Merge legacy LID-keyed copy into canonical PN chat (issue 1).
+        if let Some(lid) = chat.lid.as_deref() {
+            if lid != chat.chat_id && is_lid_jid(lid) {
+                Self::merge_lid_chat_tx(&mut tx, &chat.account_id, lid, &chat.chat_id).await?;
+            }
+        }
+        // Placeholder names never overwrite a real stored name; a real
+        // incoming name always heals a placeholder.
+        let existing_name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM chats WHERE account_id = ?1 AND chat_id = ?2")
+                .bind(&chat.account_id)
+                .bind(&chat.chat_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let final_name = match existing_name.as_deref() {
+            Some(existing) => better_display_name(existing, &chat.name, &chat.chat_id),
+            None => {
+                if is_placeholder_name(&chat.name, &chat.chat_id) {
+                    chat.phone
+                        .clone()
+                        .unwrap_or_else(|| display_label_for_jid(&chat.chat_id))
+                } else {
+                    chat.name.trim().to_string()
+                }
+            }
+        };
         sqlx::query(
-            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(account_id, chat_id) DO UPDATE SET
-               name = CASE
-                 WHEN excluded.name IS NOT NULL AND excluded.name != '' AND excluded.name != excluded.chat_id
-                 THEN excluded.name
-                 ELSE chats.name
-               END,
+               name = excluded.name,
                unread_count = excluded.unread_count,
                last_message_ts = MAX(COALESCE(chats.last_message_ts, 0), COALESCE(excluded.last_message_ts, 0)),
                last_message_preview = COALESCE(excluded.last_message_preview, chats.last_message_preview),
@@ -433,11 +459,13 @@ impl Storage {
                participant_count = CASE
                  WHEN excluded.participant_count > 0 THEN excluded.participant_count
                  ELSE chats.participant_count
-               END",
+               END,
+               phone = COALESCE(excluded.phone, chats.phone),
+               lid = COALESCE(excluded.lid, chats.lid)",
         )
         .bind(&chat.account_id)
         .bind(&chat.chat_id)
-        .bind(&chat.name)
+        .bind(&final_name)
         .bind(chat.unread_count)
         .bind(chat.last_message_ts)
         .bind(&chat.last_message_preview)
@@ -451,8 +479,156 @@ impl Storage {
         .bind(&chat.community_jid)
         .bind(&chat.description)
         .bind(chat.participant_count)
-        .execute(&self.pool)
+        .bind(&chat.phone)
+        .bind(&chat.lid)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Move messages/metadata from a legacy LID chat row into the
+    /// canonical PN chat row, then remove the LID row.
+    async fn merge_lid_chat_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        account_id: &str,
+        lid: &str,
+        pn: &str,
+    ) -> Result<(), StorageError> {
+        let lid_row: Option<(String, i64, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT name, unread_count, last_message_ts, last_message_preview
+             FROM chats WHERE account_id = ?1 AND chat_id = ?2",
+        )
+        .bind(account_id)
+        .bind(lid)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((lid_name, lid_unread, lid_ts, lid_preview)) = lid_row else {
+            sqlx::query("UPDATE messages SET chat_id = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+                .bind(account_id)
+                .bind(lid)
+                .bind(pn)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query(
+                "UPDATE messages SET sender_jid = ?3 WHERE account_id = ?1 AND sender_jid = ?2",
+            )
+            .bind(account_id)
+            .bind(lid)
+            .bind(pn)
+            .execute(&mut **tx)
+            .await?;
+            return Ok(());
+        };
+        let pn_exists: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM chats WHERE account_id = ?1 AND chat_id = ?2",
+        )
+        .bind(account_id)
+        .bind(pn)
+        .fetch_one(&mut **tx)
+        .await?
+            > 0;
+        if pn_exists {
+            let (pn_name, pn_unread, pn_ts, pn_preview): (
+                String,
+                i64,
+                Option<i64>,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT name, unread_count, last_message_ts, last_message_preview
+                 FROM chats WHERE account_id = ?1 AND chat_id = ?2",
+            )
+            .bind(account_id)
+            .bind(pn)
+            .fetch_one(&mut **tx)
+            .await?;
+            let merged_name = better_display_name(&lid_name, &pn_name, pn);
+            let (merged_ts, merged_preview) = if lid_ts.unwrap_or(0) > pn_ts.unwrap_or(0) {
+                (lid_ts, lid_preview)
+            } else {
+                (pn_ts, pn_preview)
+            };
+            sqlx::query(
+                "UPDATE chats SET
+                   name = ?3,
+                   unread_count = MAX(unread_count, ?4),
+                   last_message_ts = ?5,
+                   last_message_preview = COALESCE(?6, last_message_preview),
+                   is_archived = MAX(is_archived, (SELECT is_archived FROM chats WHERE account_id = ?1 AND chat_id = ?7)),
+                   is_pinned = MAX(is_pinned, (SELECT is_pinned FROM chats WHERE account_id = ?1 AND chat_id = ?7)),
+                   is_favorite = MAX(is_favorite, (SELECT is_favorite FROM chats WHERE account_id = ?1 AND chat_id = ?7)),
+                   lid = ?7
+                 WHERE account_id = ?1 AND chat_id = ?2",
+            )
+            .bind(account_id)
+            .bind(pn)
+            .bind(&merged_name)
+            .bind(lid_unread.max(pn_unread))
+            .bind(merged_ts)
+            .bind(&merged_preview)
+            .bind(lid)
+            .execute(&mut **tx)
+            .await?;
+        } else {
+            sqlx::query("UPDATE chats SET chat_id = ?3, lid = ?2 WHERE account_id = ?1 AND chat_id = ?2")
+                .bind(account_id)
+                .bind(lid)
+                .bind(pn)
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query("UPDATE messages SET chat_id = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(lid)
+            .bind(pn)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE messages SET sender_jid = ?3 WHERE account_id = ?1 AND sender_jid = ?2")
+            .bind(account_id)
+            .bind(lid)
+            .bind(pn)
+            .execute(&mut **tx)
+            .await?;
+        // Move local label assignments + sync cursor to the PN chat.
+        sqlx::query(
+            "INSERT OR IGNORE INTO chat_labels (account_id, chat_id, label_id, assigned_at)
+             SELECT account_id, ?3, label_id, assigned_at FROM chat_labels
+             WHERE account_id = ?1 AND chat_id = ?2",
+        )
+        .bind(account_id)
+        .bind(lid)
+        .bind(pn)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("DELETE FROM chat_labels WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(lid)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO sync_cursors (account_id, chat_id, last_synced_ts)
+             SELECT account_id, ?3, last_synced_ts FROM sync_cursors
+             WHERE account_id = ?1 AND chat_id = ?2
+             ON CONFLICT(account_id, chat_id) DO UPDATE SET
+               last_synced_ts = MAX(sync_cursors.last_synced_ts, excluded.last_synced_ts)",
+        )
+        .bind(account_id)
+        .bind(lid)
+        .bind(pn)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("DELETE FROM sync_cursors WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(lid)
+            .execute(&mut **tx)
+            .await?;
+        if pn_exists {
+            sqlx::query("DELETE FROM chats WHERE account_id = ?1 AND chat_id = ?2")
+                .bind(account_id)
+                .bind(lid)
+                .execute(&mut **tx)
+                .await?;
+        }
         Ok(())
     }
 
@@ -462,7 +638,7 @@ impl Storage {
         chat_id: &str,
     ) -> Result<Option<Chat>, StorageError> {
         let row = sqlx::query(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid
              FROM chats WHERE account_id = ?1 AND chat_id = ?2",
         )
         .bind(account_id)
@@ -486,7 +662,7 @@ impl Storage {
         let safe_offset = offset.max(0);
 
         let rows = sqlx::query(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid
              FROM chats
              WHERE account_id = ?1
              ORDER BY is_pinned DESC, COALESCE(last_message_ts, 0) DESC, name ASC
@@ -933,6 +1109,54 @@ impl Storage {
         if msg.is_view_once {
             return Ok(());
         }
+        // Identity guards (issue 1+2): placeholder sender names never
+        // overwrite a real stored name, real incoming heals digit names,
+        // phones fabricated from LID digits drop.
+        let existing: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT sender_name, sender_phone, quoted_sender FROM messages
+             WHERE account_id = ?1 AND message_id = ?2",
+        )
+        .bind(&msg.account_id)
+        .bind(&msg.message_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let sender_key = msg.sender_jid.as_deref().unwrap_or(&msg.chat_id);
+        let final_sender_name: Option<String> = match (&existing, &msg.sender_name) {
+            (Some((Some(old), _, _)), Some(incoming)) => {
+                Some(better_display_name(old, incoming, sender_key))
+            }
+            (_, Some(incoming)) => Some(incoming.clone()),
+            (Some((old, _, _)), None) => old.clone(),
+            _ => None,
+        };
+        let lid_fabricated = |phone: &str| -> bool {
+            msg.sender_jid
+                .as_deref()
+                .map(|jid| {
+                    is_lid_jid(jid)
+                        && phone.chars().filter(|c| c.is_ascii_digit()).collect::<String>()
+                            == jid_user(jid)
+                })
+                .unwrap_or(false)
+        };
+        let final_sender_phone: Option<String> = msg
+            .sender_phone
+            .clone()
+            .filter(|p| !lid_fabricated(p))
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|(_, phone, _)| phone.clone())
+                    .filter(|p| !lid_fabricated(p))
+            });
+        let final_quoted_sender: Option<String> = match (&existing, &msg.quoted_sender) {
+            (Some((_, _, Some(old))), Some(incoming)) => {
+                Some(better_display_name(old, incoming, ""))
+            }
+            (_, Some(incoming)) => Some(incoming.clone()),
+            (Some((_, _, old)), None) => old.clone(),
+            _ => None,
+        };
         sqlx::query(
             "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 0, ?24)
@@ -944,10 +1168,10 @@ impl Storage {
                is_edited = MAX(messages.is_edited, excluded.is_edited),
                is_revoked = MAX(messages.is_revoked, excluded.is_revoked),
                sender_jid = COALESCE(excluded.sender_jid, messages.sender_jid),
-               sender_name = COALESCE(excluded.sender_name, messages.sender_name),
-               sender_phone = COALESCE(excluded.sender_phone, messages.sender_phone),
+               sender_name = excluded.sender_name,
+               sender_phone = excluded.sender_phone,
                quoted_id = COALESCE(excluded.quoted_id, messages.quoted_id),
-               quoted_sender = COALESCE(excluded.quoted_sender, messages.quoted_sender),
+               quoted_sender = excluded.quoted_sender,
                quoted_body = COALESCE(excluded.quoted_body, messages.quoted_body),
                reaction = COALESCE(excluded.reaction, messages.reaction),
                is_starred = MAX(messages.is_starred, excluded.is_starred),
@@ -969,10 +1193,10 @@ impl Storage {
         .bind(if msg.is_edited { 1i64 } else { 0i64 })
         .bind(if msg.is_revoked { 1i64 } else { 0i64 })
         .bind(&msg.sender_jid)
-        .bind(&msg.sender_name)
-        .bind(&msg.sender_phone)
+        .bind(&final_sender_name)
+        .bind(&final_sender_phone)
         .bind(&msg.quoted_id)
-        .bind(&msg.quoted_sender)
+        .bind(&final_quoted_sender)
         .bind(&msg.quoted_body)
         .bind(&msg.reaction)
         .bind(if msg.is_starred { 1i64 } else { 0i64 })
@@ -995,10 +1219,24 @@ impl Storage {
         let inbound = msg.direction == MessageDirection::Inbound;
         let unread_delta: i64 = if inbound && !is_active_chat { 1 } else { 0 };
         let active_flag: i64 = if is_active_chat { 1 } else { 0 };
-        let candidate_name = contact_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&msg.chat_id);
+        let candidate_owned;
+        let candidate_name = match contact_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) if !is_placeholder_name(name, &msg.chat_id) => name,
+            _ => {
+                candidate_owned = display_label_for_jid(&msg.chat_id);
+                &candidate_owned
+            }
+        };
+        let existing_name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM chats WHERE account_id = ?1 AND chat_id = ?2")
+                .bind(&msg.account_id)
+                .bind(&msg.chat_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let final_name = match existing_name.as_deref() {
+            Some(existing) => better_display_name(existing, candidate_name, &msg.chat_id),
+            None => candidate_name.to_string(),
+        };
         let is_channel: i64 = if msg.chat_id.ends_with("@newsletter") {
             1
         } else {
@@ -1009,11 +1247,7 @@ impl Storage {
             "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, ?7)
              ON CONFLICT(account_id, chat_id) DO UPDATE SET
-               name = CASE
-                 WHEN excluded.name IS NOT NULL AND excluded.name != '' AND excluded.name != excluded.chat_id
-                 THEN excluded.name
-                 ELSE chats.name
-               END,
+               name = excluded.name,
                unread_count = CASE
                  WHEN ?8 = 1 THEN 0
                  ELSE chats.unread_count + ?4
@@ -1028,7 +1262,7 @@ impl Storage {
         )
         .bind(&msg.account_id)
         .bind(&msg.chat_id)
-        .bind(candidate_name)
+        .bind(&final_name)
         .bind(unread_delta)
         .bind(msg.timestamp)
         .bind(&msg.body)
@@ -2614,5 +2848,104 @@ mod tests {
             .unwrap();
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lid_chat_merges_into_pn_and_digit_name_heals() {
+        // Synthetic identities only.
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage.upsert_instance(&sample_instance("inst-1")).await.unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        let lid = "621234567890123@lid";
+        let pn = "6281234567890@s.whatsapp.net";
+        // Legacy LID chat with digit name + a message under the LID id.
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: lid.into(),
+                name: "621234567890123".into(),
+                unread_count: 2,
+                last_message_ts: Some(100),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        storage
+            .upsert_message(&Message {
+                account_id: "acc-1".into(),
+                message_id: "m-lid".into(),
+                chat_id: lid.into(),
+                direction: MessageDirection::Inbound,
+                msg_type: "text".into(),
+                body: "halo".into(),
+                timestamp: 100,
+                sender_jid: Some(lid.into()),
+                sender_name: Some("621234567890123".into()),
+                sender_phone: Some("+621234567890123".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Canonical PN overview row carrying the LID alternate + saved name.
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: pn.into(),
+                name: "Joko Contoh".into(),
+                unread_count: 1,
+                last_message_ts: Some(110),
+                phone: Some("+62 812-3456-7890".into()),
+                lid: Some(lid.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let chats = storage.list_chats("acc-1", 50, 0).await.unwrap();
+        assert_eq!(chats.len(), 1, "LID duplicate must merge: {chats:?}");
+        assert_eq!(chats[0].chat_id, pn);
+        assert_eq!(chats[0].name, "Joko Contoh");
+        assert_eq!(chats[0].phone.as_deref(), Some("+62 812-3456-7890"));
+        let msgs = storage.list_messages("acc-1", pn, 50, 0).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].sender_jid.as_deref(), Some(pn));
+        // LID-fabricated phone dropped at upsert time.
+        assert_eq!(msgs[0].sender_phone, None);
+
+        // Placeholder overview name must not clobber the saved name.
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: pn.into(),
+                name: "+62 812-3456-7890".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let chats = storage.list_chats("acc-1", 50, 0).await.unwrap();
+        assert_eq!(chats[0].name, "Joko Contoh");
+
+        // Healed sender name replaces frozen digit name on re-upsert.
+        storage
+            .upsert_message(&Message {
+                account_id: "acc-1".into(),
+                message_id: "m-lid".into(),
+                chat_id: pn.into(),
+                direction: MessageDirection::Inbound,
+                msg_type: "text".into(),
+                body: "halo".into(),
+                timestamp: 100,
+                sender_jid: Some(pn.into()),
+                sender_name: Some("Joko Contoh".into()),
+                sender_phone: Some("+62 812-3456-7890".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let msgs = storage.list_messages("acc-1", pn, 50, 0).await.unwrap();
+        assert_eq!(msgs[0].sender_name.as_deref(), Some("Joko Contoh"));
+        assert_eq!(msgs[0].sender_phone.as_deref(), Some("+62 812-3456-7890"));
     }
 }
