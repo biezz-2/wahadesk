@@ -2,8 +2,8 @@ use chrono::{Duration, Local, Utc};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use wahadesk_core::{
-    Account, Chat, ConnectionKind, EngineHealth, Message, MessageDirection, SecurityEvent,
-    WahaInstance,
+    Account, Chat, CommunitySummary, ConnectionKind, EngineHealth, GroupMember, GroupMetadata,
+    Message, MessageDirection, SecurityEvent, WahaInstance,
 };
 
 use crate::ui::{
@@ -138,6 +138,8 @@ pub(crate) struct DemoSnapshot {
     pub(crate) favorite_chats: HashSet<String>,
     pub(crate) muted_chats: HashSet<String>,
     pub(crate) chat_labels: HashMap<String, HashSet<String>>,
+    pub(crate) group_metadata: HashMap<String, GroupMetadata>,
+    pub(crate) communities: Vec<CommunitySummary>,
     pub(crate) store: DemoStore,
 }
 
@@ -717,6 +719,87 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         .cloned()
         .unwrap_or_default();
 
+    let comm_demo_jid = "120363000000000099@g.us".to_string();
+    let mut group_metadata: HashMap<String, GroupMetadata> = HashMap::new();
+    group_metadata.insert(
+        chat_grup_demo.clone(),
+        GroupMetadata {
+            chat_id: chat_grup_demo.clone(),
+            name: "Komunitas Demo".to_string(),
+            description: "Grup utama komunitas komunitas demo — ruang diskusi Rust, egui, WebAssembly, desktop performance, arsitektur aplikasi lokal-first, dan sesi bedah kode mingguan setiap hari Sabtu pukul 20.00 WIB.".to_string(),
+            community_jid: Some(comm_demo_jid.clone()),
+            community_name: Some("Komunitas Demo".to_string()),
+            participant_count: 148,
+            is_announcement: false,
+            can_add_group: true,
+            members: vec![
+                GroupMember {
+                    jid: "628000000000@s.whatsapp.net".to_string(),
+                    name: "Anda".to_string(),
+                    phone: "+62 800-0000-0000".to_string(),
+                    is_admin: true,
+                },
+                GroupMember {
+                    jid: "628000000001@s.whatsapp.net".to_string(),
+                    name: "Rani".to_string(),
+                    phone: "+62 800-0000-0001".to_string(),
+                    is_admin: true,
+                },
+                GroupMember {
+                    jid: "628000000002@s.whatsapp.net".to_string(),
+                    name: "Andi Contoh".to_string(),
+                    phone: "+62 800-0000-0002".to_string(),
+                    is_admin: false,
+                },
+                GroupMember {
+                    jid: "628000000003@s.whatsapp.net".to_string(),
+                    name: "Dedi".to_string(),
+                    phone: "+62 800-0000-0003".to_string(),
+                    is_admin: false,
+                },
+                GroupMember {
+                    jid: "628000000004@s.whatsapp.net".to_string(),
+                    name: "Fajar Contoh".to_string(),
+                    phone: "+62 800-0000-0004".to_string(),
+                    is_admin: false,
+                },
+                GroupMember {
+                    jid: "628000000005@s.whatsapp.net".to_string(),
+                    name: "Maya Contoh".to_string(),
+                    phone: "+62 800-0000-0005".to_string(),
+                    is_admin: false,
+                },
+                GroupMember {
+                    jid: "628000000006@s.whatsapp.net".to_string(),
+                    name: "Joko Contoh".to_string(),
+                    phone: "+62 800-0000-0006".to_string(),
+                    is_admin: false,
+                },
+                GroupMember {
+                    jid: "628000000007@s.whatsapp.net".to_string(),
+                    name: "Lestari Contoh".to_string(),
+                    phone: "+62 800-0000-0007".to_string(),
+                    is_admin: false,
+                },
+            ],
+        },
+    );
+
+    let communities = vec![CommunitySummary {
+        jid: comm_demo_jid,
+        name: "Komunitas Demo".to_string(),
+        description: "Komunitas developer Rust & desktop UI Indonesia".to_string(),
+        announcement_jid: Some(chat_dev_pinned),
+        joined_subgroups: vec![chat_grup_demo.clone(), chat_project],
+        joinable_subgroups: vec![GroupMetadata {
+            chat_id: "120363000000000088@g.us".to_string(),
+            name: "Demo — Lowongan & Karier".to_string(),
+            description: "Info lowongan kerja remote dan kolaborasi proyek".to_string(),
+            participant_count: 89,
+            ..Default::default()
+        }],
+    }];
+
     DemoSnapshot {
         instances,
         accounts,
@@ -729,6 +812,8 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         favorite_chats,
         muted_chats,
         chat_labels,
+        group_metadata,
+        communities,
         store: DemoStore {
             messages_by_chat,
             next_msg_seq: 100,

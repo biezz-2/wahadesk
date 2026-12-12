@@ -8,9 +8,10 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 use wahadesk_core::{
-    redact_secret, validate_endpoint_url, validate_session_name, Account, Chat, ConnectionKind,
-    ConnectionTestResult, Message, MessageDirection, OutboundRateLimiter, SecurityEvent,
-    SessionInfo, SyncCursor, WahaInstance,
+    redact_secret, validate_endpoint_url, validate_session_name, Account, Chat,
+    ChatAppStateMutation, ChatLabel, CommunitySummary, ConnectionKind, ConnectionTestResult,
+    GroupMetadata, MediaHubItem, MediaHubSort, MediaHubTabKind, Message, MessageDirection,
+    OutboundRateLimiter, SecurityEvent, SessionInfo, StatusPostPayload, SyncCursor, WahaInstance,
 };
 use wahadesk_storage::{Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
@@ -132,6 +133,83 @@ pub enum AppCommand {
     UpdateRetentionDays(i64),
     UpdateMediaDir(String),
     LoadSecurityEvents,
+    // F5–F7 commands
+    FetchGroupInfo {
+        account_id: String,
+        group_jid: String,
+    },
+    LoadCommunities {
+        account_id: String,
+    },
+    SetChatArchived {
+        account_id: String,
+        chat_id: String,
+        archived: bool,
+    },
+    SetChatFavorite {
+        account_id: String,
+        chat_id: String,
+        favorite: bool,
+    },
+    SetChatMuted {
+        account_id: String,
+        chat_id: String,
+        muted_until: Option<i64>,
+    },
+    SetChatPinned {
+        account_id: String,
+        chat_id: String,
+        pinned: bool,
+    },
+    SetChatLocked {
+        account_id: String,
+        chat_id: String,
+        locked: bool,
+    },
+    ClearChatMessages {
+        account_id: String,
+        chat_id: String,
+    },
+    LeaveGroup {
+        account_id: String,
+        group_jid: String,
+    },
+    LoadLabels {
+        account_id: String,
+    },
+    CreateLabel {
+        account_id: String,
+        name: String,
+        color_hex: String,
+    },
+    DeleteLabel {
+        account_id: String,
+        label_id: String,
+    },
+    ToggleChatLabel {
+        account_id: String,
+        chat_id: String,
+        label_id: String,
+    },
+    PostStatus {
+        account_id: String,
+        payload: StatusPostPayload,
+    },
+    LoadMediaHub {
+        account_id: String,
+        chat_id: Option<String>,
+        tab: MediaHubTabKind,
+        query: Option<String>,
+        sort: MediaHubSort,
+        cursor_ts: Option<i64>,
+    },
+    SaveSetting {
+        key: String,
+        value: String,
+    },
+    LoadSetting {
+        key: String,
+    },
 }
 
 impl std::fmt::Debug for AppCommand {
@@ -264,6 +342,22 @@ pub enum AppEvent {
         guidance: String,
     },
     SecurityEventsLoaded(Vec<SecurityEvent>),
+    GroupInfoLoaded(GroupMetadata),
+    CommunitiesLoaded(Vec<CommunitySummary>),
+    LabelsLoaded {
+        labels: Vec<ChatLabel>,
+        chat_labels: HashMap<String, Vec<String>>,
+    },
+    MediaHubLoaded {
+        scope_chat_id: Option<String>,
+        tab: MediaHubTabKind,
+        items: Vec<MediaHubItem>,
+        append: bool,
+    },
+    SettingLoaded {
+        key: String,
+        value: Option<String>,
+    },
     StatusNotice(String),
     Error(String),
 }
@@ -1712,6 +1806,394 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                             AppCommand::LoadSecurityEvents => {
                                 let evs = storage.list_security_events(50).await.unwrap_or_default();
                                 emit(AppEvent::SecurityEventsLoaded(evs));
+                            }
+                            AppCommand::FetchGroupInfo {
+                                account_id,
+                                group_jid,
+                            } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client.get_group_info(&acc.session_name, &group_jid).await {
+                                            Ok(meta) => {
+                                                let _ = storage
+                                                    .update_chat_group_metadata(
+                                                        &account_id,
+                                                        &group_jid,
+                                                        Some(&meta.description),
+                                                        meta.community_jid.as_deref(),
+                                                        meta.participant_count as i64,
+                                                    )
+                                                    .await;
+                                                emit(AppEvent::GroupInfoLoaded(meta));
+                                            }
+                                            Err(e) => {
+                                                emit(AppEvent::StatusNotice(format!(
+                                                    "Info grup tidak tersedia dari engine: {e}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::LoadCommunities { account_id } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client.list_communities(&acc.session_name).await {
+                                            Ok(list) => emit(AppEvent::CommunitiesLoaded(list)),
+                                            Err(e) => emit(AppEvent::StatusNotice(format!(
+                                                "Komunitas tidak tersedia: {e}"
+                                            ))),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::SetChatArchived {
+                                account_id,
+                                chat_id,
+                                archived,
+                            } => {
+                                let _ = storage
+                                    .set_chat_archived(&account_id, &chat_id, archived)
+                                    .await;
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        let _ = client
+                                            .sync_chat_state(
+                                                &acc.session_name,
+                                                &chat_id,
+                                                &ChatAppStateMutation::Archive { archived },
+                                            )
+                                            .await;
+                                    }
+                                }
+                                if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
+                                    emit(AppEvent::ChatsLoaded {
+                                        account_id,
+                                        chats,
+                                        from_cache: false,
+                                    });
+                                }
+                            }
+                            AppCommand::SetChatFavorite {
+                                account_id,
+                                chat_id,
+                                favorite,
+                            } => {
+                                let _ = storage
+                                    .set_chat_favorite(&account_id, &chat_id, favorite)
+                                    .await;
+                                if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
+                                    emit(AppEvent::ChatsLoaded {
+                                        account_id,
+                                        chats,
+                                        from_cache: false,
+                                    });
+                                }
+                            }
+                            AppCommand::SetChatMuted {
+                                account_id,
+                                chat_id,
+                                muted_until,
+                            } => {
+                                let _ = storage
+                                    .set_chat_muted(&account_id, &chat_id, muted_until)
+                                    .await;
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        let _ = client
+                                            .sync_chat_state(
+                                                &acc.session_name,
+                                                &chat_id,
+                                                &ChatAppStateMutation::Mute { muted_until },
+                                            )
+                                            .await;
+                                    }
+                                }
+                                if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
+                                    emit(AppEvent::ChatsLoaded {
+                                        account_id,
+                                        chats,
+                                        from_cache: false,
+                                    });
+                                }
+                            }
+                            AppCommand::SetChatPinned {
+                                account_id,
+                                chat_id,
+                                pinned,
+                            } => {
+                                let _ = storage.set_chat_pinned(&account_id, &chat_id, pinned).await;
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        let _ = client
+                                            .sync_chat_state(
+                                                &acc.session_name,
+                                                &chat_id,
+                                                &ChatAppStateMutation::Pin { pinned },
+                                            )
+                                            .await;
+                                    }
+                                }
+                                if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
+                                    emit(AppEvent::ChatsLoaded {
+                                        account_id,
+                                        chats,
+                                        from_cache: false,
+                                    });
+                                }
+                            }
+                            AppCommand::SetChatLocked {
+                                account_id,
+                                chat_id,
+                                locked,
+                            } => {
+                                let _ = storage.set_chat_locked(&account_id, &chat_id, locked).await;
+                                if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
+                                    emit(AppEvent::ChatsLoaded {
+                                        account_id,
+                                        chats,
+                                        from_cache: false,
+                                    });
+                                }
+                            }
+                            AppCommand::ClearChatMessages {
+                                account_id,
+                                chat_id,
+                            } => {
+                                match storage.clear_chat_messages(&account_id, &chat_id).await {
+                                    Ok(n) => {
+                                        emit(AppEvent::MessagesLoaded {
+                                            account_id: account_id.clone(),
+                                            chat_id,
+                                            messages: Vec::new(),
+                                            from_cache: false,
+                                        });
+                                        if let Ok(chats) =
+                                            storage.list_chats(&account_id, 200, 0).await
+                                        {
+                                            emit(AppEvent::ChatsLoaded {
+                                                account_id,
+                                                chats,
+                                                from_cache: false,
+                                            });
+                                        }
+                                        emit(AppEvent::StatusNotice(format!(
+                                            "{n} pesan dibersihkan secara lokal di komputer ini."
+                                        )));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(e.to_string())),
+                                }
+                            }
+                            AppCommand::LeaveGroup {
+                                account_id,
+                                group_jid,
+                            } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client.leave_group(&acc.session_name, &group_jid).await {
+                                            Ok(()) => {
+                                                emit(AppEvent::StatusNotice(
+                                                    "Anda telah keluar dari grup.".into(),
+                                                ));
+                                                if let Ok(chats) =
+                                                    storage.list_chats(&account_id, 200, 0).await
+                                                {
+                                                    emit(AppEvent::ChatsLoaded {
+                                                        account_id,
+                                                        chats,
+                                                        from_cache: false,
+                                                    });
+                                                }
+                                            }
+                                            Err(e) => emit(AppEvent::Error(format!(
+                                                "Gagal keluar dari grup: {e}"
+                                            ))),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::LoadLabels { account_id } => {
+                                let _ = storage.seed_default_labels(&account_id).await;
+                                let labels = storage.list_labels(&account_id).await.unwrap_or_default();
+                                let chat_labels = storage
+                                    .list_chat_labels_map(&account_id)
+                                    .await
+                                    .unwrap_or_default();
+                                emit(AppEvent::LabelsLoaded {
+                                    labels,
+                                    chat_labels,
+                                });
+                            }
+                            AppCommand::CreateLabel {
+                                account_id,
+                                name,
+                                color_hex,
+                            } => {
+                                match storage.create_label(&account_id, &name, &color_hex).await {
+                                    Ok(_) => {
+                                        let labels =
+                                            storage.list_labels(&account_id).await.unwrap_or_default();
+                                        let chat_labels = storage
+                                            .list_chat_labels_map(&account_id)
+                                            .await
+                                            .unwrap_or_default();
+                                        emit(AppEvent::LabelsLoaded {
+                                            labels,
+                                            chat_labels,
+                                        });
+                                        emit(AppEvent::StatusNotice(format!(
+                                            "Daftar '{name}' berhasil dibuat."
+                                        )));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Gagal membuat daftar: {e}"
+                                    ))),
+                                }
+                            }
+                            AppCommand::DeleteLabel {
+                                account_id,
+                                label_id,
+                            } => {
+                                let _ = storage.delete_label(&account_id, &label_id).await;
+                                let labels = storage.list_labels(&account_id).await.unwrap_or_default();
+                                let chat_labels = storage
+                                    .list_chat_labels_map(&account_id)
+                                    .await
+                                    .unwrap_or_default();
+                                emit(AppEvent::LabelsLoaded {
+                                    labels,
+                                    chat_labels,
+                                });
+                            }
+                            AppCommand::ToggleChatLabel {
+                                account_id,
+                                chat_id,
+                                label_id,
+                            } => {
+                                let _ = storage
+                                    .toggle_chat_label(&account_id, &chat_id, &label_id)
+                                    .await;
+                                let labels = storage.list_labels(&account_id).await.unwrap_or_default();
+                                let chat_labels = storage
+                                    .list_chat_labels_map(&account_id)
+                                    .await
+                                    .unwrap_or_default();
+                                emit(AppEvent::LabelsLoaded {
+                                    labels,
+                                    chat_labels,
+                                });
+                            }
+                            AppCommand::PostStatus {
+                                account_id,
+                                payload,
+                            } => {
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client.post_status(&acc.session_name, &payload).await {
+                                            Ok(_) => {
+                                                emit(AppEvent::StatusNotice(
+                                                    "Status berhasil dipublikasikan.".into(),
+                                                ));
+                                                if let Ok(list) =
+                                                    client.list_statuses(&acc.session_name).await
+                                                {
+                                                    emit(AppEvent::StatusesLoaded(list));
+                                                }
+                                            }
+                                            Err(e) => emit(AppEvent::Error(format!(
+                                                "Gagal mempublikasikan status: {e}"
+                                            ))),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::LoadMediaHub {
+                                account_id,
+                                chat_id,
+                                tab,
+                                query,
+                                sort,
+                                cursor_ts,
+                            } => {
+                                let append = cursor_ts.is_some();
+                                match storage
+                                    .list_media_hub_items(
+                                        &account_id,
+                                        chat_id.as_deref(),
+                                        tab,
+                                        query.as_deref(),
+                                        sort,
+                                        cursor_ts,
+                                        60,
+                                    )
+                                    .await
+                                {
+                                    Ok(items) => emit(AppEvent::MediaHubLoaded {
+                                        scope_chat_id: chat_id,
+                                        tab,
+                                        items,
+                                        append,
+                                    }),
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Gagal memuat Media Hub: {e}"
+                                    ))),
+                                }
+                            }
+                            AppCommand::SaveSetting { key, value } => {
+                                let _ = storage.set_setting(&key, &value).await;
+                            }
+                            AppCommand::LoadSetting { key } => {
+                                let value = storage.get_setting(&key).await.ok().flatten();
+                                emit(AppEvent::SettingLoaded { key, value });
                             }
                         }
                     }

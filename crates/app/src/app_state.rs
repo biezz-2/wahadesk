@@ -13,8 +13,9 @@ use crate::ui::{
 use crate::voice::VoiceRecorder;
 use crate::worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
 use wahadesk_core::{
-    Account, Chat, ConnectionKind, ConnectionTestResult, EngineCapabilities, EngineHealth,
-    FeatureFlags, Message, MessageDirection, SecurityEvent, WahaInstance,
+    Account, Chat, ChatLabel, CommunitySummary, ConnectionKind, ConnectionTestResult,
+    EngineCapabilities, EngineHealth, FeatureFlags, GroupMetadata, MediaHubItem, Message,
+    MessageDirection, SecurityEvent, WahaInstance,
 };
 use wahadesk_storage::DEFAULT_RETENTION_DAYS;
 use wahadesk_waha_client::{SendOutcome, WsAuthMode};
@@ -141,6 +142,16 @@ pub(crate) struct WahaDeskApp {
     pub(crate) sidebar_menu_anchor: egui::Pos2,
     pub(crate) dangerous_file_warning: Option<String>,
     pub(crate) ban_info_modal_open: bool,
+
+    // F5–F7 state: group metadata, communities, archived setting, persistent labels, media hub scope
+    pub(crate) group_metadata: HashMap<String, GroupMetadata>,
+    pub(crate) group_info_ui: crate::ui::right_drawer::GroupInfoUiState,
+    pub(crate) communities: Vec<CommunitySummary>,
+    pub(crate) selected_community_jid: Option<String>,
+    pub(crate) keep_archived: bool,
+    pub(crate) labels: Vec<ChatLabel>,
+    pub(crate) media_hub_scope_chat_id: Option<String>,
+    pub(crate) media_hub_items: Vec<MediaHubItem>,
 }
 
 impl WahaDeskApp {
@@ -248,6 +259,14 @@ impl WahaDeskApp {
             sidebar_menu_anchor: egui::pos2(440.0, 56.0),
             dangerous_file_warning: None,
             ban_info_modal_open: false,
+            group_metadata: HashMap::new(),
+            group_info_ui: crate::ui::right_drawer::GroupInfoUiState::default(),
+            communities: Vec::new(),
+            selected_community_jid: None,
+            keep_archived: true,
+            labels: Vec::new(),
+            media_hub_scope_chat_id: None,
+            media_hub_items: Vec::new(),
         }
     }
 
@@ -373,6 +392,29 @@ impl WahaDeskApp {
             sidebar_menu_anchor: egui::pos2(440.0, 56.0),
             dangerous_file_warning: None,
             ban_info_modal_open: false,
+            group_metadata: snap.group_metadata,
+            group_info_ui: crate::ui::right_drawer::GroupInfoUiState::default(),
+            selected_community_jid: if preset.nav_tab == NavTab::Communities {
+                snap.communities.first().map(|c| c.jid.clone())
+            } else {
+                None
+            },
+            communities: snap.communities,
+            keep_archived: true,
+            labels: crate::ui::DEFAULT_LABELS
+                .iter()
+                .enumerate()
+                .map(|(i, (name, col))| ChatLabel {
+                    id: format!("demo-lbl-{i}"),
+                    account_id: crate::demo::DEMO_ACCOUNT_ID.to_string(),
+                    name: (*name).to_string(),
+                    color_hex: format!("#{:02X}{:02X}{:02X}", col.r(), col.g(), col.b()),
+                    is_local: true,
+                    created_at: i as i64,
+                })
+                .collect(),
+            media_hub_scope_chat_id: None,
+            media_hub_items: Vec::new(),
         }
     }
 
@@ -544,12 +586,110 @@ impl WahaDeskApp {
                     self.qr_session = Some(session_name);
                     self.banner_info = Some("Kode QR sintetis dimuat (mode demo).".into());
                 }
+                AppCommand::SetChatArchived {
+                    chat_id, archived, ..
+                } => {
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        c.is_archived = archived;
+                    }
+                    self.banner_info = Some(if archived {
+                        "Obrolan diarsipkan.".into()
+                    } else {
+                        "Obrolan dibatalkan dari arsip.".into()
+                    });
+                }
+                AppCommand::SetChatFavorite {
+                    chat_id, favorite, ..
+                } => {
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        c.is_favorite = favorite;
+                    }
+                    if favorite {
+                        self.favorite_chats.insert(chat_id);
+                    } else {
+                        self.favorite_chats.remove(&chat_id);
+                    }
+                }
+                AppCommand::SetChatMuted {
+                    chat_id,
+                    muted_until,
+                    ..
+                } => {
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        c.muted_until = muted_until;
+                    }
+                    if muted_until.is_some() {
+                        self.muted_chats.insert(chat_id);
+                    } else {
+                        self.muted_chats.remove(&chat_id);
+                    }
+                }
+                AppCommand::SetChatPinned {
+                    chat_id, pinned, ..
+                } => {
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        c.is_pinned = pinned;
+                    }
+                }
+                AppCommand::SetChatLocked {
+                    chat_id, locked, ..
+                } => {
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        c.is_locked = locked;
+                    }
+                    if !locked {
+                        self.unlocked_chats.remove(&chat_id);
+                    }
+                }
+                AppCommand::ClearChatMessages { chat_id, .. } => {
+                    store.messages_by_chat.remove(&chat_id);
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        self.messages.clear();
+                    }
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        c.last_message_preview = None;
+                        c.unread_count = 0;
+                    }
+                    self.banner_info =
+                        Some("Pesan obrolan dibersihkan (hanya di komputer ini).".into());
+                }
+                AppCommand::CreateLabel {
+                    account_id,
+                    name,
+                    color_hex,
+                } => {
+                    let id = format!("demo-lbl-{}", self.labels.len() + 1);
+                    self.labels.push(ChatLabel {
+                        id,
+                        account_id,
+                        name: name.clone(),
+                        color_hex,
+                        is_local: true,
+                        created_at: Local::now().timestamp(),
+                    });
+                    self.banner_info = Some(format!("Daftar '{name}' berhasil dibuat."));
+                }
+                AppCommand::ToggleChatLabel {
+                    chat_id, label_id, ..
+                } => {
+                    if let Some(lbl) = self.labels.iter().find(|l| l.id == label_id) {
+                        let entry = self.chat_labels.entry(chat_id).or_default();
+                        if !entry.remove(&lbl.name) {
+                            entry.insert(lbl.name.clone());
+                        }
+                    }
+                }
                 AppCommand::FetchAvatar { .. }
                 | AppCommand::FetchMedia { .. }
                 | AppCommand::LoadStatuses { .. }
                 | AppCommand::LoadSecurityEvents
                 | AppCommand::LoadStickers { .. }
-                | AppCommand::SelectAccount { .. } => {}
+                | AppCommand::SelectAccount { .. }
+                | AppCommand::FetchGroupInfo { .. }
+                | AppCommand::LoadCommunities { .. }
+                | AppCommand::LoadLabels { .. }
+                | AppCommand::SaveSetting { .. }
+                | AppCommand::LoadSetting { .. } => {}
                 _ => {
                     self.banner_info = Some("Aksi dinonaktifkan di mode demo (offline).".into());
                 }
@@ -971,6 +1111,55 @@ impl WahaDeskApp {
                 AppEvent::SecurityEventsLoaded(evs) => {
                     self.security_events = evs;
                 }
+                AppEvent::GroupInfoLoaded(meta) => {
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == meta.chat_id) {
+                        if !meta.description.is_empty() {
+                            chat.description = Some(meta.description.clone());
+                        }
+                        if meta.community_jid.is_some() {
+                            chat.community_jid = meta.community_jid.clone();
+                        }
+                        if meta.participant_count > 0 {
+                            chat.participant_count = meta.participant_count as i64;
+                        }
+                    }
+                    self.group_metadata.insert(meta.chat_id.clone(), meta);
+                }
+                AppEvent::CommunitiesLoaded(list) => {
+                    self.communities = list;
+                }
+                AppEvent::LabelsLoaded {
+                    labels,
+                    chat_labels,
+                } => {
+                    self.labels = labels;
+                    self.chat_labels = chat_labels
+                        .into_iter()
+                        .map(|(cid, names)| (cid, names.into_iter().collect()))
+                        .collect();
+                }
+                AppEvent::MediaHubLoaded {
+                    scope_chat_id,
+                    items,
+                    append,
+                    ..
+                } => {
+                    self.media_hub_scope_chat_id = scope_chat_id;
+                    if append {
+                        self.media_hub_items.extend(items);
+                    } else {
+                        self.media_hub_items = items;
+                    }
+                }
+                AppEvent::SettingLoaded { key, value } => {
+                    if key == "local_pin_hash" {
+                        self.local_pin_hash = value;
+                    } else if key == "keep_archived" {
+                        if let Some(v) = value {
+                            self.keep_archived = v != "0" && v != "false";
+                        }
+                    }
+                }
                 AppEvent::StatusNotice(msg) => {
                     self.banner_info = Some(msg);
                 }
@@ -1122,7 +1311,77 @@ impl WahaDeskApp {
 
     fn render_chats_view(&mut self, ctx: &egui::Context) {
         let today = Local::now().date_naive();
-        self.render_chat_list_sidebar(ctx, today);
+        let window_focused = ctx.input(|i| i.focused);
+
+        // F5-07 (Layar 07): Diarsipkan replaces entire Column 2
+        if self.nav_tab == NavTab::Archived {
+            match crate::ui::archived_view::render_archived_sidebar(
+                ctx,
+                &self.chats,
+                self.selected_chat_id.as_deref(),
+                &self.avatar_textures,
+                self.keep_archived,
+                today,
+            ) {
+                crate::ui::archived_view::ArchivedViewAction::BackToChats => {
+                    self.nav_tab = NavTab::Chats;
+                }
+                crate::ui::archived_view::ArchivedViewAction::SelectChat(cid) => {
+                    self.open_chat(cid, window_focused);
+                }
+                crate::ui::archived_view::ArchivedViewAction::UnarchiveChat(cid) => {
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.send_cmd(AppCommand::SetChatArchived {
+                            account_id: acc_id,
+                            chat_id: cid,
+                            archived: false,
+                        });
+                    }
+                }
+                crate::ui::archived_view::ArchivedViewAction::None => {}
+            }
+        } else if self.nav_tab == NavTab::Communities {
+            // F5-05 (Layar 06): Komunitas full Column 2 list + detail drawer
+            let is_comm_admin = self
+                .selected_community_jid
+                .as_deref()
+                .and_then(|cjid| {
+                    self.group_metadata
+                        .values()
+                        .find(|g| g.community_jid.as_deref() == Some(cjid))
+                        .map(|g| g.can_add_group)
+                })
+                .unwrap_or(false);
+            match crate::ui::communities_view::render_communities_sidebar(
+                ctx,
+                &self.communities,
+                &self.chats,
+                self.selected_community_jid.as_deref(),
+                self.selected_chat_id.as_deref(),
+                &self.avatar_textures,
+                is_comm_admin,
+                false,
+            ) {
+                crate::ui::communities_view::CommunitiesAction::BackToChats => {
+                    self.nav_tab = NavTab::Chats;
+                }
+                crate::ui::communities_view::CommunitiesAction::SelectCommunity(opt) => {
+                    self.selected_community_jid = opt;
+                }
+                crate::ui::communities_view::CommunitiesAction::OpenChat(cid) => {
+                    self.open_chat(cid, window_focused);
+                }
+                crate::ui::communities_view::CommunitiesAction::Refresh => {
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
+                    }
+                }
+                crate::ui::communities_view::CommunitiesAction::None => {}
+            }
+        } else {
+            self.render_chat_list_sidebar(ctx, today);
+        }
+
         self.render_conversation_panel(ctx, today);
     }
 }
@@ -1322,9 +1581,14 @@ impl WahaDeskApp {
                     if let Some(acc_id) = self.selected_account_id.clone() {
                         self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
                     }
+                } else if tab == NavTab::Communities {
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
+                    }
                 }
             }
             crate::ui::nav_rail::NavRailAction::OpenMediaHub => {
+                self.media_hub_scope_chat_id = None;
                 self.media_hub_open = true;
             }
             crate::ui::nav_rail::NavRailAction::ClickAssistant => {
@@ -1341,27 +1605,63 @@ impl WahaDeskApp {
             crate::ui::nav_rail::NavRailAction::None => {}
         }
 
-        // Col 4: Right Drawer (412px, #161717) — Info Grup (Screen 5) or Cari Pesan + Kalender (Screens 10 & 11)
+        // Col 4: Right Drawer (412px, #161717) — Info Grup (Screen 04) or Cari Pesan + Kalender (Screens 10 & 11)
         if !matches!(self.nav_tab, NavTab::Settings | NavTab::Status)
             && self.right_drawer != RightDrawerMode::None
         {
             let active_chat = self.current_chat().cloned();
+            let active_meta = active_chat
+                .as_ref()
+                .and_then(|c| self.group_metadata.get(&c.chat_id))
+                .cloned();
+            if self.right_drawer == RightDrawerMode::GroupInfo {
+                if let (Some(acc_id), Some(ch)) =
+                    (self.selected_account_id.clone(), active_chat.as_ref())
+                {
+                    if ch.chat_id.ends_with("@g.us") && active_meta.is_none() {
+                        self.send_cmd(AppCommand::FetchGroupInfo {
+                            account_id: acc_id,
+                            group_jid: ch.chat_id.clone(),
+                        });
+                    }
+                }
+            }
+            let my_jid = self
+                .current_account()
+                .and_then(|a| a.me_id.as_deref())
+                .map(|s| s.to_string());
             match crate::ui::right_drawer::render_right_drawer(
                 ctx,
                 self.right_drawer,
                 active_chat.as_ref(),
+                active_meta.as_ref(),
+                my_jid.as_deref(),
                 &self.messages,
                 &self.media_textures,
                 &self.avatar_textures,
+                &mut self.group_info_ui,
                 &mut self.drawer_search_query,
                 &mut self.calendar,
             ) {
                 crate::ui::right_drawer::RightDrawerAction::Close => {
                     self.right_drawer = RightDrawerMode::None;
                 }
+                crate::ui::right_drawer::RightDrawerAction::OpenSearch => {
+                    self.right_drawer = RightDrawerMode::SearchMessages;
+                }
                 crate::ui::right_drawer::RightDrawerAction::OpenMediaHub(tab) => {
+                    self.media_hub_scope_chat_id = self.selected_chat_id.clone();
                     self.media_hub_tab = tab;
                     self.media_hub_open = true;
+                }
+                crate::ui::right_drawer::RightDrawerAction::OpenCommunity(cjid) => {
+                    self.selected_community_jid = Some(cjid);
+                    self.nav_tab = NavTab::Communities;
+                }
+                crate::ui::right_drawer::RightDrawerAction::JumpToMessage(mid) => {
+                    let now_secs = ctx.input(|i| i.time);
+                    self.scroll_to_message_id = Some(mid.clone());
+                    self.highlighted_message_id = Some((mid, now_secs));
                 }
                 crate::ui::right_drawer::RightDrawerAction::None => {}
             }
@@ -2019,5 +2319,80 @@ mod tests {
             let out = ctx.run(raw, |ctx| app.render_ui(ctx));
             assert!(!out.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn f5_group_info_communities_and_archived_views_use_real_metadata_and_unarchive() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        crate::theme::apply_figcraft_dark_theme(&ctx);
+
+        let mut app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::InfoGrup,
+            },
+        );
+        let grup_demo_id = app.selected_chat_id.clone().unwrap();
+        let meta = app
+            .group_metadata
+            .get(&grup_demo_id)
+            .expect("group metadata must be populated");
+        assert!(meta.members.len() >= 8);
+        assert!(meta.members.iter().any(|m| m.is_admin));
+        assert!(meta.community_name.is_some());
+
+        // Test 1:1 contact info drawer mode renders cleanly too
+        let budi_id = app
+            .chats
+            .iter()
+            .find(|c| c.chat_id.ends_with("@s.whatsapp.net"))
+            .unwrap()
+            .chat_id
+            .clone();
+        app.open_chat(budi_id, true);
+        app.right_drawer = RightDrawerMode::GroupInfo;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out_1to1 = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_1to1.shapes.is_empty());
+
+        // Test Archived view + unarchive command
+        let archived_id = app
+            .chats
+            .iter()
+            .find(|c| c.is_archived)
+            .unwrap()
+            .chat_id
+            .clone();
+        app.nav_tab = NavTab::Archived;
+        let out_arch = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_arch.shapes.is_empty());
+        app.send_cmd(AppCommand::SetChatArchived {
+            account_id: crate::demo::DEMO_ACCOUNT_ID.into(),
+            chat_id: archived_id.clone(),
+            archived: false,
+        });
+        assert!(
+            !app.chats
+                .iter()
+                .find(|c| c.chat_id == archived_id)
+                .unwrap()
+                .is_archived
+        );
+
+        // Test Communities list & detail views
+        app.nav_tab = NavTab::Communities;
+        app.selected_community_jid = None;
+        let out_comm_list = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_comm_list.shapes.is_empty());
+        app.selected_community_jid = app.communities.first().map(|c| c.jid.clone());
+        let out_comm_det = ctx.run(raw, |ctx| app.render_ui(ctx));
+        assert!(!out_comm_det.shapes.is_empty());
     }
 }
