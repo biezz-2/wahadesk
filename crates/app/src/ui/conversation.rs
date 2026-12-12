@@ -40,9 +40,24 @@ pub const SHOW_CHAT_WALLPAPER: bool = true;
 /// Paint a faint, original tile pattern (circles, stars, squiggles, dots)
 /// fixed to the canvas rect — it does not scroll with the messages.
 /// Only tiles intersecting `rect` are drawn; no cache/texture needed.
-fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
+fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect, theme_idx: usize) {
+    // Tema obrolan sungguhan: warna kanvas + tinta doodle per tema
+    // (0 Dark FigCraft, 1 Midnight Slate, 2 Deep Forest).
+    let (canvas, ink_rgb, accent_rgb) = match theme_idx {
+        1 => (
+            egui::Color32::from_rgb(0x11, 0x18, 0x24),
+            (0x9D, 0xC3, 0xE6),
+            (0x53, 0xA6, 0xFD),
+        ),
+        2 => (
+            egui::Color32::from_rgb(0x0D, 0x1F, 0x18),
+            (0xA7, 0xD7, 0xB8),
+            (0x21, 0xC0, 0x63),
+        ),
+        _ => (BG_CHAT_CANVAS, (255, 255, 255), (0x21, 0xC0, 0x63)),
+    };
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, BG_CHAT_CANVAS);
+    painter.rect_filled(rect, 0.0, canvas);
     if !SHOW_CHAT_WALLPAPER {
         return;
     }
@@ -50,9 +65,10 @@ fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
     let cols = (rect.width() / tile).ceil() as i32 + 1;
     let rows = (rect.height() / tile).ceil() as i32 + 1;
     // Very low alpha so text stays perfectly readable (WhatsApp-like).
-    let ink = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 5);
-    let ink_soft = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 4);
-    let ink_green = egui::Color32::from_rgba_unmultiplied(0x21, 0xC0, 0x63, 4);
+    let ink = egui::Color32::from_rgba_unmultiplied(ink_rgb.0, ink_rgb.1, ink_rgb.2, 7);
+    let ink_soft = egui::Color32::from_rgba_unmultiplied(ink_rgb.0, ink_rgb.1, ink_rgb.2, 5);
+    let ink_green =
+        egui::Color32::from_rgba_unmultiplied(accent_rgb.0, accent_rgb.1, accent_rgb.2, 6);
     for ty in 0..rows {
         for tx in 0..cols {
             // Deterministic per-tile pseudo-random stream (LCG).
@@ -554,6 +570,9 @@ impl WahaDeskApp {
                                         } else {
                                             RightDrawerMode::SearchMessages
                                         };
+                                        if !search_active {
+                                            self.focus_drawer_search = true;
+                                        }
                                     }
 
                                     // 1x20 vertical divider (F4-06)
@@ -737,6 +756,12 @@ impl WahaDeskApp {
                 // Drawer heights follow the same animation progress the
                 // composer/sticker drawer render with, so the canvas
                 // shrinks/grows smoothly instead of jumping.
+                let chat_read_only = self.chat_is_read_only(&chat_id);
+                if chat_read_only {
+                    self.show_sticker_drawer = false;
+                    self.show_attach_menu = false;
+                    self.show_emoji_picker = false;
+                }
                 let sticker_t = anim_bool(
                     ctx,
                     sticker_drawer_anim_id(),
@@ -784,6 +809,7 @@ impl WahaDeskApp {
                 let mut deferred_danger_file: Option<String> = None;
                 let mut deferred_jump_id: Option<String> = None;
                 let mut deferred_enter_select: Option<String> = None;
+                let mut deferred_star: Option<(String, bool)> = None;
                 let mut deferred_cmds: Vec<AppCommand> = Vec::new();
 
                 let unread_banner_idx =
@@ -811,13 +837,17 @@ impl WahaDeskApp {
                     ui.cursor().min,
                     egui::vec2(ui.available_width(), scroll_h),
                 );
-                paint_chat_wallpaper(ui, canvas_rect);
+                paint_chat_wallpaper(ui, canvas_rect, self.chat_theme_idx);
 
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("chat_msgs", &chat_id))
                     .max_height(scroll_h)
                     .auto_shrink([false; 2])
-                    .stick_to_bottom(self.scroll_to_message_id.is_none())
+                    .stick_to_bottom(
+                        self.scroll_to_message_id.is_none()
+                            && (self.conversation_near_bottom
+                                || self.awaiting_initial_messages),
+                    )
                     .show(ui, |ui| {
                         ui.add_space(14.0);
 
@@ -1761,6 +1791,32 @@ impl WahaDeskApp {
                                                         ));
                                                         ui.close_menu();
                                                     }
+                                                    if menu_row(
+                                                        ui,
+                                                        if msg.is_starred {
+                                                            "Lepas bintang"
+                                                        } else {
+                                                            "Bintangi"
+                                                        },
+                                                    ) {
+                                                        if let Some(ref acc_id) = active_acc {
+                                                            deferred_cmds.push(
+                                                                AppCommand::StarMessage {
+                                                                    account_id: acc_id.clone(),
+                                                                    chat_id: chat_id.clone(),
+                                                                    message_id: msg
+                                                                        .message_id
+                                                                        .clone(),
+                                                                    starred: !msg.is_starred,
+                                                                },
+                                                            );
+                                                            deferred_star = Some((
+                                                                msg.message_id.clone(),
+                                                                !msg.is_starred,
+                                                            ));
+                                                        }
+                                                        ui.close_menu();
+                                                    }
                                                     if menu_row(ui, "Pilih pesan") {
                                                         deferred_enter_select =
                                                             Some(msg.message_id.clone());
@@ -1847,6 +1903,35 @@ impl WahaDeskApp {
                             self.scroll_to_bottom_frames -= 1;
                         }
                     });
+                // Lacak kedekatan ke bawah untuk auto-scroll pesan masuk.
+                {
+                    let max_offset =
+                        (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                    self.conversation_near_bottom =
+                        max_offset - scroll_out.state.offset.y <= 96.0;
+                    if self.conversation_near_bottom {
+                        self.pending_new_message_count = 0;
+                    }
+                }
+                if self.pending_new_message_count > 0 && !self.conversation_near_bottom {
+                    let label = format!(
+                        "{} pesan baru \u{2193}",
+                        self.pending_new_message_count
+                    );
+                    ui.horizontal(|ui| {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(18.0);
+                                if ui.button(label).clicked() {
+                                    self.scroll_to_bottom_frames = 4;
+                                    self.conversation_near_bottom = true;
+                                    self.pending_new_message_count = 0;
+                                }
+                            },
+                        );
+                    });
+                }
 
                 if consume_scroll_target {
                     self.scroll_to_message_id = None;
@@ -1870,6 +1955,11 @@ impl WahaDeskApp {
                 if let Some(mid) = deferred_enter_select {
                     self.selection_mode = true;
                     self.selected_message_ids.insert(mid);
+                }
+                if let Some((mid, starred)) = deferred_star {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.message_id == mid) {
+                        m.is_starred = starred;
+                    }
                 }
 
                 // Optional Sticker Drawer above composer bar (slide+fade)
@@ -1895,7 +1985,9 @@ impl WahaDeskApp {
                                         });
                                     }
                                 }
-                                if ui.small_button("+ Impor Stiker (.webp/.png)").clicked() {
+                                if !chat_read_only
+                                    && ui.small_button("+ Impor Stiker (.webp/.png)").clicked()
+                                {
                                     if let Some(path) = rfd::FileDialog::new()
                                         .add_filter("Sticker", &["webp", "png"])
                                         .pick_file()
@@ -1906,6 +1998,7 @@ impl WahaDeskApp {
                                                 chat_id: chat_id.clone(),
                                                 path,
                                                 kind_override: Some("sticker".into()),
+                                                caption: String::new(),
                                             });
                                             self.show_sticker_drawer = false;
                                         }
@@ -1935,7 +2028,7 @@ impl WahaDeskApp {
                                                 egui::Image::new(&tex)
                                                     .fit_to_exact_size(egui::vec2(72.0, 72.0)),
                                             );
-                                            if ui.add(btn).clicked() {
+                                            if !chat_read_only && ui.add(btn).clicked() {
                                                 if let Some(ref acc_id) = active_acc {
                                                     self.send_cmd(AppCommand::SendStickerByHash {
                                                         account_id: acc_id.clone(),
@@ -2046,10 +2139,7 @@ impl WahaDeskApp {
                 }
 
                 // F4-16 & F4-17: Floating Pill Composer Bar
-                let is_read_only = self
-                    .current_account()
-                    .map(|a| a.read_only)
-                    .unwrap_or(false);
+                let is_read_only = chat_read_only;
                 let is_recording = self.voice_recorder.is_recording();
                 let rec_elapsed = if is_recording {
                     self.vn_record_started
@@ -2059,11 +2149,12 @@ impl WahaDeskApp {
                     0
                 };
                 let reply_snap = self.reply_target.clone();
+                let sending_this_chat = self.is_sending_in_chat(&chat_id);
                 let composer_action = render_composer_bar(
                     ui,
                     &mut self.composer_text,
                     reply_snap.as_ref(),
-                    self.sending_in_flight,
+                    sending_this_chat,
                     self.ambiguous_send_warning,
                     is_read_only,
                     is_recording,
@@ -2081,52 +2172,82 @@ impl WahaDeskApp {
                     self.drafts.insert(chat_id.clone(), self.composer_text.clone());
                 }
 
+                // Caption media = teks composer saat melampirkan; teks
+                // dikonsumsi sebagai caption (bukan dibuang diam-diam),
+                // dan kegagalan kirim menampilkan caption di banner galat.
+                let take_caption = |app: &mut Self| -> String {
+                    let caption = app.composer_text.trim().to_string();
+                    if !caption.is_empty() {
+                        app.composer_text.clear();
+                        app.drafts.remove(&chat_id);
+                    }
+                    caption
+                };
                 match composer_action {
                     ComposerAction::SendText => self.trigger_send(),
                     ComposerAction::AttachMedia => {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Foto & Video", &["png", "jpg", "jpeg", "webp", "mp4", "gif"])
-                            .pick_file()
-                        {
-                            if let Some(ref acc_id) = active_acc {
-                                self.send_cmd(AppCommand::SendMediaFile {
-                                    account_id: acc_id.clone(),
-                                    chat_id: chat_id.clone(),
-                                    path,
-                                    kind_override: None,
-                                });
+                        if !is_read_only {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter(
+                                    "Foto & Video",
+                                    &["png", "jpg", "jpeg", "webp", "mp4", "gif"],
+                                )
+                                .pick_file()
+                            {
+                                if let Some(ref acc_id) = active_acc {
+                                    let caption = take_caption(self);
+                                    self.send_cmd(AppCommand::SendMediaFile {
+                                        account_id: acc_id.clone(),
+                                        chat_id: chat_id.clone(),
+                                        path,
+                                        kind_override: None,
+                                        caption,
+                                    });
+                                }
                             }
                         }
                     }
                     ComposerAction::AttachDocument => {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            if let Some(ref acc_id) = active_acc {
-                                self.send_cmd(AppCommand::SendMediaFile {
-                                    account_id: acc_id.clone(),
-                                    chat_id: chat_id.clone(),
-                                    path,
-                                    kind_override: Some("document".into()),
-                                });
+                        if !is_read_only {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                if let Some(ref acc_id) = active_acc {
+                                    let caption = take_caption(self);
+                                    self.send_cmd(AppCommand::SendMediaFile {
+                                        account_id: acc_id.clone(),
+                                        chat_id: chat_id.clone(),
+                                        path,
+                                        kind_override: Some("document".into()),
+                                        caption,
+                                    });
+                                }
                             }
                         }
                     }
                     ComposerAction::AttachAudio => {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Audio", &["mp3", "ogg", "wav", "m4a", "opus"])
-                            .pick_file()
-                        {
-                            if let Some(ref acc_id) = active_acc {
-                                self.send_cmd(AppCommand::SendMediaFile {
-                                    account_id: acc_id.clone(),
-                                    chat_id: chat_id.clone(),
-                                    path,
-                                    kind_override: Some("audio".into()),
-                                });
+                        if !is_read_only {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Audio", &["mp3", "ogg", "wav", "m4a", "opus"])
+                                .pick_file()
+                            {
+                                if let Some(ref acc_id) = active_acc {
+                                    let caption = take_caption(self);
+                                    self.send_cmd(AppCommand::SendMediaFile {
+                                        account_id: acc_id.clone(),
+                                        chat_id: chat_id.clone(),
+                                        path,
+                                        kind_override: Some("audio".into()),
+                                        caption,
+                                    });
+                                }
                             }
                         }
                     }
                     ComposerAction::ToggleStickerDrawer => {
-                        self.show_sticker_drawer = !self.show_sticker_drawer;
+                        if is_read_only {
+                            self.show_sticker_drawer = false;
+                        } else {
+                            self.show_sticker_drawer = !self.show_sticker_drawer;
+                        }
                         if self.show_sticker_drawer {
                             if let Some(ref acc_id) = active_acc {
                                 self.send_cmd(AppCommand::LoadStickers {
@@ -2137,9 +2258,16 @@ impl WahaDeskApp {
                     }
                     ComposerAction::ToggleEmojiPicker => {}
                     ComposerAction::InsertEmoji(em) => {
-                        self.composer_text.push_str(&em);
+                        if !is_read_only {
+                            self.composer_text.push_str(&em);
+                        }
                     }
                     ComposerAction::StartVoiceRecord => {
+                        if is_read_only {
+                            self.banner_info = Some(
+                                "Obrolan ini baca-saja; pesan suara tidak dapat dikirim.".into(),
+                            );
+                        } else {
                         let temp_dir = self.data_dir.join("tmp_vn");
                         match self.voice_recorder.start(&temp_dir) {
                             Ok(()) => {
@@ -2147,9 +2275,16 @@ impl WahaDeskApp {
                             }
                             Err(e) => self.banner_error = Some(e),
                         }
+                        }
                     }
                     ComposerAction::StopAndSendVoice => {
                         self.vn_record_started = None;
+                        if is_read_only {
+                            self.voice_recorder.cancel();
+                            self.banner_info = Some(
+                                "Obrolan ini baca-saja; pesan suara tidak dikirim.".into(),
+                            );
+                        } else {
                         match self.voice_recorder.stop_and_read() {
                             Ok((filename, bytes)) => {
                                 if let Some(ref acc_id) = active_acc {
@@ -2162,6 +2297,7 @@ impl WahaDeskApp {
                                 }
                             }
                             Err(e) => self.banner_error = Some(e),
+                        }
                         }
                     }
                     ComposerAction::CancelVoiceRecord => {

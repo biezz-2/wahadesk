@@ -25,6 +25,20 @@ pub(crate) enum AppRuntime {
     Demo(DemoStore),
 }
 
+pub(crate) struct PendingSend {
+    pub(crate) text: String,
+    pub(crate) reply_target: Option<(String, String, String)>,
+}
+
+pub(crate) const CHAT_THEME_NAMES: &[&str] = &["Dark FigCraft", "Midnight Slate", "Deep Forest"];
+
+pub(crate) fn chat_theme_idx_from_setting(value: &str) -> Option<usize> {
+    if let Ok(idx) = value.trim().parse::<usize>() {
+        return (idx < CHAT_THEME_NAMES.len()).then_some(idx);
+    }
+    CHAT_THEME_NAMES.iter().position(|name| *name == value.trim())
+}
+
 pub(crate) struct WahaDeskApp {
     pub(crate) runtime: AppRuntime,
     pub(crate) data_dir: PathBuf,
@@ -178,6 +192,17 @@ pub(crate) struct WahaDeskApp {
     pub(crate) assistant_ui: crate::ui::assistant::AssistantUiState,
     pub(crate) calls_ui: crate::ui::calls::CallsUiState,
     // F11-03: App-level Argon2id PIN lock screen
+    // Perbaikan kelompok 2: state per-chat yang tidak boleh bocor antar-chat.
+    pub(crate) pending_sends: HashMap<String, PendingSend>,
+    pub(crate) saved_reply_targets: HashMap<String, (String, String, String)>,
+    pub(crate) pending_open_chat_id: Option<String>,
+    pub(crate) group_info_inflight: HashSet<String>,
+    pub(crate) group_info_failed: HashSet<String>,
+    pub(crate) conversation_near_bottom: bool,
+    pub(crate) pending_new_message_count: usize,
+    pub(crate) awaiting_initial_messages: bool,
+    pub(crate) unread_banner_seen_chats: HashSet<String>,
+    pub(crate) focus_drawer_search: bool,
     pub(crate) app_lock_enabled: bool,
     pub(crate) app_locked: bool,
     pub(crate) app_lock_pin_input: String,
@@ -316,6 +341,16 @@ impl WahaDeskApp {
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
             assistant_ui: crate::ui::assistant::AssistantUiState::default(),
             calls_ui: crate::ui::calls::CallsUiState::default(),
+            pending_sends: HashMap::new(),
+            saved_reply_targets: HashMap::new(),
+            pending_open_chat_id: None,
+            group_info_inflight: HashSet::new(),
+            group_info_failed: HashSet::new(),
+            conversation_near_bottom: true,
+            pending_new_message_count: 0,
+            awaiting_initial_messages: false,
+            unread_banner_seen_chats: HashSet::new(),
+            focus_drawer_search: false,
             app_lock_enabled: false,
             app_locked: false,
             app_lock_pin_input: String::new(),
@@ -523,6 +558,16 @@ impl WahaDeskApp {
                 ];
                 ui_calls
             },
+            pending_sends: HashMap::new(),
+            saved_reply_targets: HashMap::new(),
+            pending_open_chat_id: None,
+            group_info_inflight: HashSet::new(),
+            group_info_failed: HashSet::new(),
+            conversation_near_bottom: true,
+            pending_new_message_count: 0,
+            awaiting_initial_messages: false,
+            unread_banner_seen_chats: HashSet::new(),
+            focus_drawer_search: false,
             app_lock_enabled: false,
             app_locked: false,
             app_lock_pin_input: String::new(),
@@ -569,19 +614,47 @@ impl WahaDeskApp {
     /// F4-17: Saves the active chat's composer text as a draft, selects `new_chat_id`,
     /// restores any draft for `new_chat_id`, and respects F4-15 focus rules.
     pub(crate) fn open_chat(&mut self, new_chat_id: String, window_focused: bool) {
+        let reopening_same = self.selected_chat_id.as_deref() == Some(new_chat_id.as_str());
         if let Some(prev_cid) = self.selected_chat_id.clone() {
             if self.composer_text.trim().is_empty() {
                 self.drafts.remove(&prev_cid);
             } else {
-                self.drafts.insert(prev_cid, self.composer_text.clone());
+                self.drafts.insert(prev_cid.clone(), self.composer_text.clone());
+            }
+            match self.reply_target.take() {
+                Some(rt) => {
+                    self.saved_reply_targets.insert(prev_cid, rt);
+                }
+                None => {
+                    self.saved_reply_targets.remove(&prev_cid);
+                }
             }
         }
         self.composer_text = self.drafts.get(&new_chat_id).cloned().unwrap_or_default();
-        self.reply_target = None;
+        self.reply_target = self.saved_reply_targets.get(&new_chat_id).cloned();
         self.selection_mode = false;
         self.selected_message_ids.clear();
         self.pin_input.clear();
         self.pin_error = None;
+        // State per-chat tidak boleh bocor ke chat berikutnya (draft tetap).
+        self.drawer_search_query.clear();
+        self.calendar.open = false;
+        self.calendar.selected_date = None;
+        self.calendar = CalendarPickerState {
+            opened_at: self.calendar.opened_at,
+            ..CalendarPickerState::default()
+        };
+        self.show_attach_menu = false;
+        self.show_emoji_picker = false;
+        self.show_sticker_drawer = false;
+        self.chat_options_open = false;
+        self.chat_options_target = None;
+        self.highlighted_message_id = None;
+        self.scroll_to_message_id = None;
+        self.pending_new_message_count = 0;
+        self.conversation_near_bottom = true;
+        self.awaiting_initial_messages = true;
+        self.group_info_failed.remove(&new_chat_id);
 
         let (initial_unread, is_locked) = self
             .chats
@@ -594,7 +667,18 @@ impl WahaDeskApp {
                 )
             })
             .unwrap_or((0, false));
-        self.chat_initial_unread = initial_unread;
+        // Banner unread hanya pada pembukaan pertama; membuka ulang chat
+        // yang sama / kembali setelah dibaca tidak menampilkannya lagi.
+        // Pesan unread baru saat chat tidak aktif menghapus tanda ini
+        // (lihat IncomingMessage).
+        if reopening_same || self.unread_banner_seen_chats.contains(&new_chat_id) {
+            self.chat_initial_unread = 0;
+        } else {
+            self.chat_initial_unread = initial_unread;
+            if initial_unread > 0 {
+                self.unread_banner_seen_chats.insert(new_chat_id.clone());
+            }
+        }
         self.selected_chat_id = Some(new_chat_id.clone());
 
         if Self::should_send_read_receipt(window_focused, initial_unread > 0, is_locked) {
@@ -609,6 +693,35 @@ impl WahaDeskApp {
                 chat_id: new_chat_id,
             });
         }
+    }
+
+    pub(crate) fn is_sending_in_chat(&self, chat_id: &str) -> bool {
+        self.pending_sends.contains_key(chat_id)
+    }
+
+    /// Baca-saja untuk chat tertentu: akun tanpa scope send, saluran
+    /// (@newsletter), atau grup pengumuman tempat pengguna bukan admin.
+    pub(crate) fn chat_is_read_only(&self, chat_id: &str) -> bool {
+        if self.current_account().map(|a| a.read_only).unwrap_or(false) {
+            return true;
+        }
+        if chat_id.ends_with("@newsletter") {
+            return true;
+        }
+        if let Some(meta) = self.group_metadata.get(chat_id) {
+            if meta.is_announcement {
+                let my_jid = self.current_account().and_then(|a| a.me_id.as_deref());
+                let am_admin = my_jid
+                    .map(|me| {
+                        meta.members
+                            .iter()
+                            .any(|m| m.jid == me && m.is_admin)
+                    })
+                    .unwrap_or(false);
+                return !am_admin;
+            }
+        }
+        false
     }
 
     pub(crate) fn set_engine_health(&mut self, new_health: EngineHealth, now_secs: f64) {
@@ -652,6 +765,28 @@ impl WahaDeskApp {
             self.labels_account_id = Some(account_id.clone());
             reload_labels_for = Some(account_id.clone());
         }
+        // Chat baru (live): tandai sebagai tujuan buka agar MessagesLoaded
+        // untuk chat itu boleh diterapkan; event latar lain tidak boleh
+        // membajak chat aktif.
+        if matches!(self.runtime, AppRuntime::Live(_)) {
+            if let AppCommand::StartNewChat { phone_or_jid, .. } = &cmd {
+                let trimmed = phone_or_jid.trim();
+                let cid = if trimmed.contains('@') {
+                    trimmed.to_string()
+                } else {
+                    let digits: String =
+                        trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if digits.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{digits}@s.whatsapp.net")
+                    }
+                };
+                if !cid.is_empty() {
+                    self.pending_open_chat_id = Some(cid);
+                }
+            }
+        }
         match &mut self.runtime {
             AppRuntime::Live(worker) => {
                 let _ = worker.cmd_tx.send(cmd);
@@ -677,9 +812,29 @@ impl WahaDeskApp {
                         self.messages.push(msg);
                         self.scroll_to_bottom_frames = 2;
                     }
-                    self.composer_text.clear();
-                    self.sending_in_flight = false;
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        self.composer_text.clear();
+                    }
+                    self.drafts.remove(&chat_id);
+                    self.pending_sends.remove(&chat_id);
+                    self.sending_in_flight = !self.pending_sends.is_empty();
                     self.ambiguous_send_warning = false;
+                }
+                AppCommand::StarMessage {
+                    chat_id,
+                    message_id,
+                    starred,
+                    ..
+                } => {
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        if let Some(m) = self
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.message_id == message_id)
+                        {
+                            m.is_starred = starred;
+                        }
+                    }
                 }
                 AppCommand::ReactMessage {
                     chat_id,
@@ -1103,6 +1258,9 @@ impl WahaDeskApp {
                     self.send_cmd(AppCommand::LoadSetting {
                         key: "keep_archived".into(),
                     });
+                    self.send_cmd(AppCommand::LoadSetting {
+                        key: "chat_theme".into(),
+                    });
                 }
                 AppEvent::ConnectionTested(res) => {
                     self.last_test_result = Some(res);
@@ -1253,11 +1411,33 @@ impl WahaDeskApp {
                     ..
                 } => {
                     if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
-                        self.selected_chat_id = Some(chat_id);
-                        self.messages = messages;
-                        self.scroll_to_bottom_frames = 4;
-                        if self.auto_download_media {
-                            self.request_missing_media(&account_id);
+                        let is_selected =
+                            self.selected_chat_id.as_deref() == Some(chat_id.as_str());
+                        let is_pending_open =
+                            self.pending_open_chat_id.as_deref() == Some(chat_id.as_str());
+                        // Event latar (backfill/kirim media chat lain) tidak
+                        // boleh membajak chat aktif.
+                        if is_selected || is_pending_open {
+                            if is_pending_open && !is_selected {
+                                self.pending_open_chat_id = None;
+                                let focused = ctx.input(|i| i.focused);
+                                self.open_chat(chat_id.clone(), focused);
+                            }
+                            let grew = messages.len() > self.messages.len();
+                            let added = messages.len().saturating_sub(self.messages.len());
+                            self.messages = messages;
+                            if self.awaiting_initial_messages {
+                                self.awaiting_initial_messages = false;
+                                self.scroll_to_bottom_frames = 4;
+                                self.pending_new_message_count = 0;
+                            } else if self.conversation_near_bottom {
+                                self.scroll_to_bottom_frames = 4;
+                            } else if grew {
+                                self.pending_new_message_count += added;
+                            }
+                            if self.auto_download_media {
+                                self.request_missing_media(&account_id);
+                            }
                         }
                     }
                 }
@@ -1274,6 +1454,9 @@ impl WahaDeskApp {
                                 && message.direction == MessageDirection::Inbound
                             {
                                 chat.unread_count += 1;
+                                // Unread baru: banner boleh tampil lagi
+                                // pada pembukaan berikutnya.
+                                self.unread_banner_seen_chats.remove(&chat_id);
                             }
                         } else {
                             self.chats.insert(
@@ -1311,7 +1494,13 @@ impl WahaDeskApp {
                                 *existing = message;
                             } else {
                                 self.messages.push(message);
-                                self.scroll_to_bottom_frames = 4;
+                                if self.conversation_near_bottom
+                                    || self.awaiting_initial_messages
+                                {
+                                    self.scroll_to_bottom_frames = 4;
+                                } else {
+                                    self.pending_new_message_count += 1;
+                                }
                             }
                             if is_media
                                 && self.auto_download_media
@@ -1430,16 +1619,44 @@ impl WahaDeskApp {
                     self.set_engine_health(next_health, now_secs);
                     self.ws_states.insert(instance_id, state);
                 }
-                AppEvent::SendResult { outcome, .. } => {
-                    self.sending_in_flight = false;
+                AppEvent::SendResult { chat_id, outcome } => {
+                    let pending = self.pending_sends.remove(&chat_id);
+                    self.sending_in_flight = !self.pending_sends.is_empty();
+                    let is_selected =
+                        self.selected_chat_id.as_deref() == Some(chat_id.as_str());
                     match outcome {
                         Ok(SendOutcome::Sent { .. }) => {
-                            self.composer_text.clear();
+                            // Hanya kosongkan composer/draft chat asal kirim.
+                            if let Some(sent) = &pending {
+                                if self
+                                    .drafts
+                                    .get(&chat_id)
+                                    .map(|d| d.trim() == sent.text.trim())
+                                    .unwrap_or(false)
+                                {
+                                    self.drafts.remove(&chat_id);
+                                }
+                                if is_selected && self.composer_text.trim() == sent.text.trim() {
+                                    self.composer_text.clear();
+                                }
+                            } else if is_selected {
+                                self.composer_text.clear();
+                            }
+                            self.saved_reply_targets.remove(&chat_id);
                             self.ambiguous_send_warning = false;
                             self.banner_error = None;
                         }
                         Ok(SendOutcome::AmbiguousTimeout) => {
                             self.ambiguous_send_warning = true;
+                            if let Some(sent) = pending {
+                                if let Some(rt) = sent.reply_target {
+                                    if is_selected && self.reply_target.is_none() {
+                                        self.reply_target = Some(rt);
+                                    } else {
+                                        self.saved_reply_targets.insert(chat_id, rt);
+                                    }
+                                }
+                            }
                         }
                         Ok(SendOutcome::ReadOnly403) => {
                             if let Some(acc) = self.current_account_mut() {
@@ -1449,9 +1666,29 @@ impl WahaDeskApp {
                                 "Mode baca-saja (403): API key tidak memiliki scope 'send' (FR-022)."
                                     .into(),
                             );
+                            if let Some(sent) = pending {
+                                if let Some(rt) = sent.reply_target {
+                                    if is_selected && self.reply_target.is_none() {
+                                        self.reply_target = Some(rt);
+                                    } else {
+                                        self.saved_reply_targets.insert(chat_id, rt);
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             self.banner_error = Some(e);
+                            // Teks composer/draft tidak dibuang; target balas
+                            // dipulihkan untuk chat asal.
+                            if let Some(sent) = pending {
+                                if let Some(rt) = sent.reply_target {
+                                    if is_selected && self.reply_target.is_none() {
+                                        self.reply_target = Some(rt);
+                                    } else {
+                                        self.saved_reply_targets.insert(chat_id, rt);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1497,7 +1734,31 @@ impl WahaDeskApp {
                             chat.participant_count = meta.participant_count as i64;
                         }
                     }
+                    self.group_info_inflight.remove(&meta.chat_id);
+                    self.group_info_failed.remove(&meta.chat_id);
                     self.group_metadata.insert(meta.chat_id.clone(), meta);
+                }
+                AppEvent::GroupInfoFailed { chat_id } => {
+                    self.group_info_inflight.remove(&chat_id);
+                    self.group_info_failed.insert(chat_id);
+                }
+                AppEvent::MessageAck {
+                    chat_id,
+                    message_id,
+                    ack,
+                    ..
+                } => {
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str())
+                        || chat_id.is_empty()
+                    {
+                        if let Some(m) = self
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.message_id == message_id)
+                        {
+                            m.ack = m.ack.max(ack);
+                        }
+                    }
                 }
                 AppEvent::CommunitiesLoaded(list) => {
                     self.communities = list;
@@ -1531,6 +1792,12 @@ impl WahaDeskApp {
                     } else if key == "keep_archived" {
                         if let Some(v) = value {
                             self.keep_archived = v != "0" && v != "false";
+                        }
+                    } else if key == "chat_theme" {
+                        if let Some(idx) =
+                            value.as_deref().and_then(chat_theme_idx_from_setting)
+                        {
+                            self.chat_theme_idx = idx;
                         }
                     } else if key == "app_lock_enabled" {
                         let enabled = matches!(value.as_deref(), Some("1") | Some("true"));
@@ -1609,20 +1876,34 @@ impl WahaDeskApp {
     }
 
     pub(crate) fn trigger_send(&mut self) {
-        if self.sending_in_flight || self.composer_text.trim().is_empty() {
+        let Some(chat_id) = self.selected_chat_id.clone() else {
+            return;
+        };
+        if self.is_sending_in_chat(&chat_id) || self.composer_text.trim().is_empty() {
+            return;
+        }
+        if self.chat_is_read_only(&chat_id) {
+            self.banner_info =
+                Some("Obrolan ini baca-saja; pesan tidak dapat dikirim.".into());
             return;
         }
         let Some(account_id) = self.selected_account_id.clone() else {
             return;
         };
-        let Some(chat_id) = self.selected_chat_id.clone() else {
-            return;
-        };
-        self.sending_in_flight = true;
         self.ambiguous_send_warning = false;
         let reply_to = self.reply_target.take();
         let text = self.composer_text.trim().to_string();
-        self.drafts.remove(&chat_id);
+        self.pending_sends.insert(
+            chat_id.clone(),
+            PendingSend {
+                text: text.clone(),
+                reply_target: reply_to.clone(),
+            },
+        );
+        self.sending_in_flight = true;
+        self.scroll_to_bottom_frames = 4;
+        self.conversation_near_bottom = true;
+        self.pending_new_message_count = 0;
         self.send_cmd(AppCommand::SendMessage {
             account_id,
             chat_id,
@@ -1679,6 +1960,7 @@ impl WahaDeskApp {
                     }
                 }
                 self.right_drawer = RightDrawerMode::SearchMessages;
+                self.focus_drawer_search = true;
             }
             ChatMenuAction::OpenMediaHub => {
                 self.media_hub_scope_chat_id = target_id;
@@ -1760,9 +2042,8 @@ impl WahaDeskApp {
                 self.pin_dialog.open = true;
             }
             ChatMenuAction::CycleChatTheme => {
-                const THEMES: &[&str] = &["Dark FigCraft", "Midnight Slate", "Deep Forest"];
-                self.chat_theme_idx = (self.chat_theme_idx + 1) % THEMES.len();
-                let theme_name = THEMES[self.chat_theme_idx];
+                self.chat_theme_idx = (self.chat_theme_idx + 1) % CHAT_THEME_NAMES.len();
+                let theme_name = CHAT_THEME_NAMES[self.chat_theme_idx];
                 self.send_cmd(AppCommand::SaveSetting {
                     key: "chat_theme".into(),
                     value: theme_name.into(),
@@ -1854,9 +2135,27 @@ impl WahaDeskApp {
             ChatMenuAction::CloseChat => {
                 // Hanya menutup bila sasaran memang chat yang sedang terbuka.
                 if target_id.is_some() && target_id == self.selected_chat_id {
+                    let cid = target_id.clone().unwrap_or_default();
+                    if self.composer_text.trim().is_empty() {
+                        self.drafts.remove(&cid);
+                    } else {
+                        self.drafts.insert(cid.clone(), self.composer_text.clone());
+                    }
+                    if let Some(rt) = self.reply_target.take() {
+                        self.saved_reply_targets.insert(cid, rt);
+                    }
                     self.selected_chat_id = None;
+                    self.messages.clear();
+                    self.chat_initial_unread = 0;
                     self.right_drawer = RightDrawerMode::None;
                     self.selection_mode = false;
+                    self.selected_message_ids.clear();
+                    self.show_attach_menu = false;
+                    self.show_emoji_picker = false;
+                    self.show_sticker_drawer = false;
+                    self.highlighted_message_id = None;
+                    self.scroll_to_message_id = None;
+                    self.pending_new_message_count = 0;
                 }
             }
             ChatMenuAction::RequestClearChat => {
@@ -2647,7 +2946,11 @@ impl WahaDeskApp {
         });
 
         if esc {
-            if self.pin_dialog.open {
+            if self.media_viewer.open {
+                self.media_viewer.close();
+            } else if self.calendar.open {
+                self.calendar.open = false;
+            } else if self.pin_dialog.open {
                 self.pin_dialog.open = false;
             } else if self.assistant_ui.writing_help_open {
                 self.assistant_ui.writing_help_open = false;
@@ -2685,6 +2988,7 @@ impl WahaDeskApp {
         {
             self.nav_tab = NavTab::Chats;
             self.right_drawer = RightDrawerMode::SearchMessages;
+            self.focus_drawer_search = true;
         }
 
         if ctrl_l && self.local_pin_hash.is_some() {
@@ -3020,15 +3324,28 @@ impl WahaDeskApp {
                 .as_ref()
                 .and_then(|c| self.group_metadata.get(&c.chat_id))
                 .cloned();
-            if drawer_mode == RightDrawerMode::GroupInfo {
+            if self.right_drawer != RightDrawerMode::GroupInfo {
+                // Drawer ditutup: kegagalan lama tidak menghalangi retry
+                // saat drawer dibuka ulang.
+                self.group_info_failed.clear();
+            }
+            if drawer_open && drawer_mode == RightDrawerMode::GroupInfo {
                 if let (Some(acc_id), Some(ch)) =
                     (self.selected_account_id.clone(), active_chat.as_ref())
                 {
-                    if ch.chat_id.ends_with("@g.us") && active_meta.is_none() {
-                        self.send_cmd(AppCommand::FetchGroupInfo {
-                            account_id: acc_id,
-                            group_jid: ch.chat_id.clone(),
-                        });
+                    if ch.chat_id.ends_with("@g.us")
+                        && active_meta.is_none()
+                        && !self.group_info_failed.contains(&ch.chat_id)
+                        && self.group_info_inflight.insert(ch.chat_id.clone())
+                    {
+                        if matches!(self.runtime, AppRuntime::Demo(_)) {
+                            self.group_info_inflight.remove(&ch.chat_id);
+                        } else {
+                            self.send_cmd(AppCommand::FetchGroupInfo {
+                                account_id: acc_id,
+                                group_jid: ch.chat_id.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -3049,12 +3366,14 @@ impl WahaDeskApp {
                 &mut self.group_info_ui,
                 &mut self.drawer_search_query,
                 &mut self.calendar,
+                &mut self.focus_drawer_search,
             ) {
                 crate::ui::right_drawer::RightDrawerAction::Close => {
                     self.right_drawer = RightDrawerMode::None;
                 }
                 crate::ui::right_drawer::RightDrawerAction::OpenSearch => {
                     self.right_drawer = RightDrawerMode::SearchMessages;
+                    self.focus_drawer_search = true;
                 }
                 crate::ui::right_drawer::RightDrawerAction::OpenMediaHub(tab) => {
                     if self
@@ -4549,5 +4868,76 @@ mod tests {
         assert!(app.try_unlock_app_with_pin("9042"));
         assert!(!app.app_locked);
         assert!(app.app_lock_error.is_none());
+    }
+
+    #[test]
+    fn open_chat_resets_per_chat_state_and_unread_banner_shows_once() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
+        let first = app.selected_chat_id.clone().unwrap();
+        let second = app
+            .chats
+            .iter()
+            .find(|c| c.chat_id != first && !c.is_archived)
+            .unwrap()
+            .chat_id
+            .clone();
+        if let Some(c) = app.chats.iter_mut().find(|c| c.chat_id == second) {
+            c.unread_count = 3;
+            c.is_locked = false;
+        }
+        app.composer_text = "draft pertama".into();
+        app.drawer_search_query = "cari".into();
+        app.calendar.selected_date = Some((2026, 1, 2));
+        app.show_attach_menu = true;
+        app.show_emoji_picker = true;
+        app.show_sticker_drawer = true;
+        app.chat_options_open = true;
+        app.highlighted_message_id = Some(("m".into(), 0.0));
+        app.open_chat(second.clone(), true);
+        assert_eq!(app.chat_initial_unread, 3);
+        assert!(app.drawer_search_query.is_empty());
+        assert_eq!(app.calendar.selected_date, None);
+        assert!(!app.show_attach_menu && !app.show_emoji_picker && !app.show_sticker_drawer);
+        assert!(!app.chat_options_open);
+        assert!(app.highlighted_message_id.is_none());
+        // Draft chat pertama tetap tersimpan.
+        assert_eq!(
+            app.drafts.get(&first).map(|d| d.as_str()),
+            Some("draft pertama")
+        );
+        // Kembali lagi: banner tidak tampil ulang, draft pulih.
+        app.open_chat(first.clone(), true);
+        assert_eq!(app.composer_text, "draft pertama");
+        app.open_chat(second, true);
+        assert_eq!(app.chat_initial_unread, 0);
+    }
+
+    #[test]
+    fn chat_theme_setting_parses_name_and_index() {
+        assert_eq!(chat_theme_idx_from_setting("Dark FigCraft"), Some(0));
+        assert_eq!(chat_theme_idx_from_setting("Midnight Slate"), Some(1));
+        assert_eq!(chat_theme_idx_from_setting("2"), Some(2));
+        assert_eq!(chat_theme_idx_from_setting("tidak-ada"), None);
+        assert_eq!(chat_theme_idx_from_setting("9"), None);
+    }
+
+    #[test]
+    fn read_only_covers_channel_and_announcement_non_admin() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
+        assert!(app.chat_is_read_only("123@newsletter"));
+        let gid = "123@g.us".to_string();
+        app.group_metadata.insert(
+            gid.clone(),
+            GroupMetadata {
+                chat_id: gid.clone(),
+                is_announcement: true,
+                members: Vec::new(),
+                ..Default::default()
+            },
+        );
+        assert!(app.chat_is_read_only(&gid));
+        assert!(!app.chat_is_read_only("628@s.whatsapp.net"));
     }
 }

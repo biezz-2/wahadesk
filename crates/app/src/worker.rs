@@ -92,6 +92,13 @@ pub enum AppCommand {
         chat_id: String,
         path: PathBuf,
         kind_override: Option<String>,
+        caption: String,
+    },
+    StarMessage {
+        account_id: String,
+        chat_id: String,
+        message_id: String,
+        starred: bool,
     },
     SendStickerByHash {
         account_id: String,
@@ -378,6 +385,15 @@ pub enum AppEvent {
     },
     SecurityEventsLoaded(Vec<SecurityEvent>),
     GroupInfoLoaded(GroupMetadata),
+    GroupInfoFailed {
+        chat_id: String,
+    },
+    MessageAck {
+        account_id: String,
+        chat_id: String,
+        message_id: String,
+        ack: i64,
+    },
     CommunitiesLoaded(Vec<CommunitySummary>),
     LabelsLoaded {
         labels: Vec<ChatLabel>,
@@ -416,6 +432,113 @@ impl ActiveWs {
         self.forwarder_handle.abort();
         self.listener_handle.abort();
     }
+}
+
+/// Klasifikasi media murni: `kind_override` dari menu lampiran selalu
+/// dihormati (dokumen tetap dokumen walau png, audio tetap audio walau
+/// m4a/opus, foto webp tidak jadi stiker); tanpa override, ekstensi
+/// menentukan jenis (mp4/gif = video/gif, bukan dokumen octet-stream).
+pub(crate) fn classify_media(ext: &str, kind_override: Option<&str>) -> (&'static str, &'static str) {
+    fn mime_for_ext(ext: &str) -> &'static str {
+        match ext {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "mp4" | "m4v" => "video/mp4",
+            "webm" => "video/webm",
+            "mov" => "video/quicktime",
+            "mkv" => "video/x-matroska",
+            "avi" => "video/x-msvideo",
+            "3gp" => "video/3gpp",
+            "mp3" => "audio/mpeg",
+            "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "ogg" | "opus" => "audio/ogg; codecs=opus",
+            "wav" => "audio/wav",
+            "flac" => "audio/flac",
+            "amr" => "audio/amr",
+            "pdf" => "application/pdf",
+            "txt" => "text/plain",
+            "doc" => "application/msword",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls" => "application/vnd.ms-excel",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ppt" => "application/vnd.ms-powerpoint",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "zip" => "application/zip",
+            _ => "application/octet-stream",
+        }
+    }
+    match kind_override {
+        Some("document") => ("document", mime_for_ext(ext)),
+        Some("audio") => (
+            "audio",
+            match mime_for_ext(ext) {
+                m if m.starts_with("audio/") => m,
+                _ => "audio/mpeg",
+            },
+        ),
+        Some("image") => (
+            "image",
+            match mime_for_ext(ext) {
+                m if m.starts_with("image/") => m,
+                _ => "image/jpeg",
+            },
+        ),
+        Some("video") => (
+            "video",
+            match mime_for_ext(ext) {
+                m if m.starts_with("video/") => m,
+                "image/gif" => "image/gif",
+                _ => "video/mp4",
+            },
+        ),
+        Some("gif") => ("gif", "image/gif"),
+        Some("sticker") => ("sticker", "image/webp"),
+        Some("voice") => (
+            "voice",
+            match mime_for_ext(ext) {
+                m if m.starts_with("audio/") => m,
+                _ => "audio/wav",
+            },
+        ),
+        _ => match ext {
+            "jpg" | "jpeg" | "png" | "webp" | "bmp" => ("image", mime_for_ext(ext)),
+            "gif" => ("gif", "image/gif"),
+            "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "3gp" => {
+                ("video", mime_for_ext(ext))
+            }
+            "mp3" | "m4a" | "aac" | "flac" | "amr" => ("audio", mime_for_ext(ext)),
+            "ogg" | "opus" | "wav" => ("voice", mime_for_ext(ext)),
+            _ => ("document", mime_for_ext(ext)),
+        },
+    }
+}
+
+/// Payload `message.ack` dari engine: {"id","chatId","ack"} (varian
+/// snake_case WAHA remote juga diterima).
+pub(crate) fn parse_ack_payload(
+    payload: &serde_json::Value,
+) -> Option<(String, String, i64)> {
+    let message_id = payload
+        .get("id")
+        .or_else(|| payload.get("messageId"))
+        .or_else(|| payload.get("message_id"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let chat_id = payload
+        .get("chatId")
+        .or_else(|| payload.get("chat_id"))
+        .or_else(|| payload.get("from"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let ack = payload
+        .get("ack")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+    Some((chat_id, message_id, ack))
 }
 
 pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
@@ -1199,14 +1322,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 sender_jid,
                                 emoji,
                             } => {
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error(
+                                        "Gagal kirim reaksi: akun tidak ditemukan.".into(),
+                                    ));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal kirim reaksi: client tidak tersedia ({e})."
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                {
                                     {
                                         match client
                                             .send_reaction(
@@ -1345,6 +1483,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 path,
                                 kind_override,
+                                caption,
                             } => {
                                 if let Err(e) = rate_limiter.check_and_record(&account_id) {
                                     emit(AppEvent::Error(e.to_string()));
@@ -1371,29 +1510,32 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("")
                                     .to_ascii_lowercase();
-                                let (kind, mime) = match kind_override.as_deref() {
-                                    Some("sticker") => ("sticker", "image/webp"),
-                                    Some("voice") => ("voice", "audio/wav"),
-                                    _ => match ext.as_str() {
-                                        "jpg" | "jpeg" => ("image", "image/jpeg"),
-                                        "png" => ("image", "image/png"),
-                                        "webp" => ("sticker", "image/webp"),
-                                        "ogg" => ("voice", "audio/ogg; codecs=opus"),
-                                        "mp3" => ("audio", "audio/mpeg"),
-                                        "wav" => ("voice", "audio/wav"),
-                                        "pdf" => ("document", "application/pdf"),
-                                        _ => ("document", "application/octet-stream"),
-                                    },
-                                };
+                                let (kind, mime) =
+                                    classify_media(&ext, kind_override.as_deref());
 
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error(
+                                        "Gagal kirim media: akun tidak ditemukan.".into(),
+                                    ));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal kirim media: client tidak tersedia ({e})."
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                {
                                     {
                                         match client
                                             .send_media(
@@ -1403,16 +1545,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                 &filename,
                                                 mime,
                                                 &bytes,
-                                                "",
+                                                &caption,
                                             )
                                             .await
                                         {
                                             Ok((msg_id, media_ref)) => {
-                                                let body = match kind {
-                                                    "image" => "[Foto]".to_string(),
-                                                    "sticker" => "[Stiker]".to_string(),
-                                                    "voice" | "audio" => "[Voice Note]".to_string(),
-                                                    _ => format!("[Dokumen] {filename}"),
+                                                let body = if !caption.trim().is_empty()
+                                                    && matches!(
+                                                        kind,
+                                                        "image" | "video" | "gif" | "document"
+                                                    )
+                                                {
+                                                    caption.clone()
+                                                } else {
+                                                    match kind {
+                                                        "image" => "[Foto]".to_string(),
+                                                        "video" => "[Video]".to_string(),
+                                                        "gif" => "[GIF]".to_string(),
+                                                        "sticker" => "[Stiker]".to_string(),
+                                                        "voice" | "audio" => {
+                                                            "[Voice Note]".to_string()
+                                                        }
+                                                        _ => format!("[Dokumen] {filename}"),
+                                                    }
                                                 };
                                                 let msg = Message {
                                                     account_id: acc.id.clone(),
@@ -1449,7 +1604,16 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     });
                                                 }
                                             }
-                                            Err(e) => emit(AppEvent::Error(format!("Gagal kirim media: {e}"))),
+                                            Err(e) => emit(AppEvent::Error(if caption
+                                                .trim()
+                                                .is_empty()
+                                            {
+                                                format!("Gagal kirim media: {e}")
+                                            } else {
+                                                format!(
+                                                    "Gagal kirim media: {e}. Caption Anda: {caption}"
+                                                )
+                                            })),
                                         }
                                     }
                                 }
@@ -1463,14 +1627,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     emit(AppEvent::Error(e.to_string()));
                                     continue;
                                 }
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error(
+                                        "Gagal kirim stiker: akun tidak ditemukan.".into(),
+                                    ));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal kirim stiker: client tidak tersedia ({e})."
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                {
                                     {
                                         match client.download_sticker(&sha256).await {
                                             Ok(bytes) => {
@@ -1540,14 +1719,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     emit(AppEvent::Error(e.to_string()));
                                     continue;
                                 }
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error(
+                                        "Gagal kirim voice note: akun tidak ditemukan.".into(),
+                                    ));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal kirim voice note: client tidak tersedia ({e})."
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                {
                                     {
                                         match client
                                             .send_media(
@@ -1600,6 +1794,54 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             Err(e) => emit(AppEvent::Error(format!("Gagal kirim voice note: {e}"))),
                                         }
                                     }
+                                }
+                            }
+                            AppCommand::StarMessage {
+                                account_id,
+                                chat_id,
+                                message_id,
+                                starred,
+                            } => {
+                                // Lokal dulu (optimistis, UI sudah menandai),
+                                // lalu sinkron app-state ke engine.
+                                let _ = storage
+                                    .set_message_starred(&account_id, &message_id, starred)
+                                    .await;
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error(
+                                        "Bintang tersimpan lokal; akun tidak ditemukan untuk sinkronisasi."
+                                            .into(),
+                                    ));
+                                    continue;
+                                };
+                                match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(client) => {
+                                        if let Err(e) = client
+                                            .sync_chat_state(
+                                                &acc.session_name,
+                                                &chat_id,
+                                                &ChatAppStateMutation::StarMessage {
+                                                    message_id,
+                                                    starred,
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            emit(AppEvent::StatusNotice(format!(
+                                                "Bintang tersimpan lokal; sinkronisasi gagal: {e}"
+                                            )));
+                                        }
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Bintang tersimpan lokal; client tidak tersedia ({e})."
+                                    ))),
                                 }
                             }
                             AppCommand::FetchMedia {
@@ -1849,14 +2091,25 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 account_id,
                                 group_jid,
                             } => {
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::GroupInfoFailed { chat_id: group_jid });
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(_) => {
+                                        emit(AppEvent::GroupInfoFailed { chat_id: group_jid });
+                                        continue;
+                                    }
+                                };
+                                {
                                     {
                                         match client.get_group_info(&acc.session_name, &group_jid).await {
                                             Ok(meta) => {
@@ -1872,6 +2125,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                 emit(AppEvent::GroupInfoLoaded(meta));
                                             }
                                             Err(e) => {
+                                                emit(AppEvent::GroupInfoFailed {
+                                                    chat_id: group_jid.clone(),
+                                                });
                                                 emit(AppEvent::StatusNotice(format!(
                                                     "Info grup tidak tersedia dari engine: {e}"
                                                 )));
@@ -2167,14 +2423,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 account_id,
                                 payload,
                             } => {
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error(
+                                        "Gagal publikasikan status: akun tidak ditemukan.".into(),
+                                    ));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal publikasikan status: client tidak tersedia ({e})."
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                {
                                     {
                                         match client.post_status(&acc.session_name, &payload).await {
                                             Ok(_) => {
@@ -2239,14 +2510,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         .encode(&bytes),
                                     caption,
                                 };
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error(
+                                        "Gagal publikasikan status media: akun tidak ditemukan.".into(),
+                                    ));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal publikasikan status media: client tidak tersedia ({e})."
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                {
                                     {
                                         match client.post_status(&acc.session_name, &payload).await {
                                             Ok(_) => {
@@ -2602,6 +2888,19 @@ async fn handle_waha_ws_event<F>(
                 }
             }
         }
+        "message.ack" => {
+            if let Some((chat_id, message_id, ack)) = parse_ack_payload(&env.payload) {
+                let _ = storage
+                    .update_message_ack(&account_id, &message_id, ack)
+                    .await;
+                emit(AppEvent::MessageAck {
+                    account_id,
+                    chat_id,
+                    message_id,
+                    ack,
+                });
+            }
+        }
         "session.status" => {
             if let Some(status) = env.payload.get("status").and_then(|v| v.as_str()) {
                 if let Some(mut acc) = find_account(storage, &account_id).await {
@@ -2876,6 +3175,66 @@ mod tests {
         };
         assert!(resolve_safe_media_path(&managed, false, "msg-exe", &dl).is_err());
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn classify_media_honors_override_and_extensions() {
+        // Menu Foto & Video tanpa override.
+        assert_eq!(classify_media("mp4", None), ("video", "video/mp4"));
+        assert_eq!(classify_media("gif", None), ("gif", "image/gif"));
+        assert_eq!(classify_media("webp", None), ("image", "image/webp"));
+        assert_eq!(classify_media("m4a", None), ("audio", "audio/mp4"));
+        assert_eq!(
+            classify_media("opus", None),
+            ("voice", "audio/ogg; codecs=opus")
+        );
+        // Override dokumen/audio/image/video/sticker/voice dihormati.
+        assert_eq!(
+            classify_media("png", Some("document")),
+            ("document", "image/png")
+        );
+        assert_eq!(
+            classify_media("mp4", Some("document")),
+            ("document", "video/mp4")
+        );
+        assert_eq!(classify_media("m4a", Some("audio")), ("audio", "audio/mp4"));
+        assert_eq!(
+            classify_media("opus", Some("audio")),
+            ("audio", "audio/ogg; codecs=opus")
+        );
+        assert_eq!(
+            classify_media("ogg", Some("audio")),
+            ("audio", "audio/ogg; codecs=opus")
+        );
+        assert_eq!(
+            classify_media("webp", Some("image")),
+            ("image", "image/webp")
+        );
+        assert_eq!(classify_media("mp4", Some("video")), ("video", "video/mp4"));
+        assert_eq!(
+            classify_media("png", Some("sticker")),
+            ("sticker", "image/webp")
+        );
+        assert_eq!(classify_media("wav", Some("voice")), ("voice", "audio/wav"));
+        assert_eq!(
+            classify_media("bin", None),
+            ("document", "application/octet-stream")
+        );
+    }
+
+    #[test]
+    fn parse_ack_payload_engine_and_remote_variants() {
+        let engine = serde_json::json!({"id": "m1", "chatId": "628@c.us", "ack": 3});
+        assert_eq!(
+            parse_ack_payload(&engine),
+            Some(("628@c.us".into(), "m1".into(), 3))
+        );
+        let remote = serde_json::json!({"message_id": "m2", "chat_id": "628@c.us", "ack": "2"});
+        assert_eq!(
+            parse_ack_payload(&remote),
+            Some(("628@c.us".into(), "m2".into(), 2))
+        );
+        assert_eq!(parse_ack_payload(&serde_json::json!({"ack": 2})), None);
     }
 
     #[test]

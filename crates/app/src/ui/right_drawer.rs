@@ -44,6 +44,7 @@ pub fn render_right_drawer(
     info_state: &mut GroupInfoUiState,
     drawer_search_query: &mut String,
     calendar: &mut CalendarPickerState,
+    focus_search: &mut bool,
 ) -> RightDrawerAction {
     if mode == RightDrawerMode::None {
         return RightDrawerAction::None;
@@ -87,6 +88,7 @@ pub fn render_right_drawer(
                         messages,
                         drawer_search_query,
                         calendar,
+                        focus_search,
                     );
                 }
                 RightDrawerMode::None => {}
@@ -660,6 +662,7 @@ fn render_search_messages_drawer(
     messages: &[Message],
     query: &mut String,
     calendar: &mut CalendarPickerState,
+    focus_search: &mut bool,
 ) -> RightDrawerAction {
     let mut action = RightDrawerAction::None;
     let chat_name = chat.map(|c| c.name.as_str()).unwrap_or("obrolan ini");
@@ -718,7 +721,7 @@ fn render_search_messages_drawer(
                     ui,
                     Icon::Calendar,
                     egui::Rect::from_center_size(cal_rect.center(), egui::vec2(18.0, 18.0)),
-                    if calendar.open || calendar.selected_day.is_some() {
+                    if calendar.open || calendar.selected_date.is_some() {
                         ACCENT_GREEN
                     } else {
                         ICON_MUTED
@@ -743,13 +746,18 @@ fn render_search_messages_drawer(
                         ui.horizontal(|ui| {
                             inline_icon(ui, Icon::Search, 14.0, ICON_MUTED);
                             let clear_pad = if query.is_empty() { 4.0 } else { 24.0 };
-                            ui.add(
+                            let search_resp = ui.add(
                                 egui::TextEdit::singleline(query)
+                                    .id_salt("drawer_search_input")
                                     .frame(false)
                                     .font(font_regular(13.5))
                                     .hint_text("Cari...")
                                     .desired_width((ui.available_width() - clear_pad).max(80.0)),
                             );
+                            if *focus_search {
+                                search_resp.request_focus();
+                                *focus_search = false;
+                            }
                             if !query.is_empty()
                                 && icon_button(
                                     ui,
@@ -768,7 +776,7 @@ fn render_search_messages_drawer(
                     });
             });
 
-            if let Some(day) = calendar.selected_day {
+            if let Some((sel_year, sel_month, day)) = calendar.selected_date {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     egui::Frame::new()
@@ -780,8 +788,8 @@ fn render_search_messages_drawer(
                                 format!(
                                     "Tanggal: {} {} {}",
                                     day,
-                                    month_name_id(calendar.month),
-                                    calendar.year
+                                    month_name_id(sel_month),
+                                    sel_year
                                 ),
                                 12.0,
                                 ACTIVE_PILL_TEXT,
@@ -798,7 +806,7 @@ fn render_search_messages_drawer(
                     )
                     .clicked()
                     {
-                        calendar.selected_day = None;
+                        calendar.selected_date = None;
                     }
                 });
             }
@@ -820,8 +828,8 @@ fn render_search_messages_drawer(
 
     let q = query.trim().to_lowercase();
     let target_date = calendar
-        .selected_day
-        .and_then(|d| NaiveDate::from_ymd_opt(calendar.year, calendar.month, d));
+        .selected_date
+        .and_then(|(y, m, d)| NaiveDate::from_ymd_opt(y, m, d));
 
     let matches: Vec<&Message> = messages
         .iter()
@@ -1035,7 +1043,7 @@ fn render_calendar_popover(
                                 let is_prev_month = day_offset < 0;
                                 let is_next_month = day_offset >= days_in_month;
                                 let is_curr_month = !is_prev_month && !is_next_month;
-                                let is_sel = is_curr_month && cal.selected_day == Some(date.day());
+                                let is_sel = cal.selected_date == Some((date.year(), date.month(), date.day()));
                                 let has_msg = dates_with_msgs.contains(&date);
 
                                 let (r, resp) = ui.allocate_exact_size(
@@ -1070,8 +1078,11 @@ fn render_calendar_popover(
                                     },
                                     txt_color,
                                 );
-                                if is_curr_month && resp.clicked() {
-                                    cal.selected_day = Some(date.day());
+                                if resp.clicked() {
+                                    cal.selected_date =
+                                        Some((date.year(), date.month(), date.day()));
+                                    cal.year = date.year();
+                                    cal.month = date.month();
                                     cal.open = false;
                                 }
                                 if (cell_idx + 1) % 7 == 0 {

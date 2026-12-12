@@ -93,17 +93,21 @@ pub struct CalendarPickerState {
     pub opened_at: f64,
     pub year: i32,
     pub month: u32, // 1..=12
-    pub selected_day: Option<u32>,
+    /// Tanggal terpilih penuh (tahun, bulan, hari) agar tidak bergeser
+    /// saat pengguna mengganti bulan tampilan kalender.
+    pub selected_date: Option<(i32, u32, u32)>,
 }
 
 impl Default for CalendarPickerState {
     fn default() -> Self {
+        use chrono::Datelike;
+        let today = chrono::Local::now().date_naive();
         Self {
             open: false,
             opened_at: f64::NEG_INFINITY,
-            year: 2026,
-            month: 12,
-            selected_day: None,
+            year: today.year(),
+            month: today.month(),
+            selected_date: None,
         }
     }
 }
@@ -191,7 +195,16 @@ pub fn popover_y(anchor_y: f32, popover_h: f32, screen_h: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_muted_at, popover_outside_click_closes, popover_y};
+    use super::{is_muted_at, popover_outside_click_closes, popover_y, CalendarPickerState};
+    use chrono::Datelike;
+
+    #[test]
+    fn calendar_defaults_to_current_month() {
+        let cal = CalendarPickerState::default();
+        let today = chrono::Local::now().date_naive();
+        assert_eq!((cal.year, cal.month), (today.year(), today.month()));
+        assert_eq!(cal.selected_date, None);
+    }
 
     #[test]
     fn opening_click_does_not_close_popover_same_frame() {

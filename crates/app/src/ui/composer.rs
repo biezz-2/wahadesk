@@ -86,6 +86,12 @@ pub fn render_composer_bar(
 ) -> ComposerAction {
     let mut action = ComposerAction::None;
     let ctx = ui.ctx().clone();
+    // Baca-saja: tray lampiran/emoji tidak boleh tampil sama sekali
+    // (sebelumnya tray dirender sebelum cek read-only di bawah).
+    if is_read_only {
+        *show_attach_menu = false;
+        *show_emoji_picker = false;
+    }
 
     // Esc closes any open drawer (C5-5).
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
