@@ -202,6 +202,31 @@ func (e *Engine) handleGroupInfo(w http.ResponseWriter, r *http.Request, sr *Ses
 		}
 	}
 
+	// Persist relasi grup->komunitas agar daftar chat mengenalnya tanpa
+	// harus membuka info grup lagi.
+	{
+		cj, cn := "", ""
+		if communityJID != nil {
+			cj, _ = communityJID.(string)
+		}
+		if communityName != nil {
+			cn, _ = communityName.(string)
+		}
+		isAnn := 0
+		if info.IsDefaultSubGroup {
+			isAnn = 1
+		}
+		_, _ = e.cacheDB.Exec(`
+			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, community_jid, community_name, is_announcement)
+			VALUES (?, ?, ?, 0, 0, '', ?, ?, ?)
+			ON CONFLICT(session_name, chat_id) DO UPDATE SET
+				name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+				community_jid = excluded.community_jid,
+				community_name = CASE WHEN excluded.community_name != '' THEN excluded.community_name ELSE chats.community_name END,
+				is_announcement = excluded.is_announcement
+		`, sr.name, info.JID.ToNonAD().String(), info.Name, cj, cn, isAnn)
+	}
+
 	pcount := info.ParticipantCount
 	if pcount == 0 {
 		pcount = len(members)
@@ -220,101 +245,31 @@ func (e *Engine) handleGroupInfo(w http.ResponseWriter, r *http.Request, sr *Ses
 	})
 }
 
-// handleCommunities enumerates joined WhatsApp Communities and their subgroups (F2-06).
+// handleCommunities mengembalikan pohon komunitas persisten yang
+// disegarkan live: parent, pengumuman, subgrup yang diikuti (dengan nama
+// dari GroupInfo, termasuk yang belum punya percakapan / di luar jendela
+// chat) dan subgrup yang bisa diikuti. Timeout per komunitas; kegagalan
+// sebagian tercatat di field error node komunitas itu, bukan senyap.
+// Channel (@newsletter) tidak punya relasi ke komunitas di protokol
+// whatsmeow, jadi tidak dimodelkan di sini (lihat communities.go).
 func (e *Engine) handleCommunities(w http.ResponseWriter, r *http.Request, sr *SessionRunner) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	// Deadline keseluruhan di bawah timeout klien (15 dtk); di dalamnya
+	// setiap komunitas punya timeout GetSubGroups sendiri (6 dtk, paralel).
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	groups, err := sr.client.GetJoinedGroups(ctx)
+	nodes, err := e.communitiesForSession(ctx, sr)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-
-	type commBuilder struct {
-		jid          string
-		name         string
-		desc         string
-		announcement string
-		joined       []string
-		joinable     []map[string]any
+	if nodes == nil {
+		nodes = []communityNode{}
 	}
-	comms := make(map[string]*commBuilder)
-	joinedSet := make(map[string]struct{})
-
-	for _, g := range groups {
-		gid := g.JID.ToNonAD().String()
-		joinedSet[gid] = struct{}{}
-		if g.IsParent {
-			comms[gid] = &commBuilder{
-				jid:  gid,
-				name: g.Name,
-				desc: g.Topic,
-			}
-		}
-	}
-	for _, g := range groups {
-		if !g.LinkedParentJID.IsEmpty() {
-			pjid := g.LinkedParentJID.ToNonAD().String()
-			cb, ok := comms[pjid]
-			if !ok {
-				cb = &commBuilder{jid: pjid, name: pjid}
-				comms[pjid] = cb
-			}
-			gid := g.JID.ToNonAD().String()
-			if g.IsDefaultSubGroup {
-				cb.announcement = gid
-			} else {
-				cb.joined = append(cb.joined, gid)
-			}
-		}
-	}
-
-	out := make([]map[string]any, 0, len(comms))
-	for _, cb := range comms {
-		if pjid, perr := types.ParseJID(cb.jid); perr == nil {
-			if subs, serr := sr.client.GetSubGroups(ctx, pjid); serr == nil {
-				for _, sg := range subs {
-					sgid := sg.JID.ToNonAD().String()
-					if _, already := joinedSet[sgid]; !already && !sg.IsDefaultSubGroup {
-						cb.joinable = append(cb.joinable, map[string]any{
-							"chat_id":           sgid,
-							"name":              sg.Name,
-							"description":       "",
-							"community_jid":     cb.jid,
-							"community_name":    cb.name,
-							"participant_count": 0,
-							"members":           []any{},
-							"is_announcement":   false,
-							"can_add_group":     false,
-						})
-					}
-				}
-			}
-		}
-		var ann any = nil
-		if cb.announcement != "" {
-			ann = cb.announcement
-		}
-		if cb.joined == nil {
-			cb.joined = []string{}
-		}
-		if cb.joinable == nil {
-			cb.joinable = []map[string]any{}
-		}
-		out = append(out, map[string]any{
-			"jid":                cb.jid,
-			"name":               cb.name,
-			"description":        cb.desc,
-			"announcement_jid":   ann,
-			"joined_subgroups":   cb.joined,
-			"joinable_subgroups": cb.joinable,
-		})
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, nodes)
 }
 
 // handleLeaveGroup exits a WhatsApp group (F2-06).

@@ -8,8 +8,9 @@ use thiserror::Error;
 use uuid::Uuid;
 use wahadesk_core::{
     better_display_name, display_label_for_jid, is_lid_jid, is_placeholder_name, jid_user,
-    Account, Chat, ChatLabel, ConnectionKind, MediaHubItem, MediaHubSort, MediaHubTabKind,
-    Message, MessageDirection, SecurityEvent, SyncCursor, WahaInstance,
+    Account, Chat, ChatLabel, CommunitySummary, ConnectionKind, GroupMetadata, MediaHubItem,
+    MediaHubSort, MediaHubTabKind, Message, MessageDirection, SecurityEvent, SyncCursor,
+    WahaInstance,
 };
 
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -26,7 +27,7 @@ pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Prospek", "#53BDEB"),
 ];
 
-const LATEST_MIGRATION_VERSION: i64 = 7;
+const LATEST_MIGRATION_VERSION: i64 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRecord {
@@ -374,6 +375,8 @@ impl Storage {
             muted_until: row.try_get("muted_until")?,
             is_locked: row.try_get::<i64, _>("is_locked")? != 0,
             community_jid: row.try_get("community_jid")?,
+            community_name: row.try_get("community_name")?,
+            is_announcement: row.try_get::<i64, _>("is_announcement")? != 0,
             description: row.try_get("description")?,
             participant_count: row.try_get("participant_count")?,
             phone: row.try_get("phone").unwrap_or(None),
@@ -440,8 +443,8 @@ impl Storage {
             }
         };
         sqlx::query(
-            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(account_id, chat_id) DO UPDATE SET
                name = excluded.name,
                unread_count = excluded.unread_count,
@@ -455,6 +458,8 @@ impl Storage {
                muted_until = COALESCE(excluded.muted_until, chats.muted_until),
                is_locked = MAX(chats.is_locked, excluded.is_locked),
                community_jid = COALESCE(excluded.community_jid, chats.community_jid),
+               community_name = COALESCE(excluded.community_name, chats.community_name),
+               is_announcement = MAX(chats.is_announcement, excluded.is_announcement),
                description = COALESCE(excluded.description, chats.description),
                participant_count = CASE
                  WHEN excluded.participant_count > 0 THEN excluded.participant_count
@@ -481,6 +486,8 @@ impl Storage {
         .bind(chat.participant_count)
         .bind(&chat.phone)
         .bind(&chat.lid)
+        .bind(&chat.community_name)
+        .bind(if chat.is_announcement { 1i64 } else { 0i64 })
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -638,7 +645,7 @@ impl Storage {
         chat_id: &str,
     ) -> Result<Option<Chat>, StorageError> {
         let row = sqlx::query(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement
              FROM chats WHERE account_id = ?1 AND chat_id = ?2",
         )
         .bind(account_id)
@@ -662,7 +669,7 @@ impl Storage {
         let safe_offset = offset.max(0);
 
         let rows = sqlx::query(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement
              FROM chats
              WHERE account_id = ?1
              ORDER BY is_pinned DESC, COALESCE(last_message_ts, 0) DESC, name ASC
@@ -783,6 +790,207 @@ impl Storage {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Menyimpan pohon komunitas secara transaksional dan mengaliri relasi
+    /// ke baris chats (subgrup yang diikuti + pengumuman, termasuk yang
+    /// belum punya percakapan). Subgrup joinable hanya hidup di tabel pohon,
+    /// bukan sebagai chat. Relasi basi dibersihkan karena pohon hasil fetch
+    /// adalah otoritatif.
+    pub async fn replace_communities(
+        &self,
+        account_id: &str,
+        communities: &[CommunitySummary],
+    ) -> Result<(), StorageError> {
+        let now = Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM community_subgroups WHERE account_id = ?1")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM communities WHERE account_id = ?1")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE chats SET community_jid = NULL, community_name = NULL, is_announcement = 0
+             WHERE account_id = ?1 AND community_jid IS NOT NULL",
+        )
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+        for comm in communities {
+            sqlx::query(
+                "INSERT INTO communities (account_id, community_jid, name, description, announcement_jid, announcement_name, announcement_joined, last_error, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .bind(account_id)
+            .bind(&comm.jid)
+            .bind(&comm.name)
+            .bind(&comm.description)
+            .bind(&comm.announcement_jid)
+            .bind(&comm.announcement_name)
+            .bind(if comm.announcement_joined { 1i64 } else { 0i64 })
+            .bind(&comm.error)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            // (chat_id, name, description, participant_count, is_announcement, joined)
+            let mut subs: Vec<(&str, &str, &str, i64, bool, bool)> = Vec::new();
+            if let Some(ann) = comm.announcement_jid.as_deref() {
+                subs.push((
+                    ann,
+                    comm.announcement_name.as_deref().unwrap_or(""),
+                    "",
+                    0,
+                    true,
+                    comm.announcement_joined,
+                ));
+            }
+            for d in &comm.joined_subgroup_details {
+                subs.push((
+                    &d.chat_id,
+                    &d.name,
+                    &d.description,
+                    d.participant_count as i64,
+                    false,
+                    true,
+                ));
+            }
+            // Kompatibilitas: engine lama hanya mengirim joined_subgroups (JID).
+            if comm.joined_subgroup_details.is_empty() {
+                for jid in &comm.joined_subgroups {
+                    subs.push((jid, "", "", 0, false, true));
+                }
+            }
+            for j in &comm.joinable_subgroups {
+                subs.push((
+                    &j.chat_id,
+                    &j.name,
+                    &j.description,
+                    j.participant_count as i64,
+                    false,
+                    false,
+                ));
+            }
+            for (chat_id, name, desc, pcount, is_ann, joined) in subs {
+                if chat_id.is_empty() || chat_id == comm.jid {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO community_subgroups (account_id, community_jid, subgroup_jid, name, description, participant_count, is_announcement, joined)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(account_id, community_jid, subgroup_jid) DO UPDATE SET
+                       name = excluded.name, description = excluded.description,
+                       participant_count = excluded.participant_count,
+                       is_announcement = excluded.is_announcement, joined = excluded.joined",
+                )
+                .bind(account_id)
+                .bind(&comm.jid)
+                .bind(chat_id)
+                .bind(name)
+                .bind(desc)
+                .bind(pcount)
+                .bind(if is_ann { 1i64 } else { 0i64 })
+                .bind(if joined { 1i64 } else { 0i64 })
+                .execute(&mut *tx)
+                .await?;
+                if joined {
+                    let display = if name.trim().is_empty() {
+                        chat_id
+                    } else {
+                        name
+                    };
+                    sqlx::query(
+                        "INSERT INTO chats (account_id, chat_id, name, unread_count, community_jid, community_name, is_announcement)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
+                         ON CONFLICT(account_id, chat_id) DO UPDATE SET
+                           name = CASE WHEN excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+                           community_jid = excluded.community_jid,
+                           community_name = excluded.community_name,
+                           is_announcement = excluded.is_announcement",
+                    )
+                    .bind(account_id)
+                    .bind(chat_id)
+                    .bind(display)
+                    .bind(&comm.jid)
+                    .bind(if comm.name.trim().is_empty() { None } else { Some(comm.name.as_str()) })
+                    .bind(if is_ann { 1i64 } else { 0i64 })
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Pohon komunitas tersimpan, agar halaman komunitas tampil seketika dan
+    /// tetap ada walau fetch live gagal.
+    pub async fn list_communities(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<CommunitySummary>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT community_jid, name, description, announcement_jid, announcement_name, announcement_joined, last_error
+             FROM communities WHERE account_id = ?1 ORDER BY name ASC, community_jid ASC",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<CommunitySummary> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(CommunitySummary {
+                jid: row.try_get("community_jid")?,
+                name: row.try_get("name")?,
+                description: row.try_get("description")?,
+                announcement_jid: row.try_get("announcement_jid")?,
+                announcement_name: row.try_get("announcement_name")?,
+                announcement_joined: row.try_get::<i64, _>("announcement_joined")? != 0,
+                joined_subgroups: Vec::new(),
+                joined_subgroup_details: Vec::new(),
+                joinable_subgroups: Vec::new(),
+                error: row.try_get("last_error")?,
+            });
+        }
+        let sub_rows = sqlx::query(
+            "SELECT community_jid, subgroup_jid, name, description, participant_count, is_announcement, joined
+             FROM community_subgroups WHERE account_id = ?1 ORDER BY name ASC, subgroup_jid ASC",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &sub_rows {
+            let comm_jid: String = row.try_get("community_jid")?;
+            let Some(comm) = out.iter_mut().find(|c| c.jid == comm_jid) else {
+                continue;
+            };
+            let is_ann = row.try_get::<i64, _>("is_announcement")? != 0;
+            if is_ann {
+                continue;
+            }
+            let joined = row.try_get::<i64, _>("joined")? != 0;
+            let meta = GroupMetadata {
+                chat_id: row.try_get("subgroup_jid")?,
+                name: row.try_get("name")?,
+                description: row.try_get("description")?,
+                community_jid: Some(comm.jid.clone()),
+                community_name: if comm.name.trim().is_empty() {
+                    None
+                } else {
+                    Some(comm.name.clone())
+                },
+                participant_count: row.try_get::<i64, _>("participant_count")?.max(0) as usize,
+                ..Default::default()
+            };
+            if joined {
+                comm.joined_subgroups.push(meta.chat_id.clone());
+                comm.joined_subgroup_details.push(meta);
+            } else {
+                comm.joinable_subgroups.push(meta);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn clear_chat_messages(
@@ -2947,5 +3155,83 @@ mod tests {
         let msgs = storage.list_messages("acc-1", pn, 50, 0).await.unwrap();
         assert_eq!(msgs[0].sender_name.as_deref(), Some("Joko Contoh"));
         assert_eq!(msgs[0].sender_phone.as_deref(), Some("+62 812-3456-7890"));
+    }
+
+    #[tokio::test]
+    async fn community_tree_persists_and_flows_relation_to_chats() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        let comm = CommunitySummary {
+            jid: "120363000000000101@g.us".into(),
+            name: "Komunitas A".into(),
+            description: String::new(),
+            announcement_jid: Some("120363000000000102@g.us".into()),
+            announcement_name: Some("Pengumuman A".into()),
+            announcement_joined: true,
+            joined_subgroups: vec!["120363000000000103@g.us".into()],
+            joined_subgroup_details: vec![GroupMetadata {
+                chat_id: "120363000000000103@g.us".into(),
+                name: "Subgrup Tanpa Percakapan".into(),
+                community_jid: Some("120363000000000101@g.us".into()),
+                community_name: Some("Komunitas A".into()),
+                ..Default::default()
+            }],
+            joinable_subgroups: vec![GroupMetadata {
+                chat_id: "120363000000000104@g.us".into(),
+                name: "Subgrup Bisa Diikuti".into(),
+                ..Default::default()
+            }],
+            error: None,
+        };
+        storage
+            .replace_communities("acc-1", std::slice::from_ref(&comm))
+            .await
+            .unwrap();
+        let loaded = storage.list_communities("acc-1").await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].announcement_name.as_deref(), Some("Pengumuman A"));
+        assert_eq!(
+            loaded[0].joined_subgroup_details[0].name,
+            "Subgrup Tanpa Percakapan"
+        );
+        assert_eq!(loaded[0].joinable_subgroups[0].name, "Subgrup Bisa Diikuti");
+        // Relasi mengalir ke chats walau belum ada percakapan; joinable bukan chat.
+        let sub = storage
+            .get_chat("acc-1", "120363000000000103@g.us")
+            .await
+            .unwrap()
+            .expect("subgroup chat row");
+        assert_eq!(
+            sub.community_jid.as_deref(),
+            Some("120363000000000101@g.us")
+        );
+        assert_eq!(sub.community_name.as_deref(), Some("Komunitas A"));
+        let ann = storage
+            .get_chat("acc-1", "120363000000000102@g.us")
+            .await
+            .unwrap()
+            .expect("announcement chat row");
+        assert!(ann.is_announcement);
+        assert!(storage
+            .get_chat("acc-1", "120363000000000104@g.us")
+            .await
+            .unwrap()
+            .is_none());
+        // Pohon kosong otoritatif membersihkan relasi basi.
+        storage.replace_communities("acc-1", &[]).await.unwrap();
+        assert!(storage.list_communities("acc-1").await.unwrap().is_empty());
+        let sub = storage
+            .get_chat("acc-1", "120363000000000103@g.us")
+            .await
+            .unwrap()
+            .expect("chat row remains");
+        assert!(sub.community_jid.is_none());
     }
 }

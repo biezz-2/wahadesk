@@ -7,6 +7,25 @@ use crate::ui::avatar::{draw_circle_avatar, paint_squircle_avatar};
 use crate::ui::helpers::truncate_preview;
 use crate::ui::icons::{icon_button, paint_icon, Icon};
 
+/// Nama grup untuk ditampilkan: nama dari GroupInfo/detail lebih dulu, lalu
+/// nama chat bila bukan JID mentah, terakhir label generik. JID tidak pernah
+/// ditampilkan sebagai nama.
+fn display_group_name<'a>(
+    detail_name: &'a str,
+    chat: Option<&'a Chat>,
+    fallback: &'a str,
+) -> &'a str {
+    if !detail_name.trim().is_empty() && !detail_name.ends_with("@g.us") {
+        return detail_name;
+    }
+    if let Some(c) = chat {
+        if !c.name.trim().is_empty() && c.name != c.chat_id && !c.name.ends_with("@g.us") {
+            return &c.name;
+        }
+    }
+    fallback
+}
+
 pub enum CommunitiesAction {
     None,
     BackToChats,
@@ -25,6 +44,8 @@ pub enum CommunitiesAction {
 pub fn render_communities_sidebar(
     ctx: &egui::Context,
     communities: &[CommunitySummary],
+    loading: bool,
+    error: Option<&str>,
     chats: &[Chat],
     selected_community_jid: Option<&str>,
     selected_chat_id: Option<&str>,
@@ -113,9 +134,35 @@ pub fn render_communities_sidebar(
                 );
                 ui.painter().rect_filled(div, 0.0, BORDER_SUBTLE);
 
+                if communities.is_empty() && loading {
+                    ui.add_space(60.0);
+                    ui.vertical_centered(|ui| {
+                        ui.spinner();
+                        ui.add_space(10.0);
+                        ui.label(rich_medium("Memuat komunitas\u{2026}", 15.0, TEXT_PRIMARY));
+                        ui.add_space(6.0);
+                        ui.label(rich_regular(
+                            "Mengambil komunitas dan grupnya dari WhatsApp.",
+                            12.5,
+                            TEXT_SECONDARY,
+                        ));
+                    });
+                    return;
+                }
+
                 if communities.is_empty() {
                     ui.add_space(60.0);
                     ui.vertical_centered(|ui| {
+                        if let Some(err) = error {
+                            ui.label(rich_medium("Komunitas gagal dimuat", 15.0, TEXT_PRIMARY));
+                            ui.add_space(6.0);
+                            ui.label(rich_regular(err, 12.5, TEXT_SECONDARY));
+                            ui.add_space(12.0);
+                            if ui.button("Coba lagi").clicked() {
+                                action = CommunitiesAction::Refresh;
+                            }
+                            return;
+                        }
                         ui.label(rich_medium("Belum ada komunitas", 15.0, TEXT_PRIMARY));
                         ui.add_space(6.0);
                         ui.label(rich_regular(
@@ -125,6 +172,34 @@ pub fn render_communities_sidebar(
                         ));
                     });
                     return;
+                }
+
+                if let Some(err) = error {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(16, 10))
+                        .show(ui, |ui| {
+                            ui.label(rich_regular(
+                                format!("Gagal memperbarui komunitas: {err}"),
+                                12.5,
+                                TEXT_SECONDARY,
+                            ));
+                            if ui.small_button("Coba lagi").clicked() {
+                                action = CommunitiesAction::Refresh;
+                            }
+                        });
+                } else if loading {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(16, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(rich_regular(
+                                    "Memperbarui komunitas\u{2026}",
+                                    12.5,
+                                    TEXT_SECONDARY,
+                                ));
+                            });
+                        });
                 }
 
                 egui::ScrollArea::vertical()
@@ -166,7 +241,13 @@ pub fn render_communities_sidebar(
                                         let total_g = comm.joined_subgroups.len()
                                             + comm.joinable_subgroups.len();
                                         ui.label(rich_regular(
-                                            format!("{total_g} grup"),
+                                            if comm.error.is_some() {
+                                                format!(
+                                                    "{total_g} grup \u{00b7} sebagian gagal dimuat"
+                                                )
+                                            } else {
+                                                format!("{total_g} grup")
+                                            },
                                             12.5,
                                             TEXT_SECONDARY,
                                         ));
@@ -291,6 +372,17 @@ fn render_community_detail(
                 });
             });
 
+            if let Some(err) = &comm.error {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(18, 10))
+                    .show(ui, |ui| {
+                        ui.label(rich_regular(err.as_str(), 12.5, TEXT_SECONDARY));
+                        if ui.small_button("Coba lagi").clicked() {
+                            action = CommunitiesAction::Refresh;
+                        }
+                    });
+            }
+
             // 82px Pengumuman row (44x44 #103529 squircle, Icon::Megaphone, unread badge)
             if let Some(ref ann_jid) = comm.announcement_jid {
                 let ann_chat = chats.iter().find(|c| &c.chat_id == ann_jid);
@@ -325,7 +417,16 @@ fn render_community_detail(
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(rich_semibold("Pengumuman", 15.0, TEXT_PRIMARY));
+                                let ann_title = display_group_name(
+                                    comm.announcement_name.as_deref().unwrap_or(""),
+                                    ann_chat,
+                                    "Pengumuman",
+                                );
+                                ui.label(rich_semibold(
+                                    truncate_preview(ann_title, 24),
+                                    15.0,
+                                    TEXT_PRIMARY,
+                                ));
                                 if ann_unread > 0 {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -402,12 +503,25 @@ fn render_community_detail(
                 });
             }
 
-            // 395x72 Joined Subgroups
-            for sub_jid in &comm.joined_subgroups {
+            // 395x72 Joined Subgroups. Nama dari detail GroupInfo agar
+            // subgrup di luar jendela chat / belum punya percakapan tetap
+            // tampil bernama, bukan JID mentah.
+            let joined_rows: Vec<(String, String)> =
+                if !comm.joined_subgroup_details.is_empty() {
+                    comm.joined_subgroup_details
+                        .iter()
+                        .map(|d| (d.chat_id.clone(), d.name.clone()))
+                        .collect()
+                } else {
+                    comm.joined_subgroups
+                        .iter()
+                        .map(|j| (j.clone(), String::new()))
+                        .collect()
+                };
+            for (sub_jid_owned, detail_name) in &joined_rows {
+                let sub_jid = sub_jid_owned;
                 let sub_chat = chats.iter().find(|c| &c.chat_id == sub_jid);
-                let sub_name = sub_chat
-                    .map(|c| c.name.as_str())
-                    .unwrap_or(sub_jid.as_str());
+                let sub_name = display_group_name(detail_name, sub_chat, "Grup komunitas");
                 let sub_prev = sub_chat
                     .and_then(|c| c.last_message_preview.as_deref())
                     .unwrap_or("Ketuk untuk membuka obrolan grup");
@@ -500,21 +614,29 @@ fn render_community_detail(
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
+                            let joinable_name =
+                                display_group_name(&g.name, None, "Grup komunitas");
                             draw_circle_avatar(
                                 ui,
                                 42.0,
-                                &g.name,
+                                joinable_name,
                                 avatar_textures.get(&g.chat_id),
                                 None,
                             );
                             ui.vertical(|ui| {
                                 ui.label(rich_medium(
-                                    truncate_preview(&g.name, 20),
+                                    truncate_preview(joinable_name, 20),
                                     14.5,
                                     TEXT_PRIMARY,
                                 ));
                                 ui.label(rich_regular(
-                                    format!("{} anggota", g.participant_count),
+                                    if g.participant_count > 0 {
+                                        format!("{} anggota", g.participant_count)
+                                    } else if !g.description.trim().is_empty() {
+                                        truncate_preview(&g.description, 36)
+                                    } else {
+                                        "Grup komunitas".to_string()
+                                    },
                                     12.0,
                                     TEXT_SECONDARY,
                                 ));

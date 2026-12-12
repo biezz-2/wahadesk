@@ -171,6 +171,8 @@ pub(crate) struct WahaDeskApp {
     pub(crate) group_metadata: HashMap<String, GroupMetadata>,
     pub(crate) group_info_ui: crate::ui::right_drawer::GroupInfoUiState,
     pub(crate) communities: Vec<CommunitySummary>,
+    pub(crate) communities_loading: bool,
+    pub(crate) communities_error: Option<String>,
     pub(crate) selected_community_jid: Option<String>,
     pub(crate) keep_archived: bool,
     pub(crate) labels: Vec<ChatLabel>,
@@ -325,6 +327,8 @@ impl WahaDeskApp {
             group_metadata: HashMap::new(),
             group_info_ui: crate::ui::right_drawer::GroupInfoUiState::default(),
             communities: Vec::new(),
+            communities_loading: false,
+            communities_error: None,
             selected_community_jid: None,
             keep_archived: true,
             labels: Vec::new(),
@@ -498,6 +502,8 @@ impl WahaDeskApp {
                 None
             },
             communities: snap.communities,
+            communities_loading: false,
+            communities_error: None,
             keep_archived: true,
             labels: crate::ui::DEFAULT_LABELS
                 .iter()
@@ -1813,7 +1819,70 @@ impl WahaDeskApp {
                     }
                 }
                 AppEvent::CommunitiesLoaded(list) => {
+                    self.communities_loading = false;
+                    self.communities_error = None;
+                    // Aliri relasi ke daftar chat: subgrup/pengumuman yang
+                    // belum punya percakapan atau di luar jendela chat tetap
+                    // teridentifikasi sebagai anggota komunitasnya, dengan
+                    // nama dari GroupInfo (bukan JID mentah).
+                    for comm in &list {
+                        let mut members: Vec<(String, String, bool)> = Vec::new();
+                        if let Some(ann) = &comm.announcement_jid {
+                            if comm.announcement_joined {
+                                members.push((
+                                    ann.clone(),
+                                    comm.announcement_name.clone().unwrap_or_default(),
+                                    true,
+                                ));
+                            }
+                        }
+                        for d in &comm.joined_subgroup_details {
+                            members.push((d.chat_id.clone(), d.name.clone(), false));
+                        }
+                        if comm.joined_subgroup_details.is_empty() {
+                            for jid in &comm.joined_subgroups {
+                                members.push((jid.clone(), String::new(), false));
+                            }
+                        }
+                        for (chat_id, name, is_ann) in members {
+                            if let Some(chat) =
+                                self.chats.iter_mut().find(|c| c.chat_id == chat_id)
+                            {
+                                chat.community_jid = Some(comm.jid.clone());
+                                if !comm.name.trim().is_empty() {
+                                    chat.community_name = Some(comm.name.clone());
+                                }
+                                chat.is_announcement = is_ann;
+                                if !name.trim().is_empty()
+                                    && (chat.name.trim().is_empty() || chat.name == chat.chat_id)
+                                {
+                                    chat.name = name;
+                                }
+                            } else if !name.trim().is_empty() {
+                                self.chats.push(Chat {
+                                    account_id: self
+                                        .selected_account_id
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    chat_id,
+                                    name,
+                                    community_jid: Some(comm.jid.clone()),
+                                    community_name: if comm.name.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(comm.name.clone())
+                                    },
+                                    is_announcement: is_ann,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
                     self.communities = list;
+                }
+                AppEvent::CommunitiesFailed { error } => {
+                    self.communities_loading = false;
+                    self.communities_error = Some(error);
                 }
                 AppEvent::LabelsLoaded {
                     labels,
@@ -2983,6 +3052,8 @@ impl WahaDeskApp {
             match crate::ui::communities_view::render_communities_sidebar(
                 ctx,
                 &self.communities,
+                self.communities_loading,
+                self.communities_error.as_deref(),
                 &self.chats,
                 self.selected_community_jid.as_deref(),
                 self.selected_chat_id.as_deref(),
@@ -3001,6 +3072,8 @@ impl WahaDeskApp {
                 }
                 crate::ui::communities_view::CommunitiesAction::Refresh => {
                     if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.communities_loading = true;
+                        self.communities_error = None;
                         self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
                     }
                 }
@@ -3431,6 +3504,8 @@ impl WahaDeskApp {
                     }
                 } else if tab == NavTab::Communities {
                     if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.communities_loading = true;
+                        self.communities_error = None;
                         self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
                     }
                 } else if tab == NavTab::Calls {

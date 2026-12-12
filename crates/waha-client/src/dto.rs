@@ -63,6 +63,12 @@ pub struct ChatOverviewDto {
     pub pinned: bool,
     #[serde(rename = "isChannel", default)]
     pub is_channel: bool,
+    #[serde(rename = "communityJid", default)]
+    pub community_jid: Option<String>,
+    #[serde(rename = "communityName", default)]
+    pub community_name: Option<String>,
+    #[serde(rename = "isAnnouncement", default)]
+    pub is_announcement: bool,
     #[serde(rename = "lastMessage", default)]
     pub last_message: Option<LastMessageDto>,
     /// Additive identity fields from embedded engine (issue 1).
@@ -116,6 +122,11 @@ impl ChatOverviewDto {
             None => (None, None),
         };
         let is_channel = self.is_channel || chat_id.ends_with("@newsletter");
+        let community_jid = self
+            .community_jid
+            .filter(|j| !j.trim().is_empty() && *j != chat_id);
+        let community_name = self.community_name.filter(|n| !n.trim().is_empty());
+        let is_announcement = self.is_announcement;
         Chat {
             account_id: account_id.to_string(),
             chat_id,
@@ -129,6 +140,9 @@ impl ChatOverviewDto {
             is_archived: self.archived,
             is_pinned: self.pinned,
             is_channel,
+            community_jid,
+            community_name,
+            is_announcement,
             ..Default::default()
         }
     }
@@ -415,4 +429,89 @@ pub struct StatusDto {
     pub media_path: String,
     #[serde(default)]
     pub timestamp: i64,
+}
+
+#[cfg(test)]
+mod community_relation_tests {
+    use super::*;
+    use wahadesk_core::CommunitySummary;
+
+    #[test]
+    fn overview_carries_community_relation() {
+        let dto: ChatOverviewDto = serde_json::from_value(serde_json::json!({
+            "id": "120363000000000103@g.us",
+            "name": "Subgrup Satu",
+            "unreadCount": 0,
+            "communityJid": "120363000000000101@g.us",
+            "communityName": "Komunitas A",
+            "isAnnouncement": true
+        }))
+        .unwrap();
+        let chat = dto.into_domain("acc-1");
+        assert_eq!(
+            chat.community_jid.as_deref(),
+            Some("120363000000000101@g.us")
+        );
+        assert_eq!(chat.community_name.as_deref(), Some("Komunitas A"));
+        assert!(chat.is_announcement);
+        assert!(!chat.is_channel);
+    }
+
+    #[test]
+    fn overview_without_community_fields_still_parses() {
+        let dto: ChatOverviewDto = serde_json::from_value(serde_json::json!({
+            "id": "120363000000000103@g.us",
+            "name": "Subgrup Satu"
+        }))
+        .unwrap();
+        let chat = dto.into_domain("acc-1");
+        assert!(chat.community_jid.is_none());
+        assert!(!chat.is_announcement);
+    }
+
+    #[test]
+    fn community_summary_old_shape_defaults_new_fields() {
+        let comm: CommunitySummary = serde_json::from_value(serde_json::json!({
+            "jid": "120363000000000101@g.us",
+            "name": "Komunitas A",
+            "description": "",
+            "announcement_jid": null,
+            "joined_subgroups": ["120363000000000103@g.us"],
+            "joinable_subgroups": []
+        }))
+        .unwrap();
+        assert!(comm.joined_subgroup_details.is_empty());
+        assert!(comm.error.is_none());
+        assert!(!comm.announcement_joined);
+    }
+
+    #[test]
+    fn community_summary_new_shape_carries_names_and_error() {
+        let comm: CommunitySummary = serde_json::from_value(serde_json::json!({
+            "jid": "120363000000000101@g.us",
+            "name": "Komunitas A",
+            "description": "",
+            "announcement_jid": "120363000000000102@g.us",
+            "announcement_name": "Pengumuman A",
+            "announcement_joined": true,
+            "joined_subgroups": ["120363000000000103@g.us"],
+            "joined_subgroup_details": [{
+                "chat_id": "120363000000000103@g.us",
+                "name": "Subgrup Satu",
+                "description": "",
+                "community_jid": "120363000000000101@g.us",
+                "community_name": "Komunitas A",
+                "participant_count": 12,
+                "members": [],
+                "is_announcement": false,
+                "can_add_group": false
+            }],
+            "joinable_subgroups": [],
+            "error": "Sebagian grup komunitas ini gagal dimuat: timeout"
+        }))
+        .unwrap();
+        assert_eq!(comm.announcement_name.as_deref(), Some("Pengumuman A"));
+        assert_eq!(comm.joined_subgroup_details[0].name, "Subgrup Satu");
+        assert!(comm.error.is_some());
+    }
 }

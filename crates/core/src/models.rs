@@ -76,6 +76,13 @@ pub struct Chat {
     pub is_locked: bool,
     #[serde(default)]
     pub community_jid: Option<String>,
+    /// Nama komunitas induk (dari GroupInfo parent), agar daftar chat bisa
+    /// menandai grup komunitas tanpa membuka info grup / fetch komunitas.
+    #[serde(default)]
+    pub community_name: Option<String>,
+    /// Grup pengumuman (default subgroup) sebuah komunitas.
+    #[serde(default)]
+    pub is_announcement: bool,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -203,8 +210,22 @@ pub struct CommunitySummary {
     pub name: String,
     pub description: String,
     pub announcement_jid: Option<String>,
+    /// Nama grup pengumuman dari GroupInfo (bukan JID mentah).
+    #[serde(default)]
+    pub announcement_name: Option<String>,
+    #[serde(default)]
+    pub announcement_joined: bool,
     pub joined_subgroups: Vec<String>,
+    /// Detail subgrup yang diikuti beserta namanya dari GroupInfo, termasuk
+    /// yang belum punya percakapan / di luar jendela chat. UI memakai ini,
+    /// bukan mencari nama di daftar chat.
+    #[serde(default)]
+    pub joined_subgroup_details: Vec<GroupMetadata>,
     pub joinable_subgroups: Vec<GroupMetadata>,
+    /// Error parsial per komunitas (mis. GetSubGroups timeout). Data lain
+    /// tetap ditampilkan; kegagalan tidak senyap.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
