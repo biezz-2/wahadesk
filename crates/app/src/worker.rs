@@ -238,6 +238,13 @@ pub enum AppCommand {
     ClearAssistantHistory {
         account_id: String,
     },
+    // F10 Calls commands
+    LoadCalls {
+        account_id: String,
+    },
+    SaveCallRecord {
+        record: wahadesk_storage::CallRecord,
+    },
 }
 
 impl std::fmt::Debug for AppCommand {
@@ -388,6 +395,7 @@ pub enum AppEvent {
     },
     AssistantProviderTested(String),
     AssistantAuditLoaded(Vec<wahadesk_storage::AiAuditRecord>),
+    CallsLoaded(Vec<wahadesk_storage::CallRecord>),
     StatusNotice(String),
     Error(String),
 }
@@ -2389,6 +2397,27 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 emit(AppEvent::StatusNotice(
                                     "Riwayat percakapan asisten dihapus.".into(),
                                 ));
+                            }
+                            AppCommand::LoadCalls { account_id } => {
+                                let rows = storage
+                                    .list_calls(&account_id, 100)
+                                    .await
+                                    .unwrap_or_default();
+                                emit(AppEvent::CallsLoaded(rows));
+                            }
+                            AppCommand::SaveCallRecord { record } => {
+                                let acc_id = record.account_id.clone();
+                                if let Err(e) = storage.upsert_call_record(&record).await {
+                                    emit(AppEvent::Error(format!(
+                                        "Gagal menyimpan riwayat panggilan: {e}"
+                                    )));
+                                } else {
+                                    let rows = storage
+                                        .list_calls(&acc_id, 100)
+                                        .await
+                                        .unwrap_or_default();
+                                    emit(AppEvent::CallsLoaded(rows));
+                                }
                             }
                         }
                     }

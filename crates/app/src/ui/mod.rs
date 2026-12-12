@@ -1,6 +1,7 @@
 pub mod archived_view;
 pub mod assistant;
 pub mod avatar;
+pub mod calls;
 pub mod chat_list;
 pub mod communities_view;
 pub mod composer;

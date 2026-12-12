@@ -1,0 +1,18 @@
+[package]
+name = "wahadesk-calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# §3.6 & ADR F10: isolates VoIP transport adapter behind optional Cargo feature `calls` / `voip-backend`
+# without introducing a conflicting libsqlite3-sys version into the main workspace binary.
+voip-backend = []
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+wahadesk-core = { path = "../core" }

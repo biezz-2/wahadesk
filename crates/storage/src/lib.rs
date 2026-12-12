@@ -25,7 +25,22 @@ pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Prospek", "#53BDEB"),
 ];
 
-const LATEST_MIGRATION_VERSION: i64 = 5;
+const LATEST_MIGRATION_VERSION: i64 = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallRecord {
+    pub id: String,
+    pub account_id: String,
+    pub call_id: String,
+    pub peer_jid: String,
+    pub peer_name: String,
+    pub direction: String,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub started_at: i64,
+    pub duration_s: i64,
+    pub outcome: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiProviderRecord {
@@ -1615,6 +1630,73 @@ impl Storage {
             .await?;
         Ok(())
     }
+
+    // =========================================================================
+    // F10-06: Calls History CRUD (Migration 0006)
+    // =========================================================================
+
+    pub async fn upsert_call_record(&self, rec: &CallRecord) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO calls (id, account_id, call_id, peer_jid, peer_name, direction, is_video, is_group, started_at, duration_s, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(account_id, call_id) DO UPDATE SET
+               peer_name = excluded.peer_name,
+               is_video = excluded.is_video,
+               duration_s = excluded.duration_s,
+               outcome = excluded.outcome",
+        )
+        .bind(&rec.id)
+        .bind(&rec.account_id)
+        .bind(&rec.call_id)
+        .bind(&rec.peer_jid)
+        .bind(&rec.peer_name)
+        .bind(&rec.direction)
+        .bind(if rec.is_video { 1i64 } else { 0i64 })
+        .bind(if rec.is_group { 1i64 } else { 0i64 })
+        .bind(rec.started_at)
+        .bind(rec.duration_s)
+        .bind(&rec.outcome)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_calls(
+        &self,
+        account_id: &str,
+        limit: i64,
+    ) -> Result<Vec<CallRecord>, StorageError> {
+        let capped = limit.clamp(1, MAX_PAGE_SIZE);
+        let rows = sqlx::query(
+            "SELECT id, account_id, call_id, peer_jid, peer_name, direction, is_video, is_group, started_at, duration_s, outcome
+             FROM calls
+             WHERE account_id = ?1
+             ORDER BY started_at DESC
+             LIMIT ?2",
+        )
+        .bind(account_id)
+        .bind(capped)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(CallRecord {
+                id: r.try_get("id")?,
+                account_id: r.try_get("account_id")?,
+                call_id: r.try_get("call_id")?,
+                peer_jid: r.try_get("peer_jid")?,
+                peer_name: r.try_get("peer_name")?,
+                direction: r.try_get("direction")?,
+                is_video: r.try_get::<i64, _>("is_video")? != 0,
+                is_group: r.try_get::<i64, _>("is_group")? != 0,
+                started_at: r.try_get("started_at")?,
+                duration_s: r.try_get("duration_s")?,
+                outcome: r.try_get("outcome")?,
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -2315,5 +2397,48 @@ mod tests {
         assert_eq!(s.list_ai_audit("acc-1", 20).await.unwrap().len(), 1);
         s.clear_ai_audit("acc-1").await.unwrap();
         assert!(s.list_ai_audit("acc-1", 20).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn f10_06_calls_migration_0006_crud_and_order() {
+        let s = Storage::open_in_memory().await.unwrap();
+        s.upsert_call_record(&CallRecord {
+            id: "c-1".into(),
+            account_id: "acc-1".into(),
+            call_id: "wa-call-01".into(),
+            peer_jid: "6280000000101@s.whatsapp.net".into(),
+            peer_name: "Joko Contoh".into(),
+            direction: "outgoing".into(),
+            is_video: false,
+            is_group: false,
+            started_at: 1_700_000_100,
+            duration_s: 258,
+            outcome: "completed".into(),
+        })
+        .await
+        .unwrap();
+        s.upsert_call_record(&CallRecord {
+            id: "c-2".into(),
+            account_id: "acc-1".into(),
+            call_id: "wa-call-02".into(),
+            peer_jid: "6280000000202@s.whatsapp.net".into(),
+            peer_name: "Siti Rahmawati".into(),
+            direction: "incoming".into(),
+            is_video: true,
+            is_group: false,
+            started_at: 1_700_000_500,
+            duration_s: 0,
+            outcome: "missed".into(),
+        })
+        .await
+        .unwrap();
+
+        let rows = s.list_calls("acc-1", 20).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].call_id, "wa-call-02");
+        assert!(rows[0].is_video);
+        assert_eq!(rows[0].outcome, "missed");
+        assert_eq!(rows[1].call_id, "wa-call-01");
+        assert_eq!(rows[1].duration_s, 258);
     }
 }

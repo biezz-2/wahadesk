@@ -244,19 +244,42 @@ impl WahaDeskApp {
                                     let calls_ready = self.feature_flags.calls_audio
                                         && self.engine_capabilities.supports_any_calls();
                                     if calls_ready {
+                                        if self.feature_flags.calls_video
+                                            && icon_button(
+                                                ui,
+                                                Icon::VideoCall,
+                                                18.0,
+                                                egui::vec2(34.0, 34.0),
+                                                TEXT_BRIGHT,
+                                                BG_HOVER_SUBTLE,
+                                                "Mulai panggilan video",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.start_outgoing_call(
+                                                chat_id.clone(),
+                                                chat_title.clone(),
+                                                true,
+                                                is_group,
+                                            );
+                                        }
                                         if icon_button(
                                             ui,
-                                            Icon::VideoCall,
-                                            18.0,
+                                            Icon::Phone,
+                                            17.0,
                                             egui::vec2(34.0, 34.0),
                                             TEXT_BRIGHT,
                                             BG_HOVER_SUBTLE,
-                                            "Mulai panggilan suara / video",
+                                            "Mulai panggilan suara",
                                         )
                                         .clicked()
                                         {
-                                            self.banner_info =
-                                                Some("Membuka panel panggilan...".into());
+                                            self.start_outgoing_call(
+                                                chat_id.clone(),
+                                                chat_title.clone(),
+                                                false,
+                                                is_group,
+                                            );
                                         }
                                     } else if icon_button(
                                         ui,
@@ -1104,6 +1127,20 @@ impl WahaDeskApp {
                                 row_resp.response.scroll_to_me(Some(egui::Align::Center));
                                 consume_scroll_target = true;
                             }
+                        }
+
+                        // F10-06: Inline call log rows belonging to this conversation
+                        let chat_calls: Vec<_> = self
+                            .calls_ui
+                            .history
+                            .iter()
+                            .filter(|c| c.peer_jid == chat_id)
+                            .take(3)
+                            .cloned()
+                            .collect();
+                        for call_rec in &chat_calls {
+                            ui.add_space(6.0);
+                            crate::ui::calls::history::render_conversation_call_row(ui, call_rec);
                         }
 
                         ui.add_space(12.0);

@@ -453,10 +453,65 @@ impl WahaDeskApp {
                         );
                     }
                     SettingsSection::VoiceAndAudio => {
-                        ui.heading("Voice & Audio");
+                        ui.heading("Panggilan, Suara & Perangkat (F10)");
                         ui.add_space(10.0);
-                        ui.label("Rekam Voice Note menggunakan perangkat mikrofon default Windows (MCI waveaudio).");
-                        ui.label("Pemutaran Voice Note menggunakan pemutar audio default sistem.");
+                        ui.label("Rekam Voice Note menggunakan mikrofon default Windows (MCI waveaudio).");
+                        ui.add_space(10.0);
+
+                        let is_remote = self.engine_capabilities.remote_waha;
+                        if is_remote {
+                            ui.colored_label(
+                                crate::theme::ACCENT_DANGER,
+                                "Mode WAHA Remote aktif: fitur panggilan suara dan video dinonaktifkan secara otomatis (D3/D8).",
+                            );
+                        } else {
+                            let mut changed = false;
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.feature_flags.calls_audio,
+                                    "Aktifkan Panggilan Suara 1:1 (Jalur B: whatsapp-rust VoIP, default mati)",
+                                )
+                                .changed();
+                            changed |= ui
+                                .add_enabled(
+                                    self.feature_flags.calls_audio,
+                                    egui::Checkbox::new(
+                                        &mut self.feature_flags.calls_video,
+                                        "Aktifkan Panggilan Video 1:1 (H.264 adaptif maks 720p25)",
+                                    ),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add_enabled(
+                                    self.feature_flags.calls_audio,
+                                    egui::Checkbox::new(
+                                        &mut self.feature_flags.calls_group,
+                                        "Aktifkan Panggilan Grup (eksperimental — F10-08)",
+                                    ),
+                                )
+                                .changed();
+                            if changed {
+                                if !self.feature_flags.calls_audio {
+                                    self.feature_flags.calls_video = false;
+                                    self.feature_flags.calls_group = false;
+                                }
+                                self.engine_capabilities.calls_audio_1to1 =
+                                    self.feature_flags.calls_audio;
+                                self.engine_capabilities.calls_video_1to1 =
+                                    self.feature_flags.calls_video;
+                                self.engine_capabilities.calls_group =
+                                    self.feature_flags.calls_group;
+                                self.sync_calls_policy();
+                            }
+                        }
+
+                        ui.add_space(12.0);
+                        crate::ui::calls::devices::render_device_selector(
+                            ui,
+                            &mut self.calls_ui.machine.devices,
+                            &mut self.calls_ui.machine.audio.config,
+                            &mut self.calls_ui.machine.video.config,
+                        );
                     }
                     SettingsSection::Notifications => {
                         ui.heading("Notifications");
