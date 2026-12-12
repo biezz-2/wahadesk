@@ -341,12 +341,16 @@ impl DemoStore {
         account_id: &str,
         chat_id: &str,
         text: &str,
-        reply_to: Option<(String, String, String)>,
+        reply_to: Option<crate::worker::ReplyTarget>,
     ) -> Message {
         self.next_msg_seq += 1;
         let now_ts = Local::now().timestamp();
         let (quoted_id, quoted_sender, quoted_body) = match reply_to {
-            Some((qid, qsender, qbody)) => (Some(qid), Some(qsender), Some(qbody)),
+            Some(rt) => (
+                Some(rt.message_id),
+                Some(rt.display_name),
+                Some(rt.quoted_body),
+            ),
             None => (None, None, None),
         };
         let msg = Message {

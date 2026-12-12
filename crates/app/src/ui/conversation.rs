@@ -29,7 +29,7 @@ use crate::ui::message_bubble::{
     META_ROW_H,
 };
 use crate::ui::{MediaHubTab, RightDrawerMode};
-use crate::worker::AppCommand;
+use crate::worker::{canonical_user_jid, AppCommand, ReplyTarget};
 
 /// Original procedural doodle wallpaper on the chat canvas (C2-8).
 /// Set to `false` to disable; a user-facing toggle needs a settings field
@@ -827,7 +827,13 @@ impl WahaDeskApp {
                 let scroll_h = (ui.available_height() - composer_h - drawer_h).max(120.0);
 
                 let active_acc = self.selected_account_id.clone();
-                let mut deferred_reply: Option<(String, String, String)> = None;
+                let own_jid = self
+                    .current_account()
+                    .and_then(|a| a.me_id.as_deref())
+                    .and_then(canonical_user_jid);
+                let mut deferred_reply: Option<ReplyTarget> = None;
+                let mut deferred_open_dm: Option<(String, String)> = None;
+                let mut deferred_forward: Option<String> = None;
                 let mut deferred_banner: Option<String> = None;
                 let mut deferred_danger_file: Option<String> = None;
                 let mut deferred_jump_id: Option<String> = None;
@@ -1802,17 +1808,57 @@ impl WahaDeskApp {
                                                         }
                                                     });
                                                     ui.separator();
-                                                    if menu_row(ui, "Balas") {
-                                                        deferred_reply = Some((
-                                                            msg.message_id.clone(),
-                                                            msg.sender_jid
-                                                                .clone()
-                                                                .unwrap_or_else(|| {
-                                                                    sender_display.clone()
-                                                                }),
-                                                            text.clone(),
-                                                        ));
-                                                        ui.close_menu();
+                                                    // Sasaran balas terstruktur: participant
+                                                    // JID (bukan nama), tipe + caption asli.
+                                                    let reply_rt = ReplyTarget::from_message(
+                                                        msg,
+                                                        &chat_id,
+                                                        own_jid.as_deref(),
+                                                        &sender_display,
+                                                    );
+                                                    let copyable: Option<String> =
+                                                        if msg.is_revoked {
+                                                            None
+                                                        } else if msg.msg_type == "text" {
+                                                            Some(msg.body.clone())
+                                                        } else {
+                                                            reply_rt.as_ref().and_then(|r| {
+                                                                r.quoted_caption.clone()
+                                                            })
+                                                        };
+                                                    if let Some(rt) = reply_rt {
+                                                        if menu_row(ui, "Balas") {
+                                                            deferred_reply = Some(rt);
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                    // Di grup/saluran: kirim pesan langsung
+                                                    // ke pengirim (DM orang yang benar).
+                                                    let dm_target = if is_multi_party && !is_out {
+                                                        msg.sender_jid
+                                                            .as_deref()
+                                                            .and_then(canonical_user_jid)
+                                                            .filter(|j| {
+                                                                Some(j.as_str())
+                                                                    != own_jid.as_deref()
+                                                            })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(jid) = dm_target {
+                                                        if menu_row(ui, "Kirim pesan") {
+                                                            deferred_open_dm = Some((
+                                                                jid,
+                                                                sender_display.clone(),
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                    if let Some(fwd) = copyable.clone() {
+                                                        if menu_row(ui, "Teruskan") {
+                                                            deferred_forward = Some(fwd);
+                                                            ui.close_menu();
+                                                        }
                                                     }
                                                     if menu_row(
                                                         ui,
@@ -1845,16 +1891,26 @@ impl WahaDeskApp {
                                                             Some(msg.message_id.clone());
                                                         ui.close_menu();
                                                     }
-                                                    if menu_row(ui, "Salin") {
-                                                        ctx.copy_text(text.clone());
-                                                        deferred_banner = Some(
-                                                            "Teks pesan disalin ke clipboard."
-                                                                .into(),
-                                                        );
-                                                        ui.close_menu();
+                                                    if let Some(copy_text) = copyable {
+                                                        if menu_row(ui, "Salin") {
+                                                            ctx.copy_text(copy_text);
+                                                            deferred_banner = Some(
+                                                                "Teks pesan disalin ke clipboard."
+                                                                    .into(),
+                                                            );
+                                                            ui.close_menu();
+                                                        }
                                                     }
-                                                    if msg.msg_type != "text"
-                                                        && menu_row(ui, "Unduh / Buka Media")
+                                                    if matches!(
+                                                        msg.msg_type.as_str(),
+                                                        "image"
+                                                            | "video"
+                                                            | "gif"
+                                                            | "document"
+                                                            | "audio"
+                                                            | "voice"
+                                                            | "sticker"
+                                                    ) && menu_row(ui, "Unduh / Buka Media")
                                                     {
                                                         let fname = msg
                                                             .file_name
@@ -1964,6 +2020,21 @@ impl WahaDeskApp {
                 }
                 if let Some(rt) = deferred_reply {
                     self.reply_target = Some(rt);
+                    self.focus_composer = true;
+                }
+                if let Some((jid, name)) = deferred_open_dm {
+                    self.open_or_start_dm(&jid, &name);
+                }
+                if let Some(fwd) = deferred_forward {
+                    if self.composer_text.trim().is_empty() {
+                        self.composer_text = fwd;
+                    } else {
+                        self.composer_text.push('\n');
+                        self.composer_text.push_str(&fwd);
+                    }
+                    self.focus_composer = true;
+                    self.banner_info =
+                        Some("Pesan disiapkan di kolom ketik untuk diteruskan.".into());
                 }
                 if let Some(bi) = deferred_banner {
                     self.banner_info = Some(bi);
@@ -2177,6 +2248,7 @@ impl WahaDeskApp {
                     ui,
                     &mut self.composer_text,
                     reply_snap.as_ref(),
+                    &mut self.focus_composer,
                     sending_this_chat,
                     self.ambiguous_send_warning,
                     is_read_only,

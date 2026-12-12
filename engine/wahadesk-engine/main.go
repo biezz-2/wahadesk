@@ -548,34 +548,92 @@ type extractedMedia struct {
 	ephemeralSecs int64
 }
 
+// canonicalParticipantJID memvalidasi JID pengguna (PN/LID/hosted/bot),
+// membuang suffix device dan memetakan @c.us lama. Nama tampilan -> "".
+func canonicalParticipantJID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	at := strings.LastIndexByte(raw, '@')
+	if at <= 0 {
+		return ""
+	}
+	user := raw[:at]
+	if idx := strings.IndexByte(user, ':'); idx >= 0 {
+		user = user[:idx]
+	}
+	server := strings.ToLower(strings.TrimSpace(raw[at+1:]))
+	switch server {
+	case types.DefaultUserServer, types.LegacyUserServer, types.HiddenUserServer,
+		types.HostedServer, types.HostedLIDServer, types.BotServer,
+		types.MessengerServer, types.InteropServer:
+	default:
+		return ""
+	}
+	if user == "" {
+		return ""
+	}
+	for _, c := range user {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == '-') {
+			return ""
+		}
+	}
+	if server == types.LegacyUserServer {
+		server = types.DefaultUserServer
+	}
+	return user + "@" + server
+}
+
+// quotedPreview membentuk pratinjau tampilan dari QuotedMessage apa pun tipenya.
+func quotedPreview(qm *waE2E.Message) string {
+	if qm == nil {
+		return ""
+	}
+	switch {
+	case qm.GetConversation() != "":
+		return qm.GetConversation()
+	case qm.GetExtendedTextMessage() != nil && qm.GetExtendedTextMessage().GetText() != "":
+		return qm.GetExtendedTextMessage().GetText()
+	case qm.GetImageMessage() != nil:
+		return strings.TrimSpace("[Foto] " + qm.GetImageMessage().GetCaption())
+	case qm.GetVideoMessage() != nil:
+		label := "[Video]"
+		if qm.GetVideoMessage().GetGifPlayback() {
+			label = "[GIF]"
+		}
+		return strings.TrimSpace(label + " " + qm.GetVideoMessage().GetCaption())
+	case qm.GetStickerMessage() != nil:
+		return "[Stiker]"
+	case qm.GetDocumentMessage() != nil:
+		return strings.TrimSpace("[Dokumen] " + qm.GetDocumentMessage().GetFileName())
+	case qm.GetAudioMessage() != nil:
+		if qm.GetAudioMessage().GetPTT() {
+			return "[Voice Note]"
+		}
+		return "[Audio]"
+	case qm.GetLocationMessage() != nil:
+		loc := qm.GetLocationMessage()
+		name := loc.GetName()
+		if name == "" {
+			name = loc.GetAddress()
+		}
+		return strings.TrimSpace("[Lokasi] " + name)
+	case qm.GetContactMessage() != nil:
+		return strings.TrimSpace("[Kontak] " + qm.GetContactMessage().GetDisplayName())
+	default:
+		return ""
+	}
+}
+
+// extractContextQuote mengembalikan (stanzaID, participantJID, pratinjau).
+// Participant adalah JID utuh (termasuk @lid), bukan "+nomor"/nama; konversi
+// ke tampilan terjadi di saveMessage lewat quotedSenderDisplay.
 func extractContextQuote(ci *waE2E.ContextInfo) (string, string, string) {
 	if ci == nil {
 		return "", "", ""
 	}
-	qid := ci.GetStanzaID()
-	qpart := ci.GetParticipant()
-	if idx := strings.IndexByte(qpart, '@'); idx > 0 {
-		qpart = "+" + qpart[:idx]
-	}
-	var qbody string
-	if qm := ci.GetQuotedMessage(); qm != nil {
-		if t := qm.GetConversation(); t != "" {
-			qbody = t
-		} else if ext := qm.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
-			qbody = ext.GetText()
-		} else if img := qm.GetImageMessage(); img != nil {
-			qbody = "[Foto] " + img.GetCaption()
-		} else if vid := qm.GetVideoMessage(); vid != nil {
-			qbody = "[Video] " + vid.GetCaption()
-		} else if qm.GetStickerMessage() != nil {
-			qbody = "[Stiker]"
-		} else if doc := qm.GetDocumentMessage(); doc != nil {
-			qbody = "[Dokumen] " + doc.GetFileName()
-		} else if qm.GetAudioMessage() != nil {
-			qbody = "[Voice Note]"
-		}
-	}
-	return qid, qpart, strings.TrimSpace(qbody)
+	return ci.GetStanzaID(),
+		canonicalParticipantJID(ci.GetParticipant()),
+		quotedPreview(ci.GetQuotedMessage())
 }
 
 func formatPhoneFromJID(jid string) string {
@@ -640,11 +698,15 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 	}
 	if stk := m.GetStickerMessage(); stk != nil {
 		b, _ := proto.Marshal(stk)
+		qid, qs, qb := extractContextQuote(stk.GetContextInfo())
 		return extractedMedia{
-			msgType:  "sticker",
-			body:     "[Stiker]",
-			mime:     stk.GetMimetype(),
-			protoB64: base64.StdEncoding.EncodeToString(b),
+			msgType:      "sticker",
+			body:         "[Stiker]",
+			mime:         stk.GetMimetype(),
+			protoB64:     base64.StdEncoding.EncodeToString(b),
+			quotedID:     qid,
+			quotedSender: qs,
+			quotedBody:   qb,
 		}
 	}
 	if vid := m.GetVideoMessage(); vid != nil {
@@ -663,6 +725,7 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 		if len(vid.GetJPEGThumbnail()) > 0 {
 			thumb = base64.StdEncoding.EncodeToString(vid.GetJPEGThumbnail())
 		}
+		qid, qs, qb := extractContextQuote(vid.GetContextInfo())
 		return extractedMedia{
 			msgType:       kind,
 			body:          body,
@@ -671,6 +734,9 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			durationS:     int64(vid.GetSeconds()),
 			protoB64:      base64.StdEncoding.EncodeToString(b),
 			thumbB64:      thumb,
+			quotedID:      qid,
+			quotedSender:  qs,
+			quotedBody:    qb,
 			ephemeralSecs: ephemSecs,
 		}
 	}
@@ -684,6 +750,7 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 		if cap := doc.GetCaption(); cap != "" {
 			body = fname + " — " + cap
 		}
+		qid, qs, qb := extractContextQuote(doc.GetContextInfo())
 		return extractedMedia{
 			msgType:       "document",
 			body:          body,
@@ -691,6 +758,9 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			filename:      fname,
 			fileSize:      int64(doc.GetFileLength()),
 			protoB64:      base64.StdEncoding.EncodeToString(b),
+			quotedID:      qid,
+			quotedSender:  qs,
+			quotedBody:    qb,
 			ephemeralSecs: ephemSecs,
 		}
 	}
@@ -700,6 +770,7 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 		if !aud.GetPTT() {
 			body = "[Audio]"
 		}
+		qid, qs, qb := extractContextQuote(aud.GetContextInfo())
 		return extractedMedia{
 			msgType:       "audio",
 			body:          body,
@@ -707,7 +778,46 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			fileSize:      int64(aud.GetFileLength()),
 			durationS:     int64(aud.GetSeconds()),
 			protoB64:      base64.StdEncoding.EncodeToString(b),
+			quotedID:      qid,
+			quotedSender:  qs,
+			quotedBody:    qb,
 			ephemeralSecs: ephemSecs,
+		}
+	}
+	if loc := m.GetLocationMessage(); loc != nil {
+		b, _ := proto.Marshal(loc)
+		name := loc.GetName()
+		if name == "" {
+			name = loc.GetAddress()
+		}
+		body := "[Lokasi]"
+		if name != "" {
+			body = "[Lokasi] " + name
+		}
+		qid, qs, qb := extractContextQuote(loc.GetContextInfo())
+		return extractedMedia{
+			msgType:      "location",
+			body:         body,
+			protoB64:     base64.StdEncoding.EncodeToString(b),
+			quotedID:     qid,
+			quotedSender: qs,
+			quotedBody:   qb,
+		}
+	}
+	if contact := m.GetContactMessage(); contact != nil {
+		b, _ := proto.Marshal(contact)
+		body := "[Kontak]"
+		if dn := contact.GetDisplayName(); dn != "" {
+			body = "[Kontak] " + dn
+		}
+		qid, qs, qb := extractContextQuote(contact.GetContextInfo())
+		return extractedMedia{
+			msgType:      "contact",
+			body:         body,
+			protoB64:     base64.StdEncoding.EncodeToString(b),
+			quotedID:     qid,
+			quotedSender: qs,
+			quotedBody:   qb,
 		}
 	}
 	return extractedMedia{}
@@ -898,6 +1008,32 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 	}
 }
 
+// quotedSenderDisplay mengubah participant JID kutipan menjadi label tampilan
+// untuk kolom quoted_sender (UI menampilkannya sebagai nama). Nilai yang
+// sudah berupa nama tampilan diteruskan apa adanya. Untuk LID, digit LID
+// tidak pernah ditampilkan sebagai nomor telepon.
+func (e *Engine) quotedSenderDisplay(sessionName, participantOrDisplay string) string {
+	jid := canonicalParticipantJID(participantOrDisplay)
+	if jid == "" {
+		return strings.TrimSpace(participantOrDisplay)
+	}
+	user := jid[:strings.IndexByte(jid, '@')]
+	server := jid[strings.IndexByte(jid, '@')+1:]
+	if sr, ok := e.getSession(sessionName); ok {
+		resolved := strings.TrimSpace(e.resolveChatName(sr, jid, ""))
+		if resolved != "" && resolved != jid && !strings.Contains(resolved, "@") &&
+			resolved != "+"+user && resolved != formatPhoneFromJID(jid) &&
+			!strings.Contains(resolved, user) {
+			return resolved
+		}
+	}
+	if server == types.HiddenUserServer || server == types.HostedLIDServer ||
+		server == types.BotServer {
+		return ""
+	}
+	return formatPhoneFromJID(jid)
+}
+
 func (e *Engine) saveMessage(
 	sessionName, msgID, chatID, chatName, fromJID, toJID string,
 	fromMe bool,
@@ -923,6 +1059,7 @@ func (e *Engine) saveMessage(
 	if em.ephemeralSecs > 0 && ts > 0 {
 		expiresAt = ts + em.ephemeralSecs
 	}
+	quotedSender := e.quotedSenderDisplay(sessionName, em.quotedSender)
 	_, _ = e.cacheDB.Exec(`
 		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, media_thumb_b64, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, file_size, duration_s, expires_at, timestamp)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -939,7 +1076,7 @@ func (e *Engine) saveMessage(
 			file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE messages.file_size END,
 			duration_s = CASE WHEN excluded.duration_s > 0 THEN excluded.duration_s ELSE messages.duration_s END,
 			expires_at = CASE WHEN excluded.expires_at > 0 THEN excluded.expires_at ELSE messages.expires_at END
-	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, senderName, senderPhone, em.quotedID, em.quotedSender, em.quotedBody, em.fileSize, em.durationS, expiresAt, ts)
+	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, senderName, senderPhone, em.quotedID, quotedSender, em.quotedBody, em.fileSize, em.durationS, expiresAt, ts)
 
 	if chatID == "status@broadcast" {
 		return
@@ -1543,18 +1680,293 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+// replyQuoteRequest adalah bagian kutipan dari permintaan kirim teks.
+type replyQuoteRequest struct {
+	ID         string
+	Sender     string // participant JID (bukan nama tampilan)
+	SenderName string // nama tampilan, hanya untuk label kutipan lokal
+	Body       string // pratinjau tampilan
+	Type       string
+	Caption    string
+	FileName   string
+	MimeType   string
+	DurationS  int64
+}
+
+type cachedQuotedMessage struct {
+	msgType  string
+	body     string
+	protoB64 string
+	mime     string
+	filename string
+	fromJID  string
+	fromMe   bool
+}
+
+// lookupCachedQuoted mencari pesan asli di cache engine (proto media +
+// pengirim sebenarnya) berdasarkan stanza id.
+func (e *Engine) lookupCachedQuoted(sessionName, chatID, msgID string) *cachedQuotedMessage {
+	if e.cacheDB == nil || msgID == "" {
+		return nil
+	}
+	var c cachedQuotedMessage
+	var fromMe int
+	err := e.cacheDB.QueryRow(`
+		SELECT msg_type, body, media_proto_b64, media_mime, media_filename, from_jid, from_me
+		FROM messages
+		WHERE session_name = ? AND message_id = ? AND chat_id = ?
+	`, sessionName, msgID, chatID).Scan(
+		&c.msgType, &c.body, &c.protoB64, &c.mime, &c.filename, &c.fromJID, &fromMe)
+	if err != nil {
+		err = e.cacheDB.QueryRow(`
+			SELECT msg_type, body, media_proto_b64, media_mime, media_filename, from_jid, from_me
+			FROM messages
+			WHERE session_name = ? AND message_id = ?
+		`, sessionName, msgID).Scan(
+			&c.msgType, &c.body, &c.protoB64, &c.mime, &c.filename, &c.fromJID, &fromMe)
+		if err != nil {
+			return nil
+		}
+	}
+	c.fromMe = fromMe != 0
+	return &c
+}
+
+// quotedMessageFromProto membangun ulang QuotedMessage dari proto sub-pesan
+// yang tersimpan di cache (thumbnail/caption/media key asli ikut), tanpa
+// ContextInfo bersarang.
+func quotedMessageFromProto(msgType, protoB64 string) *waE2E.Message {
+	if protoB64 == "" {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(protoB64)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	switch msgType {
+	case "image":
+		m := &waE2E.ImageMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			return &waE2E.Message{ImageMessage: m}
+		}
+	case "video", "gif":
+		m := &waE2E.VideoMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			if msgType == "gif" {
+				m.GifPlayback = proto.Bool(true)
+			}
+			return &waE2E.Message{VideoMessage: m}
+		}
+	case "sticker":
+		m := &waE2E.StickerMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			return &waE2E.Message{StickerMessage: m}
+		}
+	case "document":
+		m := &waE2E.DocumentMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			return &waE2E.Message{DocumentMessage: m}
+		}
+	case "audio", "voice":
+		m := &waE2E.AudioMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			return &waE2E.Message{AudioMessage: m}
+		}
+	case "location":
+		m := &waE2E.LocationMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			return &waE2E.Message{LocationMessage: m}
+		}
+	case "contact":
+		m := &waE2E.ContactMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			return &waE2E.Message{ContactMessage: m}
+		}
+	}
+	return nil
+}
+
+func stripQuotePlaceholder(body string, labels ...string) string {
+	body = strings.TrimSpace(body)
+	for _, label := range labels {
+		if body == label {
+			return ""
+		}
+		if strings.HasPrefix(body, label+" ") {
+			return strings.TrimSpace(strings.TrimPrefix(body, label))
+		}
+	}
+	return body
+}
+
+// synthesizeQuotedMessage membangun QuotedMessage sesuai tipe dari data
+// permintaan bila proto asli tidak ada di cache (mis. pesan lama).
+func synthesizeQuotedMessage(req replyQuoteRequest) *waE2E.Message {
+	caption := strings.TrimSpace(req.Caption)
+	switch req.Type {
+	case "image":
+		if caption == "" {
+			caption = stripQuotePlaceholder(req.Body, "[Foto]", "[Gambar]")
+		}
+		mime := req.MimeType
+		if mime == "" {
+			mime = "image/jpeg"
+		}
+		return &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Caption:  proto.String(caption),
+			Mimetype: proto.String(mime),
+		}}
+	case "video", "gif":
+		if caption == "" {
+			caption = stripQuotePlaceholder(req.Body, "[Video]", "[GIF]")
+		}
+		mime := req.MimeType
+		if mime == "" {
+			mime = "video/mp4"
+		}
+		return &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+			Caption:     proto.String(caption),
+			Mimetype:    proto.String(mime),
+			Seconds:     proto.Uint32(uint32(max(req.DurationS, 0))),
+			GifPlayback: proto.Bool(req.Type == "gif"),
+		}}
+	case "sticker":
+		mime := req.MimeType
+		if mime == "" {
+			mime = "image/webp"
+		}
+		return &waE2E.Message{StickerMessage: &waE2E.StickerMessage{
+			Mimetype: proto.String(mime),
+		}}
+	case "document":
+		fname := strings.TrimSpace(req.FileName)
+		if fname == "" {
+			fname = stripQuotePlaceholder(req.Body, "[Dokumen]")
+		}
+		if fname == "" {
+			fname = "dokumen"
+		}
+		mime := req.MimeType
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		return &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+			FileName: proto.String(fname),
+			Title:    proto.String(fname),
+			Mimetype: proto.String(mime),
+			Caption:  proto.String(caption),
+		}}
+	case "audio", "voice":
+		mime := req.MimeType
+		if mime == "" {
+			mime = "audio/ogg; codecs=opus"
+		}
+		return &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
+			Mimetype: proto.String(mime),
+			Seconds:  proto.Uint32(uint32(max(req.DurationS, 0))),
+			PTT:      proto.Bool(req.Body != "[Audio]"),
+		}}
+	case "location":
+		name := caption
+		if name == "" {
+			name = stripQuotePlaceholder(req.Body, "[Lokasi]")
+		}
+		return &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+			Name:    proto.String(name),
+			Address: proto.String(name),
+		}}
+	case "contact":
+		name := stripQuotePlaceholder(req.Body, "[Kontak]")
+		return &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+			DisplayName: proto.String(name),
+		}}
+	default:
+		return &waE2E.Message{Conversation: proto.String(req.Body)}
+	}
+}
+
+// buildQuotedMessage memilih proto asli dari cache bila tersedia, selain itu
+// sintesis sesuai tipe. Tipe cache menang atas tipe permintaan.
+func buildQuotedMessage(req replyQuoteRequest, cached *cachedQuotedMessage) *waE2E.Message {
+	if cached != nil {
+		if qm := quotedMessageFromProto(cached.msgType, cached.protoB64); qm != nil {
+			return qm
+		}
+		if req.Type == "" {
+			req.Type = cached.msgType
+		}
+		if req.Body == "" {
+			req.Body = cached.body
+		}
+		if req.FileName == "" {
+			req.FileName = cached.filename
+		}
+		if req.MimeType == "" {
+			req.MimeType = cached.mime
+		}
+	}
+	return synthesizeQuotedMessage(req)
+}
+
+// resolveReplyParticipant menentukan Participant kutipan: JID dari klien
+// (tervalidasi), lalu pengirim asli di cache, lalu lawan DM. Nama tampilan
+// tidak pernah lolos; grup tanpa identitas -> "" (dikosongkan, bukan salah).
+func resolveReplyParticipant(reqSender string, cached *cachedQuotedMessage, chatJID types.JID, ownJID string) string {
+	if jid := canonicalParticipantJID(reqSender); jid != "" {
+		return jid
+	}
+	if cached != nil {
+		if cached.fromMe {
+			if jid := canonicalParticipantJID(ownJID); jid != "" {
+				return jid
+			}
+		} else if jid := canonicalParticipantJID(cached.fromJID); jid != "" {
+			return jid
+		}
+	}
+	return canonicalParticipantJID(chatJID.ToNonAD().String())
+}
+
+// buildReplyContextInfo merakit ContextInfo balas yang benar:
+// StanzaID + Participant (JID sesuai addressing) + QuotedMessage bertipe +
+// RemoteJID chat tujuan.
+func buildReplyContextInfo(req replyQuoteRequest, cached *cachedQuotedMessage, chatJID types.JID, ownJID string) *waE2E.ContextInfo {
+	ci := &waE2E.ContextInfo{
+		StanzaID:      proto.String(req.ID),
+		QuotedMessage: buildQuotedMessage(req, cached),
+		RemoteJID:     proto.String(chatJID.ToNonAD().String()),
+	}
+	if participant := resolveReplyParticipant(req.Sender, cached, chatJID, ownJID); participant != "" {
+		ci.Participant = proto.String(participant)
+	}
+	return ci
+}
+
 func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	var req struct {
-		Session       string `json:"session"`
-		ChatID        string `json:"chatId"`
-		Text          string `json:"text"`
-		ReplyToID     string `json:"replyToId"`
-		ReplyToSender string `json:"replyToSender"`
-		ReplyToBody   string `json:"replyToBody"`
+		Session           string `json:"session"`
+		ChatID            string `json:"chatId"`
+		Text              string `json:"text"`
+		ReplyToID         string `json:"replyToId"`
+		ReplyToSender     string `json:"replyToSender"`
+		ReplyToSenderName string `json:"replyToSenderName"`
+		ReplyToBody       string `json:"replyToBody"`
+		ReplyToType       string `json:"replyToType"`
+		ReplyToCaption    string `json:"replyToCaption"`
+		ReplyToFileName   string `json:"replyToFileName"`
+		ReplyToMimeType   string `json:"replyToMimeType"`
+		ReplyToDurationS  int64  `json:"replyToDurationS"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -1573,18 +1985,31 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	chatStr := jid.ToNonAD().String()
+	ownJID := ""
+	if sr.client != nil && sr.client.Store.ID != nil {
+		ownJID = sr.client.Store.ID.ToNonAD().String()
+	}
 	var outMsg *waE2E.Message
+	var quoteReq replyQuoteRequest
+	var cached *cachedQuotedMessage
 	if req.ReplyToID != "" {
+		quoteReq = replyQuoteRequest{
+			ID:         req.ReplyToID,
+			Sender:     req.ReplyToSender,
+			SenderName: req.ReplyToSenderName,
+			Body:       req.ReplyToBody,
+			Type:       req.ReplyToType,
+			Caption:    req.ReplyToCaption,
+			FileName:   req.ReplyToFileName,
+			MimeType:   req.ReplyToMimeType,
+			DurationS:  req.ReplyToDurationS,
+		}
+		cached = e.lookupCachedQuoted(sr.name, chatStr, req.ReplyToID)
 		outMsg = &waE2E.Message{
 			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-				Text: proto.String(req.Text),
-				ContextInfo: &waE2E.ContextInfo{
-					StanzaID:    proto.String(req.ReplyToID),
-					Participant: proto.String(req.ReplyToSender),
-					QuotedMessage: &waE2E.Message{
-						Conversation: proto.String(req.ReplyToBody),
-					},
-				},
+				Text:        proto.String(req.Text),
+				ContextInfo: buildReplyContextInfo(quoteReq, cached, jid, ownJID),
 			},
 		}
 	} else {
@@ -1597,9 +2022,26 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	chatStr := jid.ToNonAD().String()
 	name := e.resolveChatName(sr, chatStr, "")
-	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{msgType: "text", body: req.Text}, resp.Timestamp.Unix(), -1, -1, -1, 0)
+	fromJID := ownJID
+	if fromJID == "" {
+		fromJID = chatStr
+	}
+	sent := extractedMedia{msgType: "text", body: req.Text}
+	if req.ReplyToID != "" {
+		// Simpan kutipan bersama pesan terkirim agar bubble sendiri tetap
+		// berkutip setelah reload (sebelumnya quote hilang di engine).
+		sent.quotedID = req.ReplyToID
+		sent.quotedSender = quoteReq.SenderName
+		if sent.quotedSender == "" {
+			sent.quotedSender = resolveReplyParticipant(quoteReq.Sender, cached, jid, ownJID)
+		}
+		sent.quotedBody = quoteReq.Body
+		if sent.quotedBody == "" {
+			sent.quotedBody = quotedPreview(buildQuotedMessage(quoteReq, cached))
+		}
+	}
+	e.saveMessage(sr.name, resp.ID, chatStr, name, fromJID, chatStr, true, sent, resp.Timestamp.Unix(), -1, -1, -1, 0)
 	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID})
 }
 

@@ -198,6 +198,23 @@ pub struct StickerDto {
     pub is_favorite: bool,
 }
 
+/// Kutipan balas terstruktur (issue 4). `participant_jid` adalah identitas
+/// protokol (JID PN/LID, bukan nama tampilan); `display_name` hanya untuk
+/// tampilan kutipan di sisi pengirim. Engine membangun QuotedMessage sesuai
+/// `quoted_type` (proto asli dari cache bila ada).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyQuote<'a> {
+    pub message_id: &'a str,
+    pub participant_jid: Option<&'a str>,
+    pub display_name: &'a str,
+    pub quoted_type: &'a str,
+    pub quoted_body: &'a str,
+    pub quoted_caption: Option<&'a str>,
+    pub file_name: Option<&'a str>,
+    pub mime_type: Option<&'a str>,
+    pub duration_s: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SendTextRequest<'a> {
     pub session: &'a str,
@@ -206,10 +223,23 @@ pub struct SendTextRequest<'a> {
     pub text: &'a str,
     #[serde(rename = "replyToId", skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<&'a str>,
+    /// Participant JID kutipan (bukan nama tampilan).
     #[serde(rename = "replyToSender", skip_serializing_if = "Option::is_none")]
     pub reply_to_sender: Option<&'a str>,
+    #[serde(rename = "replyToSenderName", skip_serializing_if = "Option::is_none")]
+    pub reply_to_sender_name: Option<&'a str>,
     #[serde(rename = "replyToBody", skip_serializing_if = "Option::is_none")]
     pub reply_to_body: Option<&'a str>,
+    #[serde(rename = "replyToType", skip_serializing_if = "Option::is_none")]
+    pub reply_to_type: Option<&'a str>,
+    #[serde(rename = "replyToCaption", skip_serializing_if = "Option::is_none")]
+    pub reply_to_caption: Option<&'a str>,
+    #[serde(rename = "replyToFileName", skip_serializing_if = "Option::is_none")]
+    pub reply_to_file_name: Option<&'a str>,
+    #[serde(rename = "replyToMimeType", skip_serializing_if = "Option::is_none")]
+    pub reply_to_mime_type: Option<&'a str>,
+    #[serde(rename = "replyToDurationS", skip_serializing_if = "Option::is_none")]
+    pub reply_to_duration_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,6 +315,32 @@ mod tests {
         assert_eq!(info.status, "WORKING");
         assert_eq!(info.engine_name.as_deref(), Some("NOWEB"));
         assert_eq!(info.me_id.as_deref(), Some("6281234567890@c.us"));
+    }
+
+    #[test]
+    fn send_text_request_serializes_structured_reply() {
+        let req = SendTextRequest {
+            session: "default",
+            chat_id: "120363000000000000@g.us",
+            text: "balasan",
+            reply_to_id: Some("STANZA1"),
+            reply_to_sender: Some("123456789012345@lid"),
+            reply_to_sender_name: Some("Nama Tampilan"),
+            reply_to_body: Some("[Foto] liburan"),
+            reply_to_type: Some("image"),
+            reply_to_caption: Some("liburan"),
+            reply_to_file_name: None,
+            reply_to_mime_type: Some("image/jpeg"),
+            reply_to_duration_s: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["replyToId"], "STANZA1");
+        // Participant adalah JID LID, nama hanya label tampilan terpisah.
+        assert_eq!(json["replyToSender"], "123456789012345@lid");
+        assert_eq!(json["replyToSenderName"], "Nama Tampilan");
+        assert_eq!(json["replyToType"], "image");
+        assert_eq!(json["replyToCaption"], "liburan");
+        assert!(json.get("replyToFileName").is_none());
     }
 }
 

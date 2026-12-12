@@ -16,6 +16,11 @@ pub enum RightDrawerAction {
     OpenMediaHub(MediaHubTab),
     OpenCommunity(String),
     JumpToMessage(String),
+    /// "Kirim pesan" ke kontak/anggota: buka (atau buat) DM orang ini.
+    OpenDirectChat { jid: String, name: String },
+    /// "Kirim pesan" pada info grup yang sedang terbuka: tutup drawer,
+    /// fokus composer grup ini.
+    FocusComposer,
 }
 
 #[derive(Default)]
@@ -198,43 +203,95 @@ fn render_group_info_drawer(
                         ui.label(rich_regular(sub, 13.0, TEXT_SECONDARY));
                         ui.add_space(16.0);
 
-                        // F5-01: 60x44 Cari pill button
-                        let (pill_r, pill_resp) =
-                            ui.allocate_exact_size(egui::vec2(64.0, 48.0), egui::Sense::click());
-                        ui.painter().rect_filled(
-                            pill_r,
-                            12.0,
-                            if pill_resp.hovered() {
-                                BG_HOVER_SUBTLE
-                            } else {
-                                BG_ELEVATED
-                            },
-                        );
-                        ui.painter().rect_stroke(
-                            pill_r,
-                            12.0,
-                            egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
-                            egui::StrokeKind::Inside,
-                        );
-                        paint_icon(
-                            ui,
-                            Icon::Search,
-                            egui::Rect::from_center_size(
-                                egui::pos2(pill_r.center().x, pill_r.top() + 16.0),
-                                egui::vec2(16.0, 16.0),
-                            ),
-                            ACCENT_GREEN,
-                        );
-                        ui.painter().text(
-                            egui::pos2(pill_r.center().x, pill_r.bottom() - 12.0),
-                            egui::Align2::CENTER_CENTER,
-                            "Cari",
-                            font_medium(11.5),
-                            TEXT_PRIMARY,
-                        );
-                        if pill_resp.clicked() {
-                            action = RightDrawerAction::OpenSearch;
-                        }
+                        // Pill aksi: Kirim pesan (kontak/grup) + Cari.
+                        let is_channel = chat_id.ends_with("@newsletter");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if !is_channel {
+                                let (msg_r, msg_resp) = ui.allocate_exact_size(
+                                    egui::vec2(96.0, 48.0),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().rect_filled(
+                                    msg_r,
+                                    12.0,
+                                    if msg_resp.hovered() {
+                                        BG_HOVER_SUBTLE
+                                    } else {
+                                        BG_ELEVATED
+                                    },
+                                );
+                                ui.painter().rect_stroke(
+                                    msg_r,
+                                    12.0,
+                                    egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                    egui::StrokeKind::Inside,
+                                );
+                                paint_icon(
+                                    ui,
+                                    Icon::Chat,
+                                    egui::Rect::from_center_size(
+                                        egui::pos2(msg_r.center().x, msg_r.top() + 16.0),
+                                        egui::vec2(16.0, 16.0),
+                                    ),
+                                    ACCENT_GREEN,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(msg_r.center().x, msg_r.bottom() - 12.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Kirim pesan",
+                                    font_medium(11.5),
+                                    TEXT_PRIMARY,
+                                );
+                                if msg_resp.on_hover_text("Kirim pesan").clicked() {
+                                    action = if is_group {
+                                        RightDrawerAction::FocusComposer
+                                    } else {
+                                        RightDrawerAction::OpenDirectChat {
+                                            jid: chat_id.to_string(),
+                                            name: title.to_string(),
+                                        }
+                                    };
+                                }
+                            }
+                            // F5-01: 60x44 Cari pill button
+                            let (pill_r, pill_resp) = ui
+                                .allocate_exact_size(egui::vec2(64.0, 48.0), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                pill_r,
+                                12.0,
+                                if pill_resp.hovered() {
+                                    BG_HOVER_SUBTLE
+                                } else {
+                                    BG_ELEVATED
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                pill_r,
+                                12.0,
+                                egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                egui::StrokeKind::Inside,
+                            );
+                            paint_icon(
+                                ui,
+                                Icon::Search,
+                                egui::Rect::from_center_size(
+                                    egui::pos2(pill_r.center().x, pill_r.top() + 16.0),
+                                    egui::vec2(16.0, 16.0),
+                                ),
+                                ACCENT_GREEN,
+                            );
+                            ui.painter().text(
+                                egui::pos2(pill_r.center().x, pill_r.bottom() - 12.0),
+                                egui::Align2::CENTER_CENTER,
+                                "Cari",
+                                font_medium(11.5),
+                                TEXT_PRIMARY,
+                            );
+                            if pill_resp.clicked() {
+                                action = RightDrawerAction::OpenSearch;
+                            }
+                        });
                     });
                 });
 
@@ -458,16 +515,27 @@ fn render_group_info_drawer(
                 if members.is_empty() {
                     let mut seen = HashSet::new();
                     for m in messages.iter().rev() {
-                        if let Some(s) = m.sender_name.as_deref().filter(|s| !s.is_empty()) {
-                            let jid = m.sender_jid.clone().unwrap_or_else(|| s.to_string());
-                            if seen.insert(jid.clone()) {
-                                members.push(wahadesk_core::GroupMember {
-                                    jid,
-                                    name: s.to_string(),
-                                    phone: m.sender_phone.clone().unwrap_or_default(),
-                                    is_admin: false,
-                                });
-                            }
+                        // Hanya pengirim dengan JID pengguna nyata; nama
+                        // tampilan tidak pernah dijadikan alamat anggota.
+                        let Some(jid) = m
+                            .sender_jid
+                            .as_deref()
+                            .and_then(crate::worker::canonical_user_jid)
+                        else {
+                            continue;
+                        };
+                        if seen.insert(jid.clone()) {
+                            members.push(wahadesk_core::GroupMember {
+                                jid,
+                                name: m
+                                    .sender_name
+                                    .clone()
+                                    .filter(|n| !n.trim().is_empty())
+                                    .or_else(|| m.sender_phone.clone())
+                                    .unwrap_or_else(|| "Anggota grup".to_string()),
+                                phone: m.sender_phone.clone().unwrap_or_default(),
+                                is_admin: false,
+                            });
                         }
                     }
                 }
@@ -578,8 +646,12 @@ fn render_group_info_drawer(
                                     ring,
                                 );
                                 ui.add_space(10.0);
+                                let can_dm = !is_me
+                                    && crate::worker::is_user_jid(&member.jid);
                                 ui.vertical(|ui| {
-                                    ui.set_width(ui.available_width());
+                                    let w = ui.available_width()
+                                        - if can_dm { 104.0 } else { 0.0 };
+                                    ui.set_width(w.max(80.0));
                                     ui.horizontal(|ui| {
                                         ui.label(rich_medium(
                                             if is_me { "Anda" } else { &member.name },
@@ -614,6 +686,35 @@ fn render_group_info_drawer(
                                     };
                                     ui.label(rich_regular(sub_txt, 12.0, TEXT_SECONDARY));
                                 });
+                                if !is_me
+                                    && crate::worker::is_user_jid(&member.jid)
+                                {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(rich_medium(
+                                                        "Kirim pesan",
+                                                        12.0,
+                                                        ACCENT_GREEN,
+                                                    ))
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Kirim pesan ke {}",
+                                                    member.name
+                                                ))
+                                                .clicked()
+                                            {
+                                                action = RightDrawerAction::OpenDirectChat {
+                                                    jid: member.jid.clone(),
+                                                    name: member.name.clone(),
+                                                };
+                                            }
+                                        },
+                                    );
+                                }
                             });
                             ui.add_space(10.0);
                         }

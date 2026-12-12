@@ -10,6 +10,8 @@ use wahadesk_core::ChatLabel;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatMenuAction {
     None,
+    /// Buka chat sasaran dan fokus composer ("Kirim pesan").
+    SendMessage,
     OpenGroupInfo,
     OpenSearch,
     OpenMediaHub,
@@ -113,7 +115,7 @@ pub fn render_chat_options_popover(
     let pop_w = 248.0 * scale;
     // Estimasi tinggi untuk flip/clamp vertikal agar menu dari baris bawah
     // daftar tidak meluber keluar layar.
-    let est_rows = 13.0
+    let est_rows = 14.0
         + if is_locked { 1.0 } else { 0.0 }
         + if assistant_enabled { 1.0 } else { 0.0 }
         + if is_group { 1.0 } else { 0.0 }
@@ -145,6 +147,23 @@ pub fn render_chat_options_popover(
                 .show(ui, |ui| {
                     ui.set_width(pop_w);
 
+                    // Aksi utama klik kanan chat: kirim pesan ke chat ini.
+                    if menu_row(
+                        ui,
+                        Icon::Chat,
+                        if is_channel {
+                            "Buka saluran"
+                        } else {
+                            "Kirim pesan"
+                        },
+                        TEXT_PRIMARY,
+                        false,
+                        alpha,
+                        scale,
+                    ) {
+                        action = ChatMenuAction::SendMessage;
+                        close_menu = true;
+                    }
                     let info_label = if is_group {
                         "Info grup"
                     } else if is_channel {
@@ -321,15 +340,18 @@ pub fn render_chat_options_popover(
                     }
 
                     // Tambah ke daftar â€º inline label assignment submenu
-                    if menu_row(
-                        ui,
-                        Icon::Tag,
-                        "Tambah ke daftar",
-                        TEXT_PRIMARY,
-                        true,
-                        alpha,
-                        scale,
-                    ) {
+                    // Tanpa label, baris ini item mati: sembunyikan.
+                    if !labels.is_empty()
+                        && menu_row(
+                            ui,
+                            Icon::Tag,
+                            "Tambah ke daftar",
+                            TEXT_PRIMARY,
+                            true,
+                            alpha,
+                            scale,
+                        )
+                    {
                         sub.labels_open = !sub.labels_open;
                         sub.mute_open = false;
                     }
