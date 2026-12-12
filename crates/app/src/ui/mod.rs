@@ -1,6 +1,8 @@
+pub mod avatar;
 pub mod chat_list;
 pub mod conversation;
 pub mod helpers;
+pub mod icons;
 pub mod login_loading;
 pub mod media_hub;
 pub mod media_viewer;

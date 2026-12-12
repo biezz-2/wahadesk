@@ -9,6 +9,7 @@ use crate::ui::helpers::{
     draw_avatar_or_photo, format_short_time_with_today, truncate_preview, BG_CHAT_SELECTED,
     BG_HEADER, BG_SIDEBAR, TEXT_MUTED,
 };
+use crate::ui::icons::{inline_icon, paint_icon, Icon};
 use crate::ui::{ChatFilter, NavTab, SettingsSection};
 use crate::worker::{AppCommand, WsConnectionState};
 
@@ -344,11 +345,13 @@ impl WahaDeskApp {
                                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10),
                             );
                         }
-                        ui.painter().text(
-                            egui::pos2(ar.left() + 18.0, ar.center().y),
-                            egui::Align2::CENTER_CENTER,
-                            "🗄",
-                            egui::FontId::proportional(15.0),
+                        paint_icon(
+                            ui,
+                            Icon::Archive,
+                            egui::Rect::from_center_size(
+                                egui::pos2(ar.left() + 18.0, ar.center().y),
+                                egui::vec2(16.0, 16.0),
+                            ),
                             ACCENT_GREEN,
                         );
                         ui.painter().text(
@@ -534,10 +537,11 @@ impl WahaDeskApp {
                                                                 });
                                                         }
                                                         if chat.is_pinned {
-                                                            ui.label(
-                                                                egui::RichText::new("PIN")
-                                                                    .size(10.0)
-                                                                    .color(TEXT_MUTED),
+                                                            inline_icon(
+                                                                ui,
+                                                                Icon::Pin,
+                                                                12.0,
+                                                                TEXT_MUTED,
                                                             );
                                                         }
                                                     },

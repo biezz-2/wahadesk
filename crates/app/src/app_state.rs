@@ -109,6 +109,7 @@ pub(crate) struct WahaDeskApp {
     pub(crate) media_hub_open: bool,
     pub(crate) media_hub_tab: MediaHubTab,
     pub(crate) media_viewer: crate::ui::media_viewer::InAppMediaViewer,
+    pub(crate) show_design_sheet: bool,
 }
 
 impl WahaDeskApp {
@@ -188,6 +189,7 @@ impl WahaDeskApp {
             media_hub_open: false,
             media_hub_tab: MediaHubTab::Media,
             media_viewer: crate::ui::media_viewer::InAppMediaViewer::default(),
+            show_design_sheet: false,
         }
     }
 
@@ -277,6 +279,7 @@ impl WahaDeskApp {
             media_hub_open: preset.media_hub_open,
             media_hub_tab: preset.media_hub_tab,
             media_viewer: crate::ui::media_viewer::InAppMediaViewer::default(),
+            show_design_sheet: preset.show_design_sheet,
         }
     }
 
@@ -696,11 +699,8 @@ impl WahaDeskApp {
                     }
                 }
                 AppEvent::AvatarLoaded { chat_id, image } => {
-                    let tex = ctx.load_texture(
-                        format!("avatar_{chat_id}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
+                    let tex =
+                        crate::ui::avatar::load_circular_avatar_texture(ctx, &chat_id, &image);
                     self.avatar_textures.insert(chat_id, tex);
                 }
                 AppEvent::StickersLoaded(items) => {
@@ -947,6 +947,19 @@ impl WahaDeskApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_sticker_drawer = false;
             self.confirm_wipe_all = false;
+        }
+
+        if self.show_design_sheet {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_SURFACE)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    crate::ui::icons::render_design_system_sheet(ui);
+                });
+            return;
         }
 
         // Screen 2: WhatsApp Web — Loading (Sinkronisasi) during initial bootstrap
@@ -1406,9 +1419,11 @@ mod tests {
             DemoScreen::MediaHubDokumen,
             DemoScreen::MediaHubTautan,
             DemoScreen::Settings,
+            DemoScreen::IconSheet,
         ];
         for screen in screens {
             let ctx = egui::Context::default();
+            crate::theme::configure_fonts(&ctx);
             crate::theme::apply_figcraft_dark_theme(&ctx);
             let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig { screen });
             let raw = egui::RawInput {

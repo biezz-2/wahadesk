@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::icons::{inline_icon, paint_icon, Icon};
 use crate::ui::{extract_urls, MediaHubTab};
 use chrono::{Local, TimeZone};
 use eframe::egui;
@@ -264,15 +265,21 @@ fn render_media_tab(
                                         egui::Color32::WHITE,
                                     );
                                 } else {
+                                    let is_vid = matches!(m.msg_type.as_str(), "video" | "gif");
+                                    paint_icon(
+                                        ui,
+                                        if is_vid { Icon::Video } else { Icon::Media },
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(r.center().x, r.center().y - 10.0),
+                                            egui::vec2(28.0, 28.0),
+                                        ),
+                                        TEXT_SECONDARY,
+                                    );
                                     ui.painter().text(
-                                        r.center(),
+                                        egui::pos2(r.center().x, r.center().y + 18.0),
                                         egui::Align2::CENTER_CENTER,
-                                        if matches!(m.msg_type.as_str(), "video" | "gif") {
-                                            "🎬 Video"
-                                        } else {
-                                            "🖼 Foto"
-                                        },
-                                        egui::FontId::proportional(14.0),
+                                        if is_vid { "Video" } else { "Foto" },
+                                        font_regular(13.0),
                                         TEXT_SECONDARY,
                                     );
                                 }
@@ -382,9 +389,7 @@ fn render_documents_tab(
                         ui.horizontal(|ui| {
                             ui.allocate_ui(egui::vec2(row_w * 0.44, 36.0), |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("📄").size(18.0).color(ACCENT_GREEN),
-                                    );
+                                    inline_icon(ui, Icon::Document, 18.0, ACCENT_GREEN);
                                     ui.add_space(6.0);
                                     ui.label(
                                         egui::RichText::new(fname)

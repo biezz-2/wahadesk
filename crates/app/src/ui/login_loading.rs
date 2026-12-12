@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::icons::{inline_icon, paint_icon, Icon};
 use eframe::egui;
 
 pub enum LoginAction {
@@ -114,11 +115,13 @@ pub fn render_login_screen(
                                         22.0,
                                         egui::Color32::from_rgb(0xE7, 0xFC, 0xE3),
                                     );
-                                    ui.painter().text(
-                                        ic.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "💻",
-                                        egui::FontId::proportional(20.0),
+                                    paint_icon(
+                                        ui,
+                                        Icon::Desktop,
+                                        egui::Rect::from_center_size(
+                                            ic.center(),
+                                            egui::vec2(22.0, 22.0),
+                                        ),
                                         LOGIN_TEXT,
                                     );
                                     ui.add_space(14.0);
@@ -329,13 +332,17 @@ pub fn render_login_screen(
                         ui.add_space(24.0);
 
                         // Login Footer
-                        ui.label(
-                            egui::RichText::new(
-                                "🔒 Pesan pribadi Anda terenkripsi secara end-to-end",
-                            )
-                            .size(12.5)
-                            .color(LOGIN_SUBTEXT),
-                        );
+                        ui.horizontal(|ui| {
+                            inline_icon(ui, Icon::Lock, 13.0, LOGIN_SUBTEXT);
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pesan pribadi Anda terenkripsi secara end-to-end",
+                                )
+                                .size(12.5)
+                                .color(LOGIN_SUBTEXT),
+                            );
+                        });
                         ui.add_space(28.0);
                     });
                 });
@@ -351,7 +358,7 @@ pub fn render_login_screen(
 ///   - WA Logo Mark (56x56, #2A2F32, circle/rounded)
 ///   - Progress Track (340x4, #2A2F32 track, #21C063 animated bar)
 ///   - Title "WahaDesk" (#E9EDEF, 18px)
-///   - E2EE row ("🔒 Terenkripsi secara end-to-end")
+///   - E2EE row (Lock icon + "Terenkripsi secara end-to-end")
 ///   - Sync Subtitle (#8696A0, 13px)
 pub fn render_loading_screen(ui: &mut egui::Ui, subtitle: &str) {
     let time = ui.input(|i| i.time) as f32;
@@ -406,11 +413,15 @@ pub fn render_loading_screen(ui: &mut egui::Ui, subtitle: &str) {
                             .color(TEXT_PRIMARY),
                     );
                     ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new("🔒 Terenkripsi secara end-to-end")
-                            .size(12.5)
-                            .color(TEXT_SECONDARY),
-                    );
+                    ui.horizontal(|ui| {
+                        inline_icon(ui, Icon::Lock, 13.0, TEXT_SECONDARY);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Terenkripsi secara end-to-end")
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(subtitle)
