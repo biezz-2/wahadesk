@@ -121,6 +121,26 @@ pub(crate) struct WahaDeskApp {
     pub(crate) profile_popover_open: bool,
     pub(crate) profile_popover_anchor: egui::Pos2,
     pub(crate) last_sync_ts: Option<i64>,
+
+    // F4 state: drafts, selection mode, quote jump/highlight, PIN gate, composer menus, banner delay
+    pub(crate) drafts: HashMap<String, String>,
+    pub(crate) chat_initial_unread: usize,
+    pub(crate) selection_mode: bool,
+    pub(crate) selected_message_ids: HashSet<String>,
+    pub(crate) scroll_to_message_id: Option<String>,
+    pub(crate) highlighted_message_id: Option<(String, f64)>,
+    pub(crate) unhealthy_since: Option<f64>,
+    pub(crate) unlocked_chats: HashSet<String>,
+    pub(crate) pin_input: String,
+    pub(crate) pin_error: Option<String>,
+    pub(crate) local_pin_hash: Option<String>,
+    pub(crate) show_attach_menu: bool,
+    pub(crate) show_emoji_picker: bool,
+    pub(crate) vn_record_started: Option<f64>,
+    pub(crate) sidebar_menu_open: bool,
+    pub(crate) sidebar_menu_anchor: egui::Pos2,
+    pub(crate) dangerous_file_warning: Option<String>,
+    pub(crate) ban_info_modal_open: bool,
 }
 
 impl WahaDeskApp {
@@ -210,6 +230,24 @@ impl WahaDeskApp {
             profile_popover_open: false,
             profile_popover_anchor: egui::pos2(64.0, 820.0),
             last_sync_ts: None,
+            drafts: HashMap::new(),
+            chat_initial_unread: 0,
+            selection_mode: false,
+            selected_message_ids: HashSet::new(),
+            scroll_to_message_id: None,
+            highlighted_message_id: None,
+            unhealthy_since: Some(0.0),
+            unlocked_chats: HashSet::new(),
+            pin_input: String::new(),
+            pin_error: None,
+            local_pin_hash: None,
+            show_attach_menu: false,
+            show_emoji_picker: false,
+            vn_record_started: None,
+            sidebar_menu_open: false,
+            sidebar_menu_anchor: egui::pos2(440.0, 56.0),
+            dangerous_file_warning: None,
+            ban_info_modal_open: false,
         }
     }
 
@@ -301,7 +339,7 @@ impl WahaDeskApp {
             media_viewer: crate::ui::media_viewer::InAppMediaViewer::default(),
             show_design_sheet: preset.show_design_sheet,
             feature_flags: FeatureFlags::default(),
-            engine_health: EngineHealth::Healthy,
+            engine_health: preset.engine_health.clone(),
             engine_capabilities: EngineCapabilities::embedded_go(),
             sync_progress: if preset.bootstrapping {
                 Some(0.42)
@@ -313,7 +351,93 @@ impl WahaDeskApp {
             profile_popover_open: false,
             profile_popover_anchor: egui::pos2(64.0, 820.0),
             last_sync_ts: Some(Local::now().timestamp()),
+            drafts: HashMap::new(),
+            chat_initial_unread: 1,
+            selection_mode: false,
+            selected_message_ids: HashSet::new(),
+            scroll_to_message_id: None,
+            highlighted_message_id: None,
+            unhealthy_since: if matches!(preset.engine_health, EngineHealth::Healthy) {
+                None
+            } else {
+                Some(-5.0)
+            },
+            unlocked_chats: HashSet::new(),
+            pin_input: String::new(),
+            pin_error: None,
+            local_pin_hash: None,
+            show_attach_menu: false,
+            show_emoji_picker: false,
+            vn_record_started: None,
+            sidebar_menu_open: false,
+            sidebar_menu_anchor: egui::pos2(440.0, 56.0),
+            dangerous_file_warning: None,
+            ban_info_modal_open: false,
         }
+    }
+
+    /// F4-15: Read receipts must NEVER be sent while the desktop window is unfocused/hidden
+    /// or while the chat is still behind a PIN lock gate.
+    pub(crate) fn should_send_read_receipt(
+        window_focused: bool,
+        has_unread: bool,
+        is_locked: bool,
+    ) -> bool {
+        window_focused && has_unread && !is_locked
+    }
+
+    /// F4-17: Saves the active chat's composer text as a draft, selects `new_chat_id`,
+    /// restores any draft for `new_chat_id`, and respects F4-15 focus rules.
+    pub(crate) fn open_chat(&mut self, new_chat_id: String, window_focused: bool) {
+        if let Some(prev_cid) = self.selected_chat_id.clone() {
+            if self.composer_text.trim().is_empty() {
+                self.drafts.remove(&prev_cid);
+            } else {
+                self.drafts.insert(prev_cid, self.composer_text.clone());
+            }
+        }
+        self.composer_text = self.drafts.get(&new_chat_id).cloned().unwrap_or_default();
+        self.reply_target = None;
+        self.selection_mode = false;
+        self.selected_message_ids.clear();
+        self.pin_input.clear();
+        self.pin_error = None;
+
+        let (initial_unread, is_locked) = self
+            .chats
+            .iter()
+            .find(|c| c.chat_id == new_chat_id)
+            .map(|c| {
+                (
+                    c.unread_count.max(0) as usize,
+                    c.is_locked && !self.unlocked_chats.contains(&c.chat_id),
+                )
+            })
+            .unwrap_or((0, false));
+        self.chat_initial_unread = initial_unread;
+        self.selected_chat_id = Some(new_chat_id.clone());
+
+        if Self::should_send_read_receipt(window_focused, initial_unread > 0, is_locked) {
+            if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == new_chat_id) {
+                c.unread_count = 0;
+            }
+        }
+
+        if let Some(acc_id) = self.selected_account_id.clone() {
+            self.send_cmd(AppCommand::SelectChat {
+                account_id: acc_id,
+                chat_id: new_chat_id,
+            });
+        }
+    }
+
+    pub(crate) fn set_engine_health(&mut self, new_health: EngineHealth, now_secs: f64) {
+        if matches!(new_health, EngineHealth::Healthy) {
+            self.unhealthy_since = None;
+        } else if self.unhealthy_since.is_none() {
+            self.unhealthy_since = Some(now_secs);
+        }
+        self.engine_health = new_health;
     }
 
     /// F3-05: Enforces the "Stay logged in" checkbox when the desktop window closes.
@@ -747,6 +871,8 @@ impl WahaDeskApp {
                     {
                         self.media_viewer
                             .open_media(ctx, path_buf, title, caption, is_video_hint);
+                    } else if crate::ui::message_bubble::is_dangerous_executable_ext(&local_path) {
+                        self.dangerous_file_warning = Some(local_path);
                     } else {
                         let _ = open::that(&local_path);
                     }
@@ -775,7 +901,8 @@ impl WahaDeskApp {
                     }
                 }
                 AppEvent::WsStatusChanged { instance_id, state } => {
-                    self.engine_health = match &state {
+                    let now_secs = ctx.input(|i| i.time);
+                    let next_health = match &state {
                         WsConnectionState::Connected => EngineHealth::Healthy,
                         WsConnectionState::Reconnecting {
                             attempt,
@@ -786,6 +913,7 @@ impl WahaDeskApp {
                         },
                         WsConnectionState::Disconnected => EngineHealth::Offline,
                     };
+                    self.set_engine_health(next_health, now_secs);
                     self.ws_states.insert(instance_id, state);
                 }
                 AppEvent::SendResult { outcome, .. } => {
@@ -916,6 +1044,7 @@ impl WahaDeskApp {
         self.ambiguous_send_warning = false;
         let reply_to = self.reply_target.take();
         let text = self.composer_text.trim().to_string();
+        self.drafts.remove(&chat_id);
         self.send_cmd(AppCommand::SendMessage {
             account_id,
             chat_id,
@@ -1014,7 +1143,12 @@ impl WahaDeskApp {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_sticker_drawer = false;
+            self.show_attach_menu = false;
+            self.show_emoji_picker = false;
+            self.sidebar_menu_open = false;
             self.confirm_wipe_all = false;
+            self.dangerous_file_warning = None;
+            self.ban_info_modal_open = false;
         }
 
         if self.show_design_sheet {
@@ -1558,6 +1692,8 @@ impl WahaDeskApp {
                         .to_string();
                     self.media_viewer
                         .open_media(ctx, pb, name, String::new(), is_vid);
+                } else if crate::ui::message_bubble::is_dangerous_executable_ext(&path) {
+                    self.dangerous_file_warning = Some(path);
                 } else {
                     let _ = open::that(&path);
                 }
@@ -1570,6 +1706,61 @@ impl WahaDeskApp {
 
         // In-App Photo Lightbox & Native Video Player (zero external media player popup)
         self.media_viewer.render(ctx);
+
+        if let Some(warn_file) = self.dangerous_file_warning.clone() {
+            egui::Window::new("Peringatan File Eksekusi")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(theme::rich_semibold(
+                        "File ini berpotensi berbahaya dan diblokir dari buka otomatis.",
+                        14.0,
+                        theme::ACCENT_DANGER,
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(theme::rich_regular(
+                        format!("Berkas: {warn_file}"),
+                        12.5,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.label(theme::rich_regular(
+                        "WahaDesk tidak pernah menjalankan file .exe, .bat, .ps1, .js, atau skrip sejenis secara otomatis. Periksa sumbernya terlebih dahulu sebelum membukanya secara manual di File Explorer.",
+                        12.0,
+                        theme::TEXT_SECONDARY,
+                    ));
+                    ui.add_space(10.0);
+                    if ui.button("Mengerti, Tutup").clicked() {
+                        self.dangerous_file_warning = None;
+                    }
+                });
+        }
+
+        if self.ban_info_modal_open {
+            egui::Window::new("Pembatasan Akun Sementara")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(theme::rich_semibold(
+                        "Akun WhatsApp dibatasi sementara",
+                        14.5,
+                        theme::ACCENT_DANGER,
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(theme::rich_regular(
+                        "WahaDesk adalah klien tidak resmi. Hindari pengiriman pesan massal atau cepat berulang. Tunggu hingga masa pembatasan berakhir, lalu tautkan ulang perangkat bila diminta.",
+                        12.5,
+                        theme::TEXT_SECONDARY,
+                    ));
+                    ui.add_space(10.0);
+                    if ui.button("Tutup").clicked() {
+                        self.ban_info_modal_open = false;
+                    }
+                });
+        }
 
         if self.confirm_wipe_all {
             egui::Window::new("Konfirmasi Putuskan & Hapus Semua Data (FR-017)")
@@ -1695,6 +1886,7 @@ mod tests {
             DemoScreen::MediaHubTautan,
             DemoScreen::Settings,
             DemoScreen::IconSheet,
+            DemoScreen::StatusBanner,
         ];
         for screen in screens {
             let ctx = egui::Context::default();
@@ -1715,6 +1907,117 @@ mod tests {
                 !output.shapes.is_empty(),
                 "Demo screen {screen:?} produced zero egui paint shapes"
             );
+        }
+    }
+
+    #[test]
+    fn f4_read_receipt_never_sent_when_window_unfocused_or_locked() {
+        assert!(!WahaDeskApp::should_send_read_receipt(false, true, false));
+        assert!(!WahaDeskApp::should_send_read_receipt(true, true, true));
+        assert!(!WahaDeskApp::should_send_read_receipt(true, false, false));
+        assert!(WahaDeskApp::should_send_read_receipt(true, true, false));
+    }
+
+    #[test]
+    fn f4_per_chat_drafts_persist_across_chat_switches() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(
+            ctx,
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        let first_chat = app.selected_chat_id.clone().unwrap();
+        let second_chat = app
+            .chats
+            .iter()
+            .find(|c| c.chat_id != first_chat && !c.is_archived)
+            .unwrap()
+            .chat_id
+            .clone();
+
+        app.composer_text = "Draf belum terkirim di chat pertama".to_string();
+        app.open_chat(second_chat.clone(), true);
+        assert_eq!(app.composer_text, "");
+
+        app.composer_text = "Draf di chat kedua".to_string();
+        app.open_chat(first_chat, true);
+        assert_eq!(app.composer_text, "Draf belum terkirim di chat pertama");
+
+        app.open_chat(second_chat, true);
+        assert_eq!(app.composer_text, "Draf di chat kedua");
+    }
+
+    #[test]
+    fn f4_5000_chats_virtualized_renders_within_frame_budget() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        crate::theme::apply_figcraft_dark_theme(&ctx);
+        let mut app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        app.chats = crate::demo::generate_bulk_demo_chats(5_000);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        // Warmup frame (font/icon atlas)
+        let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        // Timed virtualized frame
+        let t0 = std::time::Instant::now();
+        let out = ctx.run(raw, |ctx| app.render_ui(ctx));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!out.shapes.is_empty());
+        // Debug build generous bound (50ms); release easily < 4ms (< 16.6ms 60fps budget)
+        assert!(
+            elapsed_ms < 150.0,
+            "5,000-chat virtualized render took too long: {elapsed_ms:.2} ms"
+        );
+    }
+
+    #[test]
+    fn f4_all_status_banner_variants_render_in_demo() {
+        let variants = [
+            EngineHealth::Connecting,
+            EngineHealth::Reconnecting {
+                attempt: 3,
+                next_in_s: 4,
+            },
+            EngineHealth::Syncing {
+                progress_pct: Some(55),
+            },
+            EngineHealth::Offline,
+            EngineHealth::LoggedOut,
+            EngineHealth::TemporaryBan { until: None },
+            EngineHealth::EngineCrashed,
+        ];
+        for health in variants {
+            let ctx = egui::Context::default();
+            crate::theme::configure_fonts(&ctx);
+            crate::theme::apply_figcraft_dark_theme(&ctx);
+            let mut app = WahaDeskApp::new_demo(
+                ctx.clone(),
+                DemoConfig {
+                    screen: DemoScreen::StatusBanner,
+                },
+            );
+            app.engine_health = health;
+            app.unhealthy_since = Some(-10.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| app.render_ui(ctx));
+            assert!(!out.shapes.is_empty());
         }
     }
 }

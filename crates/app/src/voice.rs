@@ -62,6 +62,21 @@ impl VoiceRecorder {
         self.recording = false;
         Err("Rekam mikrofon hanya didukung di Windows.".into())
     }
+
+    pub fn cancel(&mut self) {
+        if !self.recording {
+            return;
+        }
+        self.recording = false;
+        #[cfg(windows)]
+        {
+            let _ = mci_send("stop wahadesk_rec");
+            let _ = mci_send("close wahadesk_rec");
+        }
+        if let Some(path) = self.output_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(windows)]
