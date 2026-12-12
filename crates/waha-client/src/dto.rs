@@ -58,8 +58,15 @@ pub struct ChatOverviewDto {
     pub archived: bool,
     #[serde(default)]
     pub pinned: bool,
+    /// `None` bila backend tidak mengirim field ini (WAHA remote lama);
+    /// engine tertanam selalu mengirimnya sehingga leave-channel
+    /// (`Some(false)`) tidak dihidupkan lagi oleh suffix @newsletter.
     #[serde(rename = "isChannel", default)]
-    pub is_channel: bool,
+    pub is_channel: Option<bool>,
+    /// muted_until detik Unix dari engine: 0 = tidak bisu,
+    /// -1 = selamanya, >0 = bisu sampai timestamp itu (issue 3).
+    #[serde(rename = "mutedUntil", default)]
+    pub muted_until: i64,
     #[serde(rename = "lastMessage", default)]
     pub last_message: Option<LastMessageDto>,
 }
@@ -82,7 +89,13 @@ impl ChatOverviewDto {
             Some(lm) => (lm.timestamp, lm.body),
             None => (None, None),
         };
-        let is_channel = self.is_channel || self.id.ends_with("@newsletter");
+        let is_channel = self
+            .is_channel
+            .unwrap_or_else(|| self.id.ends_with("@newsletter"));
+        let muted_until = match self.muted_until {
+            0 => None,
+            v => Some(v),
+        };
         Chat {
             account_id: account_id.to_string(),
             chat_id: self.id,
@@ -94,6 +107,7 @@ impl ChatOverviewDto {
             is_archived: self.archived,
             is_pinned: self.pinned,
             is_channel,
+            muted_until,
             ..Default::default()
         }
     }
@@ -285,6 +299,23 @@ mod tests {
         assert_eq!(info.status, "WORKING");
         assert_eq!(info.engine_name.as_deref(), Some("NOWEB"));
         assert_eq!(info.me_id.as_deref(), Some("6281234567890@c.us"));
+    }
+
+    #[test]
+    fn overview_dto_maps_muted_until_and_channel_flag() {
+        // Issue 3: mutedUntil 0/-1/ts dan isChannel eksplisit false
+        // (sudah leave) tidak boleh dihidupkan suffix @newsletter.
+        let json = r#"{"id":"120363000000000001@newsletter","name":"Saluran","archived":false,"pinned":false,"isChannel":false,"mutedUntil":-1}"#;
+        let dto: ChatOverviewDto = serde_json::from_str(json).unwrap();
+        let chat = dto.into_domain("acc-1");
+        assert!(!chat.is_channel);
+        assert_eq!(chat.muted_until, Some(-1));
+
+        let json2 = r#"{"id":"120363000000000002@newsletter","name":"Saluran 2","mutedUntil":0}"#;
+        let dto2: ChatOverviewDto = serde_json::from_str(json2).unwrap();
+        let chat2 = dto2.into_domain("acc-1");
+        assert!(chat2.is_channel, "tanpa field isChannel, suffix jadi fallback");
+        assert_eq!(chat2.muted_until, None);
     }
 }
 

@@ -351,6 +351,21 @@ impl WahaClient {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Chat>, WahaClientError> {
+        self.list_chats_page(account_id, session, limit, offset, None)
+            .await
+    }
+
+    /// Overview satu halaman; `filter` = "archived" | "channel" |
+    /// "all" (issue 3) agar halaman Arsip/Channel memuat subset-nya
+    /// sendiri dan tidak terdorong jendela 200 chat teratas.
+    pub async fn list_chats_page(
+        &self,
+        account_id: &str,
+        session: &str,
+        limit: usize,
+        offset: usize,
+        filter: Option<&str>,
+    ) -> Result<Vec<Chat>, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
@@ -358,13 +373,14 @@ impl WahaClient {
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
         let capped = limit.clamp(1, 200);
-        let url = self.build_url(
-            &["api", session, "chats", "overview"],
-            &[
-                ("limit", capped.to_string()),
-                ("offset", offset.to_string()),
-            ],
-        )?;
+        let mut query = vec![
+            ("limit", capped.to_string()),
+            ("offset", offset.to_string()),
+        ];
+        if let Some(f) = filter {
+            query.push(("filter", f.to_string()));
+        }
+        let url = self.build_url(&["api", session, "chats", "overview"], &query)?;
         let resp = self
             .http
             .get(url)
@@ -484,13 +500,32 @@ impl WahaClient {
     }
 
     pub async fn list_statuses(&self, session: &str) -> Result<Vec<StatusDto>, WahaClientError> {
+        self.list_statuses_page(session, 100, 0).await
+    }
+
+    /// Status satu halaman (engine memfilter < 24 jam); worker
+    /// memaginasi sampai halaman pendek agar tidak ada yang terdorong
+    /// cap 100 (issue 3).
+    pub async fn list_statuses_page(
+        &self,
+        session: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<StatusDto>, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
             .acquire()
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let url = self.build_url(&["api", session, "statuses"], &[])?;
+        let capped = limit.clamp(1, 200);
+        let url = self.build_url(
+            &["api", session, "statuses"],
+            &[
+                ("limit", capped.to_string()),
+                ("offset", offset.to_string()),
+            ],
+        )?;
         let resp = self
             .http
             .get(url)

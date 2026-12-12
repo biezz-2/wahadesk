@@ -263,6 +263,7 @@ func initCacheSchema(db *sql.DB) error {
 			is_archived INTEGER NOT NULL DEFAULT 0,
 			is_pinned INTEGER NOT NULL DEFAULT 0,
 			is_channel INTEGER NOT NULL DEFAULT 0,
+			muted_until INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (session_name, chat_id)
 		);
 		CREATE TABLE IF NOT EXISTS messages (
@@ -301,6 +302,7 @@ func initCacheSchema(db *sql.DB) error {
 		`ALTER TABLE chats ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE chats ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE chats ADD COLUMN is_channel INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN media_thumb_b64 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN sender_phone TEXT NOT NULL DEFAULT ''`,
@@ -713,6 +715,174 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 	return extractedMedia{}
 }
 
+// --- Issue 3: bendera chat tersinkron (arsip/pin/mute/channel) ---
+
+func boolToInt64(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// mutedUntilFromMuteAction: MuteAction app-state -> muted_until detik
+// Unix domain app (0 = tidak bisu, -1 = selamanya). MuteEndTimestamp
+// app-state adalah milidetik (-1 = selamanya).
+func mutedUntilFromMuteAction(muted bool, muteEndTimestampMs int64) int64 {
+	if !muted {
+		return 0
+	}
+	if muteEndTimestampMs <= 0 {
+		return -1
+	}
+	return muteEndTimestampMs / 1000
+}
+
+// normalizeHistoryMuteEndTime: Conversation.muteEndTime history sync
+// -> muted_until detik Unix. Nilai lapangan bisa detik, milidetik,
+// atau sentinel sangat besar untuk "selamanya".
+func normalizeHistoryMuteEndTime(v uint64) int64 {
+	if v == 0 {
+		return 0
+	}
+	if v > 4102444800000 { // 2100-01-01 dalam milidetik
+		return -1
+	}
+	if v > 4102444800 { // di atas 2100 dalam detik -> pasti milidetik
+		return int64(v / 1000)
+	}
+	return int64(v)
+}
+
+// statusCutoffUnix: batas bawah status yang masih ditampilkan (24 jam).
+func statusCutoffUnix(now time.Time) int64 {
+	return now.Add(-24 * time.Hour).Unix()
+}
+
+// updateChatFlagColumns memperbarui kolom bendera cache chat. Hanya
+// kolom bendera yang diizinkan; nama kolom tidak dari input luar.
+func (e *Engine) updateChatFlagColumns(sessionName, chatID string, cols map[string]int64) {
+	for col, val := range cols {
+		switch col {
+		case "is_archived", "is_pinned", "is_channel", "muted_until", "unread_count":
+			_, _ = e.cacheDB.Exec(
+				`UPDATE chats SET `+col+` = ? WHERE session_name = ? AND chat_id = ?`,
+				val, sessionName, chatID)
+		}
+	}
+}
+
+// broadcastChatState memberi tahu UI bendera satu chat berubah (dari
+// HP/perangkat lain) agar halaman langsung mencerminkannya.
+func (e *Engine) broadcastChatState(r *SessionRunner, chatID string, fields map[string]any) {
+	payload := map[string]any{"chatId": chatID}
+	for k, v := range fields {
+		payload[k] = v
+	}
+	e.broadcast(wsEnvelope{
+		ID:      fmt.Sprintf("chatstate-%s-%d", r.name, time.Now().UnixNano()),
+		Event:   "chat.state",
+		Session: r.name,
+		Payload: payload,
+	})
+}
+
+// reconcileChatSettings menyelaraskan bendera cache dengan
+// LocalChatSettings whatsmeow (hasil app-state sync, termasuk full
+// sync saat reconnect), menutup celah event yang terlewat selagi
+// engine mati.
+func (e *Engine) reconcileChatSettings(r *SessionRunner) {
+	if r == nil || r.client == nil || r.client.Store == nil || r.client.Store.ChatSettings == nil {
+		return
+	}
+	rows, err := e.cacheDB.Query(`SELECT chat_id FROM chats WHERE session_name = ?`, r.name)
+	if err != nil {
+		return
+	}
+	var chatIDs []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" && id != "status@broadcast" {
+			chatIDs = append(chatIDs, id)
+		}
+	}
+	rows.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, chatID := range chatIDs {
+		jid, err := types.ParseJID(chatID)
+		if err != nil {
+			continue
+		}
+		settings, err := r.client.Store.ChatSettings.GetChatSettings(ctx, jid)
+		if err != nil || !settings.Found {
+			continue
+		}
+		var mutedUntil int64
+		if !settings.MutedUntil.IsZero() {
+			if settings.MutedUntil.Year() >= 9999 {
+				mutedUntil = -1
+			} else {
+				mutedUntil = settings.MutedUntil.Unix()
+			}
+		}
+		e.updateChatFlagColumns(r.name, chatID, map[string]int64{
+			"is_archived": boolToInt64(settings.Archived),
+			"is_pinned":   boolToInt64(settings.Pinned),
+			"muted_until": mutedUntil,
+		})
+	}
+}
+
+// refreshSubscribedNewsletters mengambil daftar channel yang diikuti
+// langsung dari WhatsApp dan menyelaraskan cache: channel baru masuk,
+// yang sudah ditinggalkan ditandai is_channel = 0. Error dikembalikan
+// agar pemanggil bisa membedakan "gagal" dari "tidak ada channel".
+func (e *Engine) refreshSubscribedNewsletters(r *SessionRunner) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("klien WhatsApp belum tersedia")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	newsletters, err := r.client.GetSubscribedNewsletters(ctx)
+	if err != nil {
+		return err
+	}
+	keep := make([]string, 0, len(newsletters))
+	for _, nl := range newsletters {
+		nid := nl.ID.ToNonAD().String()
+		if nid == "" {
+			continue
+		}
+		nname := strings.TrimSpace(nl.ThreadMeta.Name.Text)
+		if nname == "" {
+			nname = nid
+		}
+		_, _ = e.cacheDB.Exec(`
+			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
+			VALUES (?, ?, ?, 0, 0, '', 1)
+			ON CONFLICT(session_name, chat_id) DO UPDATE SET
+				name = CASE WHEN excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+				is_channel = 1
+		`, r.name, nid, nname)
+		keep = append(keep, nid)
+	}
+	if len(keep) == 0 {
+		_, _ = e.cacheDB.Exec(
+			`UPDATE chats SET is_channel = 0 WHERE session_name = ? AND is_channel = 1`, r.name)
+		return nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",")
+	args := make([]any, 0, len(keep)+1)
+	args = append(args, r.name)
+	for _, id := range keep {
+		args = append(args, id)
+	}
+	_, _ = e.cacheDB.Exec(
+		`UPDATE chats SET is_channel = 0 WHERE session_name = ? AND is_channel = 1 AND chat_id NOT IN (`+placeholders+`)`,
+		args...)
+	return nil
+}
+
 func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
@@ -727,6 +897,90 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		e.setSessionStatus(r, "STOPPED")
 	case *events.Receipt:
 		e.handleReceiptEvent(r, evt)
+	case *events.Archive:
+		chatID := evt.JID.ToNonAD().String()
+		archived := evt.Action.GetArchived()
+		e.updateChatFlagColumns(r.name, chatID, map[string]int64{"is_archived": boolToInt64(archived)})
+		e.broadcastChatState(r, chatID, map[string]any{"archived": archived})
+	case *events.Pin:
+		chatID := evt.JID.ToNonAD().String()
+		pinned := evt.Action.GetPinned()
+		e.updateChatFlagColumns(r.name, chatID, map[string]int64{"is_pinned": boolToInt64(pinned)})
+		e.broadcastChatState(r, chatID, map[string]any{"pinned": pinned})
+	case *events.Mute:
+		chatID := evt.JID.ToNonAD().String()
+		mutedUntil := mutedUntilFromMuteAction(evt.Action.GetMuted(), evt.Action.GetMuteEndTimestamp())
+		e.updateChatFlagColumns(r.name, chatID, map[string]int64{"muted_until": mutedUntil})
+		e.broadcastChatState(r, chatID, map[string]any{"mutedUntil": mutedUntil})
+	case *events.MarkChatAsRead:
+		chatID := evt.JID.ToNonAD().String()
+		if evt.Action.GetRead() {
+			e.updateChatFlagColumns(r.name, chatID, map[string]int64{"unread_count": 0})
+			e.broadcastChatState(r, chatID, map[string]any{"unreadCount": int64(0)})
+		}
+	case *events.AppStateSyncComplete:
+		go func() {
+			e.reconcileChatSettings(r)
+			e.broadcast(wsEnvelope{
+				ID:      fmt.Sprintf("chatflags-%s-%d", r.name, time.Now().UnixNano()),
+				Event:   "chat.flags.synced",
+				Session: r.name,
+				Payload: map[string]any{"status": "WORKING"},
+			})
+		}()
+	case *events.NewsletterJoin:
+		chatID := evt.ID.ToNonAD().String()
+		nname := strings.TrimSpace(evt.ThreadMeta.Name.Text)
+		if nname == "" {
+			nname = chatID
+		}
+		if chatID != "" {
+			_, _ = e.cacheDB.Exec(`
+				INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
+				VALUES (?, ?, ?, 0, 0, '', 1)
+				ON CONFLICT(session_name, chat_id) DO UPDATE SET
+					name = CASE WHEN excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+					is_channel = 1
+			`, r.name, chatID, nname)
+			fields := map[string]any{"isChannel": true}
+			if evt.ViewerMeta != nil {
+				var mutedUntil int64
+				if evt.ViewerMeta.Mute == types.NewsletterMuteOn {
+					mutedUntil = -1
+				}
+				e.updateChatFlagColumns(r.name, chatID, map[string]int64{"muted_until": mutedUntil})
+				fields["mutedUntil"] = mutedUntil
+			}
+			e.broadcastChatState(r, chatID, fields)
+		}
+	case *events.NewsletterLeave:
+		chatID := evt.ID.ToNonAD().String()
+		e.updateChatFlagColumns(r.name, chatID, map[string]int64{"is_channel": 0})
+		e.broadcastChatState(r, chatID, map[string]any{"isChannel": false})
+	case *events.NewsletterMuteChange:
+		chatID := evt.ID.ToNonAD().String()
+		var mutedUntil int64
+		if evt.Mute == types.NewsletterMuteOn {
+			mutedUntil = -1
+		}
+		e.updateChatFlagColumns(r.name, chatID, map[string]int64{"muted_until": mutedUntil})
+		e.broadcastChatState(r, chatID, map[string]any{"mutedUntil": mutedUntil})
+	case *events.NewsletterLiveUpdate:
+		// LiveUpdate tidak membawa isi pesan (hanya server ID); yang
+		// diperbarui jujur adalah waktu aktivitas channel, lalu UI
+		// yang membuka halaman Channel diminta memuat ulang.
+		chatID := evt.JID.ToNonAD().String()
+		if !evt.Time.IsZero() {
+			_, _ = e.cacheDB.Exec(
+				`UPDATE chats SET last_message_ts = MAX(last_message_ts, ?) WHERE session_name = ? AND chat_id = ?`,
+				evt.Time.Unix(), r.name, chatID)
+		}
+		e.broadcast(wsEnvelope{
+			ID:      fmt.Sprintf("channel-%s-%d", r.name, time.Now().UnixNano()),
+			Event:   "channel.updated",
+			Session: r.name,
+			Payload: map[string]any{"chatId": chatID},
+		})
 	case *events.Message:
 		em := extractMessageAndMedia(evt.Message)
 		if em.isViewOnce || em.body == "" {
@@ -755,21 +1009,33 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			go e.downloadAndStoreMedia(r, msgID, em.msgType, em.mime, em.protoB64, true)
 		}
 
-		e.broadcast(wsEnvelope{
-			ID:      msgID,
-			Event:   "message",
-			Session: r.name,
-			Payload: map[string]any{
-				"id":        msgID,
-				"from":      chatID,
-				"to":        chatID,
-				"fromMe":    evt.Info.IsFromMe,
-				"body":      em.body,
-				"timestamp": ts,
-				"ack":       1,
-				"type":      em.msgType,
-			},
-		})
+		if chatID == "status@broadcast" {
+			// Status live sudah tersimpan cache oleh saveMessage; UI
+			// cukup diminta memuat ulang halaman Status, dan tidak
+			// dibuatkan chat semu status@broadcast di daftar chat.
+			e.broadcast(wsEnvelope{
+				ID:      msgID,
+				Event:   "status.updated",
+				Session: r.name,
+				Payload: map[string]any{"id": msgID, "senderJid": fromJID, "timestamp": ts},
+			})
+		} else {
+			e.broadcast(wsEnvelope{
+				ID:      msgID,
+				Event:   "message",
+				Session: r.name,
+				Payload: map[string]any{
+					"id":        msgID,
+					"from":      chatID,
+					"to":        chatID,
+					"fromMe":    evt.Info.IsFromMe,
+					"body":      em.body,
+					"timestamp": ts,
+					"ack":       1,
+					"type":      em.msgType,
+				},
+			})
+		}
 	case *events.HistorySync:
 		if evt.Data == nil {
 			return
@@ -862,20 +1128,26 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 				}
 				syncedCount++
 			}
-			if lastTS == 0 && conv.GetConversationTimestamp() > 0 {
-				lastTS = int64(conv.GetConversationTimestamp())
-				_, _ = e.cacheDB.Exec(`
-					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(session_name, chat_id) DO UPDATE SET
-						name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
-						unread_count = excluded.unread_count,
-						is_archived = excluded.is_archived,
-						is_pinned = excluded.is_pinned,
-						is_channel = excluded.is_channel,
-						last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts)
-				`, r.name, chatID, name, unread, lastTS, lastBody, archived, pinned, isChan)
+			if convTS := int64(conv.GetConversationTimestamp()); convTS > lastTS {
+				lastTS = convTS
 			}
+			// Setiap percakapan history wajib jadi baris chat, termasuk
+			// yang tanpa pesan/timestamp (arsip/channel lama), agar
+			// halaman Arsip/Channel tidak kosong padahal data ada.
+			mutedUntil := normalizeHistoryMuteEndTime(conv.GetMuteEndTime())
+			_, _ = e.cacheDB.Exec(`
+				INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel, muted_until)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(session_name, chat_id) DO UPDATE SET
+					name = CASE WHEN excluded.name != '' AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+					unread_count = excluded.unread_count,
+					is_archived = excluded.is_archived,
+					is_pinned = excluded.is_pinned,
+					is_channel = MAX(chats.is_channel, excluded.is_channel),
+					muted_until = excluded.muted_until,
+					last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
+					last_message_body = CASE WHEN excluded.last_message_body != '' AND excluded.last_message_ts >= chats.last_message_ts THEN excluded.last_message_body ELSE chats.last_message_body END
+			`, r.name, chatID, name, unread, lastTS, lastBody, archived, pinned, isChan, mutedUntil)
 		}
 
 		if len(stickersToSync) > 0 {
@@ -1271,14 +1543,19 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		e.handlePostStatus(w, r, sr)
 
 	case sub == "statuses":
+		// Hanya status < 24 jam; paginasi limit/offset dipakai worker
+		// agar status yang masih berlaku tidak terdorong cap 100.
+		// Kegagalan query adalah error jujur, bukan daftar kosong.
+		limit := parseBoundedInt(r.URL.Query().Get("limit"), 100, 1, 200)
+		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 100000)
 		rows, err := e.cacheDB.Query(`
 			SELECT message_id, from_jid, body, msg_type, media_local_path, timestamp, COALESCE(sender_name, '')
 			FROM messages
-			WHERE session_name = ? AND chat_id = 'status@broadcast'
-			ORDER BY timestamp DESC
-			LIMIT 100`, sessName)
+			WHERE session_name = ? AND chat_id = 'status@broadcast' AND timestamp >= ?
+			ORDER BY timestamp DESC, message_id ASC
+			LIMIT ? OFFSET ?`, sessName, statusCutoffUnix(time.Now()), limit, offset)
 		if err != nil {
-			writeJSON(w, http.StatusOK, []any{})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		defer rows.Close()
@@ -1304,6 +1581,10 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 				"mediaPath":  mediaPath,
 				"timestamp":  ts,
 			})
+		}
+		if err := rows.Err(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
 		}
 		writeJSON(w, http.StatusOK, out)
 
@@ -1458,10 +1739,42 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 	case sub == "chats/overview":
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 150, 1, 200)
 		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 100000)
+		// Filter per halaman (issue 3): tanpa ini arsip/channel lama
+		// terdorong keluar jendela 200 chat teratas dan halamannya
+		// kosong selamanya. Worker memaginasi filter ini sampai habis.
+		filter := r.URL.Query().Get("filter")
+		where := `session_name = ? AND chat_id != 'status@broadcast'`
+		switch filter {
+		case "", "all":
+		case "archived":
+			// Selaraskan dulu dari LocalChatSettings agar arsip yang
+			// berubah selagi engine mati tetap tercermin.
+			e.reconcileChatSettings(sr)
+			where += ` AND is_archived = 1`
+		case "channel":
+			// Ambil daftar channel langsung dari WhatsApp; bila gagal
+			// dan cache kosong, jujur error (bukan kosong palsu).
+			if err := e.refreshSubscribedNewsletters(sr); err != nil {
+				var cached int
+				_ = e.cacheDB.QueryRow(
+					`SELECT COUNT(*) FROM chats WHERE session_name = ? AND is_channel = 1 AND is_archived = 0`,
+					sessName).Scan(&cached)
+				if cached == 0 {
+					writeJSON(w, http.StatusBadGateway, map[string]string{
+						"error": "gagal memuat daftar channel dari WhatsApp: " + err.Error(),
+					})
+					return
+				}
+			}
+			where += ` AND is_channel = 1 AND is_archived = 0`
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "filter tidak dikenal: " + filter})
+			return
+		}
 		rows, err := e.cacheDB.Query(`
-			SELECT chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel
-			FROM chats WHERE session_name = ?
-			ORDER BY is_pinned DESC, last_message_ts DESC LIMIT ? OFFSET ?
+			SELECT chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel, muted_until
+			FROM chats WHERE `+where+`
+			ORDER BY is_pinned DESC, last_message_ts DESC, chat_id ASC LIMIT ? OFFSET ?
 		`, sessName, limit, offset)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1471,8 +1784,8 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		out := make([]map[string]any, 0)
 		for rows.Next() {
 			var id, name, body string
-			var unread, ts, archived, pinned, isChan int64
-			if err := rows.Scan(&id, &name, &unread, &ts, &body, &archived, &pinned, &isChan); err == nil {
+			var unread, ts, archived, pinned, isChan, mutedUntil int64
+			if err := rows.Scan(&id, &name, &unread, &ts, &body, &archived, &pinned, &isChan, &mutedUntil); err == nil {
 				resolvedName := e.resolveChatName(sr, id, name)
 				out = append(out, map[string]any{
 					"id":          id,
@@ -1480,13 +1793,18 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 					"unreadCount": unread,
 					"archived":    archived != 0,
 					"pinned":      pinned != 0,
-					"isChannel":   isChan != 0 || strings.HasSuffix(id, "@newsletter"),
+					"isChannel":   isChan != 0,
+					"mutedUntil":  mutedUntil,
 					"lastMessage": map[string]any{
 						"body":      body,
 						"timestamp": ts,
 					},
 				})
 			}
+		}
+		if err := rows.Err(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
 		}
 		writeJSON(w, http.StatusOK, out)
 
