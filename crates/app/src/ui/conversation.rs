@@ -28,6 +28,9 @@ use crate::ui::message_bubble::{
     should_group_messages, truncate_to_max_rows, MetaPlacement, BUBBLE_MAX_W, BUBBLE_PAD_X,
     META_ROW_H,
 };
+use crate::ui::media_viewer::{
+    format_media_duration, media_caption, MediaKind, MediaPreviewState,
+};
 use crate::ui::{MediaHubTab, RightDrawerMode};
 use crate::worker::{canonical_user_jid, AppCommand, ReplyTarget};
 
@@ -839,6 +842,9 @@ impl WahaDeskApp {
                 let mut deferred_enter_select: Option<String> = None;
                 let mut deferred_star: Option<(String, bool)> = None;
                 let mut deferred_cmds: Vec<AppCommand> = Vec::new();
+                // Klik media: buka berkas penuh / coba lagi pratinjau.
+                let mut deferred_media_open: Vec<String> = Vec::new();
+                let mut deferred_media_retry: Vec<(String, bool)> = Vec::new();
 
                 let unread_banner_idx =
                     compute_unread_banner_index(&self.messages, self.chat_initial_unread);
@@ -1111,20 +1117,18 @@ impl WahaDeskApp {
                             };
 
                             // Caption actually shown (media placeholders hidden).
+                            let media_kind = MediaKind::from_msg_type(
+                                &msg.msg_type,
+                                &msg.body,
+                                msg.mime_type.as_deref(),
+                            );
                             let has_tex = self.media_textures.contains_key(&msg.message_id);
-                            let clean_caption: String = if (msg.msg_type == "document"
-                                && msg.file_name.as_deref() == Some(msg.body.as_str()))
-                                || (has_tex
-                                    && (text == "[Foto]"
-                                        || text == "[Gambar]"
-                                        || text == "[Stiker]"))
+                            let clean_caption: String = if msg.msg_type == "document"
+                                && msg.file_name.as_deref() == Some(msg.body.as_str())
                             {
                                 String::new()
-                            } else if has_tex {
-                                text.strip_prefix("[Foto] ")
-                                    .or_else(|| text.strip_prefix("[Gambar] "))
-                                    .unwrap_or(&text)
-                                    .to_string()
+                            } else if media_kind.is_visual() {
+                                media_caption(&msg.msg_type, &text)
                             } else {
                                 text.clone()
                             };
@@ -1132,19 +1136,19 @@ impl WahaDeskApp {
                             let media_display_size =
                                 self.media_textures.get(&msg.message_id).map(|tex| {
                                     let sz = tex.size_vec2();
-                                    let max_w = if msg.msg_type == "sticker" {
-                                        148.0_f32
+                                    let (max_w, max_h) = if media_kind == MediaKind::Sticker {
+                                        (148.0_f32, 148.0_f32)
                                     } else {
-                                        320.0_f32
+                                        (320.0_f32, 340.0_f32)
                                     };
-                                    let max_h = if msg.msg_type == "sticker" {
-                                        148.0_f32
-                                    } else {
-                                        340.0_f32
-                                    };
-                                    let scale = (max_w / sz.x.max(1.0))
-                                        .min(max_h / sz.y.max(1.0))
-                                        .min(1.0);
+                                    // Thumbnail JPEG kecil tetap ditampilkan
+                                    // seukuran pratinjau WhatsApp, bukan
+                                    // sekecil resolusi thumbnail-nya.
+                                    let mut scale = (max_w / sz.x.max(1.0))
+                                        .min(max_h / sz.y.max(1.0));
+                                    if media_kind == MediaKind::Sticker {
+                                        scale = scale.min(1.0);
+                                    }
                                     sz * scale
                                 });
 
@@ -1200,11 +1204,15 @@ impl WahaDeskApp {
                                 0.0
                             };
                             let media_w = media_display_size.map(|s| s.x).unwrap_or(0.0);
-                            let button_w = if !has_tex
-                                && matches!(
-                                    msg.msg_type.as_str(),
-                                    "image" | "sticker" | "video" | "gif" | "audio"
-                                ) {
+                            // Kartu placeholder pratinjau (loading/gagal/idle)
+                            // seukuran thumbnail agar bubble tidak melompat.
+                            let button_w = if !has_tex && media_kind.is_visual() {
+                                if media_kind == MediaKind::Sticker {
+                                    180.0
+                                } else {
+                                    320.0
+                                }
+                            } else if !has_tex && msg.msg_type == "audio" {
                                 210.0
                             } else {
                                 0.0
@@ -1231,6 +1239,11 @@ impl WahaDeskApp {
                             } else {
                                 placement
                             };
+
+                            // Dihitung sebelum closure baris: method &self di dalam
+                            // closure akan menangkap seluruh *self dan bentrok dengan
+                            // borrow msg dari self.messages (E0502).
+                            let preview_state = self.media_preview_state(&msg.message_id);
 
                             let row_resp = egui::Frame::new()
                                 .fill(row_bg)
@@ -1474,111 +1487,337 @@ impl WahaDeskApp {
                                                                     }
                                                                 }
                                                                 ui.add_space(4.0);
-                                                            } else if let Some(tex) = self
-                                                                .media_textures
-                                                                .get(&msg.message_id)
-                                                            {
-                                                                let draw_sz = media_display_size
-                                                                    .unwrap_or_else(|| {
-                                                                        tex.size_vec2()
-                                                                    });
-                                                                let fit_sz = if msg.msg_type
-                                                                    == "sticker"
+                                                            } else if media_kind.is_visual() {
+                                                                let is_opening = self
+                                                                    .media_opening
+                                                                    .contains(&msg.message_id);
+                                                                let open_error = self
+                                                                    .media_open_errors
+                                                                    .get(&msg.message_id)
+                                                                    .cloned();
+                                                                if let Some(tex) = self
+                                                                    .media_textures
+                                                                    .get(&msg.message_id)
+                                                                    .cloned()
                                                                 {
-                                                                    draw_sz
-                                                                } else {
-                                                                    let ratio = draw_sz.y
-                                                                        / draw_sz.x.max(1.0);
-                                                                    let fit_w =
-                                                                        content_w.min(340.0);
-                                                                    egui::vec2(
-                                                                        fit_w,
-                                                                        (fit_w * ratio).min(360.0),
+                                                                    let draw_sz =
+                                                                        media_display_size
+                                                                            .unwrap_or_else(|| {
+                                                                                tex.size_vec2()
+                                                                            });
+                                                                    // Jaga rasio aspek di dalam
+                                                                    // lebar bubble & tinggi maks.
+                                                                    let fit_scale = (content_w
+                                                                        / draw_sz.x.max(1.0))
+                                                                    .min(
+                                                                        360.0
+                                                                            / draw_sz.y.max(1.0),
                                                                     )
-                                                                };
-                                                                ui.add(
-                                                                    egui::Image::new(tex)
-                                                                        .fit_to_exact_size(fit_sz)
-                                                                        .corner_radius(6.0),
-                                                                );
-                                                                if msg.msg_type == "video"
-                                                                    || msg.msg_type == "gif"
-                                                                {
-                                                                    let lbl =
-                                                                        if msg.msg_type == "gif" {
-                                                                            "Putar GIF"
-                                                                        } else {
-                                                                            "Putar Video"
-                                                                        };
-                                                                    if ui.button(lbl).clicked() {
-                                                                        if let Some(ref acc_id) =
-                                                                            active_acc
+                                                                    .min(1.0);
+                                                                    let fit_sz = draw_sz * fit_scale;
+                                                                    let img_resp = ui.add(
+                                                                        egui::Image::new((
+                                                                            tex.id(),
+                                                                            fit_sz,
+                                                                        ))
+                                                                        .corner_radius(6.0)
+                                                                        .sense(egui::Sense::click()),
+                                                                    );
+                                                                    let rect = img_resp.rect;
+                                                                    if img_resp.hovered()
+                                                                        && !self.selection_mode
+                                                                    {
+                                                                        ui.ctx().set_cursor_icon(
+                                                                            egui::CursorIcon::PointingHand,
+                                                                        );
+                                                                        ui.painter().rect_filled(
+                                                                            rect,
+                                                                            6.0,
+                                                                            rgba_const(
+                                                                                255, 255, 255, 18,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    // Overlay putar + durasi/GIF
+                                                                    // di atas thumbnail.
+                                                                    if matches!(
+                                                                        media_kind,
+                                                                        MediaKind::Video
+                                                                            | MediaKind::Gif
+                                                                    ) {
+                                                                        let center = rect.center();
+                                                                        ui.painter().circle_filled(
+                                                                            center,
+                                                                            26.0,
+                                                                            rgba_const(
+                                                                                11, 12, 12, 150,
+                                                                            ),
+                                                                        );
+                                                                        let tri = vec![
+                                                                            egui::pos2(
+                                                                                center.x - 7.0,
+                                                                                center.y - 11.0,
+                                                                            ),
+                                                                            egui::pos2(
+                                                                                center.x - 7.0,
+                                                                                center.y + 11.0,
+                                                                            ),
+                                                                            egui::pos2(
+                                                                                center.x + 12.0,
+                                                                                center.y,
+                                                                            ),
+                                                                        ];
+                                                                        ui.painter().add(
+                                                                            egui::Shape::convex_polygon(
+                                                                                tri,
+                                                                                TEXT_BRIGHT,
+                                                                                egui::Stroke::NONE,
+                                                                            ),
+                                                                        );
+                                                                        let badge = if media_kind
+                                                                            == MediaKind::Gif
                                                                         {
-                                                                            deferred_cmds.push(
-                                                                                AppCommand::FetchMedia {
-                                                                                    account_id: acc_id
+                                                                            match format_media_duration(
+                                                                                msg.duration_s,
+                                                                            ) {
+                                                                                Some(d) => {
+                                                                                    format!("GIF · {d}")
+                                                                                }
+                                                                                None => {
+                                                                                    "GIF".to_string()
+                                                                                }
+                                                                            }
+                                                                        } else {
+                                                                            format_media_duration(
+                                                                                msg.duration_s,
+                                                                            )
+                                                                            .unwrap_or_default()
+                                                                        };
+                                                                        if !badge.is_empty() {
+                                                                            let badge_w =
+                                                                                measure_text_width(
+                                                                                    ctx,
+                                                                                    &badge,
+                                                                                    font_regular(11.0),
+                                                                                ) + 14.0;
+                                                                            let pill =
+                                                                                egui::Rect::from_min_size(
+                                                                                    egui::pos2(
+                                                                                        rect.left() + 8.0,
+                                                                                        rect.bottom() - 28.0,
+                                                                                    ),
+                                                                                    egui::vec2(badge_w, 20.0),
+                                                                                );
+                                                                            ui.painter()
+                                                                                .rect_filled(
+                                                                                    pill,
+                                                                                    10.0,
+                                                                                    rgba_const(
+                                                                                        11, 12, 12, 170,
+                                                                                    ),
+                                                                                );
+                                                                            ui.painter().text(
+                                                                                pill.center(),
+                                                                                egui::Align2::CENTER_CENTER,
+                                                                                &badge,
+                                                                                font_regular(11.0),
+                                                                                TEXT_BRIGHT,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    if is_opening {
+                                                                        ui.painter().rect_filled(
+                                                                            rect,
+                                                                            6.0,
+                                                                            rgba_const(11, 12, 12, 110),
+                                                                        );
+                                                                        ui.painter().text(
+                                                                            rect.center(),
+                                                                            egui::Align2::CENTER_CENTER,
+                                                                            "Mengunduh media penuh…",
+                                                                            font_semibold(12.5),
+                                                                            TEXT_BRIGHT,
+                                                                        );
+                                                                        ui.ctx().request_repaint();
+                                                                    }
+                                                                    if img_resp.clicked()
+                                                                        && !self.selection_mode
+                                                                        && !is_opening
+                                                                    {
+                                                                        deferred_media_open.push(
+                                                                            msg.message_id.clone(),
+                                                                        );
+                                                                    }
+                                                                    if let Some(err) = open_error {
+                                                                        ui.add_space(4.0);
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                rich_regular(
+                                                                                    &err,
+                                                                                    11.5,
+                                                                                    ACCENT_DANGER,
+                                                                                ),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
+                                                                        if ui
+                                                                            .small_button(
+                                                                                "Coba lagi unduh penuh",
+                                                                            )
+                                                                            .clicked()
+                                                                            && !self.selection_mode
+                                                                        {
+                                                                            deferred_media_open
+                                                                                .push(
+                                                                                    msg.message_id
                                                                                         .clone(),
-                                                                                    message_id: msg
-                                                                                        .message_id
-                                                                                        .clone(),
-                                                                                    open_after: true,
-                                                                                    thumb_only: false,
+                                                                                );
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    // Placeholder: loading / gagal /
+                                                                    // belum dimuat. Klik = muat /
+                                                                    // coba lagi pratinjau.
+                                                                    let card_h = if media_kind
+                                                                        == MediaKind::Sticker
+                                                                    {
+                                                                        140.0
+                                                                    } else if preview_state
+                                                                        .error()
+                                                                        .is_some()
+                                                                    {
+                                                                        196.0
+                                                                    } else {
+                                                                        180.0
+                                                                    };
+                                                                    let (card_rect, card_resp) = ui
+                                                                        .allocate_exact_size(
+                                                                            egui::vec2(
+                                                                                content_w, card_h,
+                                                                            ),
+                                                                            egui::Sense::click(),
+                                                                        );
+                                                                    ui.painter().rect_filled(
+                                                                        card_rect,
+                                                                        6.0,
+                                                                        rgba_const(0, 0, 0, 64),
+                                                                    );
+                                                                    if card_resp.hovered()
+                                                                        && !self.selection_mode
+                                                                        && !preview_state
+                                                                            .is_loading()
+                                                                    {
+                                                                        ui.ctx().set_cursor_icon(
+                                                                            egui::CursorIcon::PointingHand,
+                                                                        );
+                                                                    }
+                                                                    let mut retry_clicked = false;
+                                                                    let mut full_clicked = false;
+                                                                    ui.scope_builder(
+                                                                        egui::UiBuilder::new()
+                                                                            .max_rect(
+                                                                                card_rect
+                                                                                    .shrink(12.0),
+                                                                            ),
+                                                                        |ui| {
+                                                                            ui.vertical_centered(
+                                                                                |ui| {
+                                                                                    ui.add_space(18.0);
+                                                                                    inline_icon(
+                                                                                        ui,
+                                                                                        if matches!(
+                                                                                            media_kind,
+                                                                                            MediaKind::Video
+                                                                                                | MediaKind::Gif
+                                                                                        ) {
+                                                                                            Icon::Video
+                                                                                        } else {
+                                                                                            Icon::Media
+                                                                                        },
+                                                                                        30.0,
+                                                                                        TEXT_SECONDARY,
+                                                                                    );
+                                                                                    ui.add_space(6.0);
+                                                                                    let title = match media_kind {
+                                                                                        MediaKind::Video => {
+                                                                                            match format_media_duration(msg.duration_s) {
+                                                                                                Some(d) => format!("Video · {d}"),
+                                                                                                None => "Video".to_string(),
+                                                                                            }
+                                                                                        }
+                                                                                        MediaKind::Gif => {
+                                                                                            match format_media_duration(msg.duration_s) {
+                                                                                                Some(d) => format!("GIF · {d}"),
+                                                                                                None => "GIF".to_string(),
+                                                                                            }
+                                                                                        }
+                                                                                        other => other.label().to_string(),
+                                                                                    };
+                                                                                    ui.label(rich_semibold(
+                                                                                        &title,
+                                                                                        13.0,
+                                                                                        TEXT_PRIMARY,
+                                                                                    ));
+                                                                                    ui.add_space(4.0);
+                                                                                    match &preview_state {
+                                                                                        MediaPreviewState::Loading => {
+                                                                                            ui.spinner();
+                                                                                            ui.label(rich_regular(
+                                                                                                "Memuat pratinjau…",
+                                                                                                12.0,
+                                                                                                TEXT_SECONDARY,
+                                                                                            ));
+                                                                                        }
+                                                                                        MediaPreviewState::Failed(err) => {
+                                                                                            ui.add(
+                                                                                                egui::Label::new(rich_regular(
+                                                                                                    err,
+                                                                                                    11.5,
+                                                                                                    ACCENT_DANGER,
+                                                                                                ))
+                                                                                                .wrap(),
+                                                                                            );
+                                                                                            ui.add_space(6.0);
+                                                                                            ui.horizontal(|ui| {
+                                                                                                if ui.small_button("Coba lagi").clicked() {
+                                                                                                    retry_clicked = true;
+                                                                                                }
+                                                                                                if ui.small_button("Unduh penuh").clicked() {
+                                                                                                    full_clicked = true;
+                                                                                                }
+                                                                                            });
+                                                                                        }
+                                                                                        _ => {
+                                                                                            ui.label(rich_regular(
+                                                                                                "Ketuk untuk memuat pratinjau",
+                                                                                                12.0,
+                                                                                                TEXT_SECONDARY,
+                                                                                            ));
+                                                                                        }
+                                                                                    }
                                                                                 },
                                                                             );
+                                                                        },
+                                                                    );
+                                                                    if !self.selection_mode {
+                                                                        if full_clicked {
+                                                                            deferred_media_open.push(
+                                                                                msg.message_id.clone(),
+                                                                            );
+                                                                        } else if retry_clicked
+                                                                            || (card_resp.clicked()
+                                                                                && !preview_state
+                                                                                    .is_loading())
+                                                                        {
+                                                                            deferred_media_retry.push((
+                                                                                msg.message_id.clone(),
+                                                                                media_kind
+                                                                                    .thumb_only_for_preview(),
+                                                                            ));
                                                                         }
                                                                     }
                                                                 }
                                                                 ui.add_space(4.0);
-                                                            } else if msg.msg_type == "image"
-                                                                || msg.msg_type == "sticker"
-                                                            {
-                                                                if ui
-                                                                    .small_button(
-                                                                        "Muat Gambar/Stiker",
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    if let Some(ref acc_id) =
-                                                                        active_acc
-                                                                    {
-                                                                        deferred_cmds.push(
-                                                                            AppCommand::FetchMedia {
-                                                                                account_id: acc_id
-                                                                                    .clone(),
-                                                                                message_id: msg
-                                                                                    .message_id
-                                                                                    .clone(),
-                                                                                open_after: false,
-                                                                                thumb_only: false,
-                                                                            },
-                                                                        );
-                                                                    }
-                                                                }
-                                                            } else if msg.msg_type == "video"
-                                                                || msg.msg_type == "gif"
-                                                            {
-                                                                let lbl = if msg.msg_type == "gif" {
-                                                                    "Unduh & Putar GIF"
-                                                                } else {
-                                                                    "Unduh & Putar Video"
-                                                                };
-                                                                if ui.button(lbl).clicked() {
-                                                                    if let Some(ref acc_id) =
-                                                                        active_acc
-                                                                    {
-                                                                        deferred_cmds.push(
-                                                                            AppCommand::FetchMedia {
-                                                                                account_id: acc_id
-                                                                                    .clone(),
-                                                                                message_id: msg
-                                                                                    .message_id
-                                                                                    .clone(),
-                                                                                open_after: true,
-                                                                                thumb_only: false,
-                                                                            },
-                                                                        );
-                                                                    }
-                                                                }
                                                             } else if msg.msg_type == "audio"
                                                                 && ui
                                                                     .button("Putar Voice Note / Audio")
@@ -2045,6 +2284,88 @@ impl WahaDeskApp {
                 }
                 for cmd in deferred_cmds {
                     self.send_cmd(cmd);
+                }
+                // Klik foto/video/GIF/stiker: buka viewer. Berkas penuh yang
+                // sudah ter-cache dibuka seketika; selain itu unduh penuh
+                // dulu (state mengunduh tampil di atas thumbnail).
+                for message_id in deferred_media_open {
+                    if matches!(self.runtime, crate::app_state::AppRuntime::Demo(_)) {
+                        self.banner_info =
+                            Some("Mode demo: media contoh tidak diunduh.".into());
+                        continue;
+                    }
+                    if self.media_opening.contains(&message_id) {
+                        continue;
+                    }
+                    if let Some(path) = self.media_full_paths.get(&message_id).cloned() {
+                        if std::path::Path::new(&path).is_file() {
+                            let (title, caption, kind, duration_s) = self
+                                .messages
+                                .iter()
+                                .find(|m| m.message_id == message_id)
+                                .map(|m| {
+                                    (
+                                        m.sender_name
+                                            .clone()
+                                            .unwrap_or_else(|| "Media Obrolan".into()),
+                                        media_caption(&m.msg_type, &m.body),
+                                        MediaKind::from_msg_type(
+                                            &m.msg_type,
+                                            &m.body,
+                                            m.mime_type.as_deref(),
+                                        ),
+                                        m.duration_s,
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        "Media Obrolan".into(),
+                                        String::new(),
+                                        MediaKind::Other,
+                                        None,
+                                    )
+                                });
+                            self.media_open_errors.remove(&message_id);
+                            self.media_viewer.open_media_kind(
+                                ctx,
+                                std::path::PathBuf::from(path),
+                                title,
+                                caption,
+                                kind,
+                                duration_s,
+                            );
+                            continue;
+                        }
+                        // Cache hilang dari disk: unduh ulang di bawah.
+                        self.media_full_paths.remove(&message_id);
+                    }
+                    if let Some(ref acc_id) = active_acc {
+                        self.media_opening.insert(message_id.clone());
+                        self.media_open_errors.remove(&message_id);
+                        self.send_cmd(AppCommand::FetchMedia {
+                            account_id: acc_id.clone(),
+                            message_id,
+                            open_after: true,
+                            thumb_only: false,
+                        });
+                    }
+                }
+                for (message_id, thumb_only) in deferred_media_retry {
+                    if matches!(self.runtime, crate::app_state::AppRuntime::Demo(_)) {
+                        self.banner_info =
+                            Some("Mode demo: media contoh tidak diunduh.".into());
+                        continue;
+                    }
+                    if active_acc.is_some() && self.begin_media_preview(&message_id, true) {
+                        if let Some(ref acc_id) = active_acc {
+                            self.send_cmd(AppCommand::FetchMedia {
+                                account_id: acc_id.clone(),
+                                message_id,
+                                open_after: false,
+                                thumb_only,
+                            });
+                        }
+                    }
                 }
                 if let Some(rt) = deferred_reply {
                     self.reply_target = Some(rt);

@@ -4,10 +4,13 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -351,5 +354,97 @@ func TestExtractQuoteFromMediaBranches(t *testing.T) {
 		if name == "location" && em.body != "[Lokasi] Kantor" {
 			t.Fatalf("body lokasi salah: %q", em.body)
 		}
+	}
+}
+
+func TestExtractImageAndVideoThumbnails(t *testing.T) {
+	thumb := []byte{0xff, 0xd8, 0xff, 0x01}
+	img := extractMessageAndMedia(&waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{
+			Caption:       proto.String("catatan"),
+			Mimetype:      proto.String("image/jpeg"),
+			JPEGThumbnail: thumb,
+		},
+	})
+	if img.msgType != "image" || img.body != "catatan" {
+		t.Fatalf("unexpected image extraction: %+v", img)
+	}
+	if img.thumbB64 != base64.StdEncoding.EncodeToString(thumb) {
+		t.Fatalf("image JPEGThumbnail not preserved: %q", img.thumbB64)
+	}
+
+	vid := extractMessageAndMedia(&waE2E.Message{
+		VideoMessage: &waE2E.VideoMessage{
+			Caption:       proto.String("demo"),
+			Mimetype:      proto.String("video/mp4"),
+			Seconds:       proto.Uint32(65),
+			JPEGThumbnail: thumb,
+		},
+	})
+	if vid.msgType != "video" || vid.durationS != 65 || vid.thumbB64 == "" {
+		t.Fatalf("video thumbnail/duration missing: %+v", vid)
+	}
+
+	gif := extractMessageAndMedia(&waE2E.Message{
+		VideoMessage: &waE2E.VideoMessage{
+			Mimetype:      proto.String("video/mp4"),
+			GifPlayback:   proto.Bool(true),
+			JPEGThumbnail: thumb,
+		},
+	})
+	if gif.msgType != "gif" || gif.thumbB64 == "" {
+		t.Fatalf("gif classification/thumbnail missing: %+v", gif)
+	}
+}
+
+func TestExtForMimeMediaContainers(t *testing.T) {
+	cases := map[string]string{
+		"image/gif":       ".gif",
+		"video/webm":      ".webm",
+		"video/quicktime": ".mov",
+		"video/3gpp":      ".3gp",
+		"image/heic":      ".heic",
+		"audio/aac":       ".m4a",
+	}
+	for mime, want := range cases {
+		if got := extForMime(mime, ""); got != want {
+			t.Fatalf("extForMime(%q) = %q, want %q", mime, got, want)
+		}
+	}
+}
+
+func TestMediaDownloadErrorMessageExpired(t *testing.T) {
+	msg := mediaDownloadErrorMessage(errors.New("download failed: 404 not found"))
+	if !strings.Contains(msg, "kedaluwarsa") {
+		t.Fatalf("expected expired explanation, got %q", msg)
+	}
+	if got := mediaDownloadErrorMessage(errors.New("boom")); got != "boom" {
+		t.Fatalf("unexpected passthrough: %q", got)
+	}
+}
+
+func TestWriteThumbJPEGAndCacheFile(t *testing.T) {
+	rec := httptest.NewRecorder()
+	if !writeThumbJPEG(rec, base64.StdEncoding.EncodeToString([]byte("jpeg"))) {
+		t.Fatal("expected thumbnail written")
+	}
+	if rec.Header().Get("X-Media-Thumb") != "1" || rec.Body.String() != "jpeg" {
+		t.Fatalf("unexpected thumbnail response: %v %q", rec.Header(), rec.Body.String())
+	}
+	if writeThumbJPEG(httptest.NewRecorder(), "") {
+		t.Fatal("empty thumbnail must not be written")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "media.mp4")
+	if err := os.WriteFile(path, []byte("trunc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMediaCacheFile(path, []byte("full-data")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "full-data" {
+		t.Fatalf("truncated cache not replaced: %q %v", data, err)
 	}
 }

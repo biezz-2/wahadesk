@@ -39,6 +39,7 @@ pub(crate) enum DemoScreen {
     Settings,
     IconSheet,
     StatusBanner,
+    MediaPreview,
 }
 
 impl DemoScreen {
@@ -67,6 +68,7 @@ impl DemoScreen {
             "settings" | "setelan" => Some(Self::Settings),
             "icon_sheet" | "design_sheet" | "f1" => Some(Self::IconSheet),
             "status_banner" | "l26" | "banner" => Some(Self::StatusBanner),
+            "media_preview" | "preview_media" => Some(Self::MediaPreview),
             _ => None,
         }
     }
@@ -780,6 +782,62 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 reaction: Some("👍".to_string()),
                 ..Default::default()
             },
+            Message {
+                account_id: DEMO_ACCOUNT_ID.to_string(),
+                message_id: "demo-media-photo".to_string(),
+                chat_id: chat_budi.clone(),
+                direction: MessageDirection::Inbound,
+                msg_type: "image".to_string(),
+                body: "Foto catatan sprint (demo)".to_string(),
+                mime_type: Some("image/jpeg".to_string()),
+                timestamp: now_ts - 10_000,
+                ack: 3,
+                sender_jid: Some(chat_budi.clone()),
+                sender_name: Some("Joko Contoh".to_string()),
+                ..Default::default()
+            },
+            Message {
+                account_id: DEMO_ACCOUNT_ID.to_string(),
+                message_id: "demo-media-video".to_string(),
+                chat_id: chat_budi.clone(),
+                direction: MessageDirection::Inbound,
+                msg_type: "video".to_string(),
+                body: "[Video] Demo fitur preview".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                duration_s: Some(65),
+                timestamp: now_ts - 9_000,
+                ack: 3,
+                sender_jid: Some(chat_budi.clone()),
+                sender_name: Some("Joko Contoh".to_string()),
+                ..Default::default()
+            },
+            Message {
+                account_id: DEMO_ACCOUNT_ID.to_string(),
+                message_id: "demo-media-gif".to_string(),
+                chat_id: chat_budi.clone(),
+                direction: MessageDirection::Outbound,
+                msg_type: "gif".to_string(),
+                body: "[GIF] Reaksi demo".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                duration_s: Some(4),
+                timestamp: now_ts - 8_000,
+                ack: 3,
+                ..Default::default()
+            },
+            Message {
+                account_id: DEMO_ACCOUNT_ID.to_string(),
+                message_id: "demo-media-failed".to_string(),
+                chat_id: chat_budi.clone(),
+                direction: MessageDirection::Inbound,
+                msg_type: "image".to_string(),
+                body: "Foto lama (demo gagal dimuat)".to_string(),
+                mime_type: Some("image/jpeg".to_string()),
+                timestamp: now_ts - 7_000,
+                ack: 3,
+                sender_jid: Some(chat_budi.clone()),
+                sender_name: Some("Joko Contoh".to_string()),
+                ..Default::default()
+            },
         ],
     );
 
@@ -1107,6 +1165,7 @@ impl DemoScreenPreset {
             DemoScreen::IconSheet => {
                 p.show_design_sheet = true;
             }
+            DemoScreen::MediaPreview => {}
             DemoScreen::StatusBanner => {
                 p.engine_health = EngineHealth::Reconnecting {
                     attempt: 2,
