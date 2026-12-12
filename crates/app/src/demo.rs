@@ -1,6 +1,8 @@
-use chrono::{Duration, Local, Utc};
+use chrono::{Duration, Local, TimeZone, Utc};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration as StdDuration, Instant};
 use wahadesk_core::{
     Account, Chat, CommunitySummary, ConnectionKind, EngineHealth, GroupMember, GroupMetadata,
     Message, MessageDirection, SecurityEvent, WahaInstance,
@@ -15,10 +17,11 @@ pub(crate) const DEMO_ACCOUNT_ID: &str = "demo-embedded:default";
 pub(crate) const DEMO_QR_RAW: &str = "WAHADESK-DEMO-QR-SYNTHETIC-PAIRING-0001";
 
 /// Target screen preset for `--demo-screen <name>` / `WAHADESK_DEMO_SCREEN`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DemoScreen {
     Login,
     FilterGrup,
+    #[default]
     Chat,
     InfoGrup,
     Loading,
@@ -69,16 +72,52 @@ impl DemoScreen {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Konfigurasi mode demo + harness visual (screenshot baseline UI chat).
+///
+/// `screenshot` dan `window` HANYA aktif bersama mode demo: flag
+/// `--screenshot` / `--window` tanpa `--demo` (atau env demo) diabaikan
+/// karena `parse_demo_config` mengembalikan `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct DemoConfig {
     pub(crate) screen: DemoScreen,
+    /// `--screenshot=<path.png>` / `WAHADESK_SCREENSHOT`: render beberapa
+    /// frame, simpan PNG, lalu tutup jendela (lihat `ScreenshotHarness`).
+    pub(crate) screenshot: Option<PathBuf>,
+    /// `--window=1440x900` / `WAHADESK_WINDOW`: ukuran inner jendela (poin logis).
+    pub(crate) window: Option<(u32, u32)>,
+}
+
+impl DemoConfig {
+    pub(crate) fn new(screen: DemoScreen) -> Self {
+        Self {
+            screen,
+            ..Default::default()
+        }
+    }
+}
+
+/// Parse `1440x900` (juga menerima `1440X900`). `None` bila format salah / nol.
+pub(crate) fn parse_window_size(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = raw.trim().split_once(['x', 'X'])?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    if w == 0 || h == 0 {
+        None
+    } else {
+        Some((w, h))
+    }
 }
 
 /// Parses `--demo` / `--demo-screen <name>` CLI flags and `WAHADESK_DEMO` / `WAHADESK_DEMO_SCREEN` env vars.
+/// Juga `--screenshot=<path.png>` / `WAHADESK_SCREENSHOT` dan
+/// `--window=1440x900` / `WAHADESK_WINDOW` (CLI menang atas env; keduanya
+/// hanya berlaku bila mode demo aktif).
 pub(crate) fn parse_demo_config(
     args: &[String],
     env_demo: Option<&str>,
     env_screen: Option<&str>,
+    env_screenshot: Option<&str>,
+    env_window: Option<&str>,
 ) -> Option<DemoConfig> {
     let mut enabled = env_demo
         .map(|v| {
@@ -89,6 +128,11 @@ pub(crate) fn parse_demo_config(
     let mut screen = env_screen
         .and_then(DemoScreen::parse)
         .unwrap_or(DemoScreen::Chat);
+    let mut screenshot: Option<PathBuf> = env_screenshot
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut window: Option<(u32, u32)> = env_window.and_then(parse_window_size);
 
     let mut i = 1usize;
     while i < args.len() {
@@ -108,15 +152,156 @@ pub(crate) fn parse_demo_config(
                 }
                 i += 1;
             }
+        } else if let Some(val) = arg.strip_prefix("--screenshot=") {
+            if !val.trim().is_empty() {
+                screenshot = Some(PathBuf::from(val.trim()));
+            }
+        } else if arg == "--screenshot" {
+            if let Some(next) = args.get(i + 1) {
+                if !next.trim().is_empty() {
+                    screenshot = Some(PathBuf::from(next.trim()));
+                }
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--window=") {
+            if let Some(parsed) = parse_window_size(val) {
+                window = Some(parsed);
+            }
+        } else if arg == "--window" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(parsed) = parse_window_size(next) {
+                    window = Some(parsed);
+                }
+                i += 1;
+            }
         }
         i += 1;
     }
 
     if enabled {
-        Some(DemoConfig { screen })
+        Some(DemoConfig {
+            screen,
+            screenshot,
+            window,
+        })
     } else {
         None
     }
+}
+
+/// Harness screenshot baseline visual: tunggu UI settle, minta screenshot
+/// egui, simpan PNG, tutup jendela.
+///
+/// Dipanggil sekali per frame SETELAH UI dirender (di `main.rs` lewat
+/// wrapper `eframe::App`, jadi `app_state.rs` tidak perlu hook apa pun).
+/// egui 0.31: `ViewportCommand::Screenshot` (unit variant) dan hasilnya
+/// tiba sebagai `egui::Event::Screenshot { image, .. }` pada frame berikut.
+pub(crate) struct ScreenshotHarness {
+    path: PathBuf,
+    started: Option<Instant>,
+    frames: u32,
+    requested: bool,
+    frames_since_request: u32,
+    done: bool,
+}
+
+/// Frame minimum sebelum capture agar animasi masuk & tekstur settle.
+const SCREENSHOT_SETTLE_FRAMES: u32 = 30;
+/// Waktu minimum sebelum capture (jaga-jaga bila fps sangat tinggi).
+const SCREENSHOT_SETTLE_MIN: StdDuration = StdDuration::from_millis(500);
+/// Batas tunggu event screenshot setelah request; lewat ini jendela ditutup
+/// dengan pesan error agar harness tidak menggantung di CI/skrip.
+const SCREENSHOT_TIMEOUT_FRAMES: u32 = 600;
+
+impl ScreenshotHarness {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            started: None,
+            frames: 0,
+            requested: false,
+            frames_since_request: 0,
+            done: false,
+        }
+    }
+
+    /// Satu langkah harness per frame. Panggil setelah render UI.
+    pub(crate) fn tick(&mut self, ctx: &egui::Context) {
+        if self.done {
+            return;
+        }
+        // Selalu minta repaint: tanpa input pengguna egui bisa berhenti
+        // menggambar sebelum settle/capture selesai.
+        ctx.request_repaint();
+
+        if self.requested {
+            self.frames_since_request += 1;
+            let captured = ctx.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(image) = captured {
+                match save_screenshot_png(&self.path, &image) {
+                    Ok(()) => eprintln!(
+                        "[wahadesk-screenshot] tersimpan: {} ({}x{} px)",
+                        self.path.display(),
+                        image.size[0],
+                        image.size[1]
+                    ),
+                    Err(err) => eprintln!(
+                        "[wahadesk-screenshot] GAGAL menyimpan {}: {err}",
+                        self.path.display()
+                    ),
+                }
+                self.done = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            if self.frames_since_request > SCREENSHOT_TIMEOUT_FRAMES {
+                eprintln!(
+                    "[wahadesk-screenshot] GAGAL: Event::Screenshot tidak tiba dalam {} frame; menutup jendela",
+                    SCREENSHOT_TIMEOUT_FRAMES
+                );
+                self.done = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+
+        let started = *self.started.get_or_insert_with(Instant::now);
+        self.frames += 1;
+        if self.frames >= SCREENSHOT_SETTLE_FRAMES && started.elapsed() >= SCREENSHOT_SETTLE_MIN {
+            self.requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+    }
+}
+
+fn save_screenshot_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("buat direktori {}: {e}", parent.display()))?;
+        }
+    }
+    let [width, height] = img.size;
+    // Color32 tersimpan premultiplied; screenshot jendela opak (alpha 255)
+    // sehingga to_array() identik dengan RGBA biasa.
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for pixel in &img.pixels {
+        rgba.extend_from_slice(&pixel.to_array());
+    }
+    image::save_buffer_with_format(
+        path,
+        &rgba,
+        width as u32,
+        height as u32,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Complete in-memory synthetic dataset used by Demo Mode (`F0-05`).
@@ -221,6 +406,17 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
     let now_utc = Utc::now();
     let now_ts = Local::now().timestamp();
     let day = 86_400_i64;
+    // Timestamp deterministik hari ini pukul HH:MM waktu lokal, agar
+    // screenshot demo sebanding 1:1 dengan golden FigCraft (layar 03:
+    // 19.52 / 19.55 / 19.57) kapan pun harness dijalankan.
+    let today_ts = |hour: u32, minute: u32| -> i64 {
+        Local::now()
+            .date_naive()
+            .and_hms_opt(hour, minute, 0)
+            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+            .map(|dt| dt.timestamp())
+            .unwrap_or(now_ts)
+    };
 
     let instances = vec![WahaInstance {
         id: DEMO_INSTANCE_ID.to_string(),
@@ -238,7 +434,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         instance_id: DEMO_INSTANCE_ID.to_string(),
         session_name: "default".to_string(),
         me_id: Some("628000000000@s.whatsapp.net".to_string()),
-        display_name: Some("Demo User".to_string()),
+        display_name: Some("@pengguna_demo".to_string()),
         status: "WORKING".to_string(),
         engine_name: Some("DEMO-SYNTHETIC".to_string()),
         read_only: false,
@@ -256,6 +452,8 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
     let chat_archived_1 = "120363000000000008@g.us".to_string();
     let chat_archived_2 = "628000000009@s.whatsapp.net".to_string();
     let chat_channel = "120363000000000010@newsletter".to_string();
+    let chat_grup_demo2 = "120363000000000011@g.us".to_string();
+    let chat_ruang_kerja_demo = "120363000000000012@g.us".to_string();
 
     let chats = vec![
         Chat {
@@ -263,7 +461,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             chat_id: chat_dev_pinned.clone(),
             name: "Grup Pengembang Demo".to_string(),
             unread_count: 0,
-            last_message_ts: Some(now_ts - 600),
+            last_message_ts: Some(today_ts(20, 4)),
             last_message_preview: Some("~Admin: Update jadwal meetup bulan ini...".to_string()),
             picture_ref: None,
             is_archived: false,
@@ -274,9 +472,9 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
             chat_id: chat_self.clone(),
-            name: "Demo User (Anda)".to_string(),
+            name: "@pengguna_demo (Anda)".to_string(),
             unread_count: 0,
-            last_message_ts: Some(now_ts - day),
+            last_message_ts: Some(today_ts(19, 59)),
             last_message_preview: Some("Foto catatan sprint Q4".to_string()),
             picture_ref: None,
             is_archived: false,
@@ -287,9 +485,9 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
             chat_id: chat_grup_demo.clone(),
-            name: "Komunitas Demo".to_string(),
+            name: "Grup Demo Komunitas".to_string(),
             unread_count: 1,
-            last_message_ts: Some(now_ts - 180),
+            last_message_ts: Some(today_ts(19, 57)),
             last_message_preview: Some(
                 "~Dedi: wajib bikin issue biar binary nya kecil...".to_string(),
             ),
@@ -309,9 +507,9 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
             chat_id: chat_project.clone(),
-            name: "Grup Demo Komunitas - Project".to_string(),
+            name: "Pameran Proyek Demo".to_string(),
             unread_count: 0,
-            last_message_ts: Some(now_ts - 1_500),
+            last_message_ts: Some(today_ts(19, 41)),
             last_message_preview: Some("~Fajar: barusan deploy v2.1 ke staging!".to_string()),
             picture_ref: None,
             is_archived: false,
@@ -326,7 +524,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             chat_id: chat_talent.clone(),
             name: "Komunitas Kafe Demo".to_string(),
             unread_count: 4,
-            last_message_ts: Some(now_ts - 3_600),
+            last_message_ts: Some(today_ts(18, 36)),
             last_message_preview: Some("Lowongan Rust Desktop Engineer Remote...".to_string()),
             picture_ref: None,
             is_archived: false,
@@ -336,11 +534,57 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
+            chat_id: chat_grup_demo2.clone(),
+            name: "Grup Demo Komunitas #2".to_string(),
+            unread_count: 0,
+            last_message_ts: Some(today_ts(17, 20)),
+            last_message_preview: Some(
+                "~Fajar: thread lanjutan diskusi ukuran binary...".to_string(),
+            ),
+            picture_ref: None,
+            is_archived: false,
+            is_pinned: false,
+            is_channel: false,
+            community_jid: Some("120363000000000099@g.us".to_string()),
+            participant_count: 96,
+            ..Default::default()
+        },
+        Chat {
+            account_id: DEMO_ACCOUNT_ID.to_string(),
             chat_id: chat_bandung.clone(),
             name: "#KomunitasKota Demo".to_string(),
             unread_count: 7,
-            last_message_ts: Some(now_ts - 9_600),
+            last_message_ts: Some(today_ts(16, 5)),
             last_message_preview: Some("~Maya: besok jadi di alun-alun jam 10?".to_string()),
+            picture_ref: None,
+            is_archived: false,
+            is_pinned: false,
+            is_channel: false,
+            ..Default::default()
+        },
+        Chat {
+            account_id: DEMO_ACCOUNT_ID.to_string(),
+            chat_id: chat_ruang_kerja_demo.clone(),
+            name: "Ruang Kerja Demo".to_string(),
+            unread_count: 0,
+            last_message_ts: Some(today_ts(15, 12)),
+            last_message_preview: Some(
+                "~Admin: jadwal coworking minggu ini sudah dibuka".to_string(),
+            ),
+            picture_ref: None,
+            is_archived: false,
+            is_pinned: false,
+            is_channel: false,
+            participant_count: 57,
+            ..Default::default()
+        },
+        Chat {
+            account_id: DEMO_ACCOUNT_ID.to_string(),
+            chat_id: chat_study.clone(),
+            name: "Kelompok Belajar Demo".to_string(),
+            unread_count: 0,
+            last_message_ts: Some(today_ts(21, 30) - day),
+            last_message_preview: Some("Materi algoritma sudah diupload ke Drive".to_string()),
             picture_ref: None,
             is_archived: false,
             is_pinned: false,
@@ -352,21 +596,8 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             chat_id: chat_budi.clone(),
             name: "Joko Contoh".to_string(),
             unread_count: 2,
-            last_message_ts: Some(now_ts - 11_200),
+            last_message_ts: Some(today_ts(19, 15) - day),
             last_message_preview: Some("Siap, invoice bulan ini sudah dikirim ya".to_string()),
-            picture_ref: None,
-            is_archived: false,
-            is_pinned: false,
-            is_channel: false,
-            ..Default::default()
-        },
-        Chat {
-            account_id: DEMO_ACCOUNT_ID.to_string(),
-            chat_id: chat_study.clone(),
-            name: "Kelompok Belajar Demo".to_string(),
-            unread_count: 0,
-            last_message_ts: Some(now_ts - 2 * day),
-            last_message_preview: Some("Materi algoritma sudah diupload ke Drive".to_string()),
             picture_ref: None,
             is_archived: false,
             is_pinned: false,
@@ -416,6 +647,9 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
 
     let mut messages_by_chat: HashMap<String, Vec<Message>> = HashMap::new();
 
+    // Layar 03 FigCraft: Andi (quote Gi) 19.52 -> Gi 19.55 ->
+    // banner "1 pesan belum dibaca" (chat_initial_unread = 1 di app_state,
+    // banner tampil sebelum pesan terakhir) -> Muh (quote Andi) 19.57.
     messages_by_chat.insert(
         chat_grup_demo.clone(),
         vec![
@@ -425,19 +659,23 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 chat_id: chat_grup_demo.clone(),
                 direction: MessageDirection::Inbound,
                 msg_type: "text".to_string(),
-                body: "Kalau build release pakai egui + Rust biasanya binary-nya berapa MB?"
+                body: "Kalau strip symbols + lto = true + opt-level = 'z' bisa turun sampai sekitar 12 MB."
                     .to_string(),
                 media_ref: None,
                 ack: 3,
-                timestamp: now_ts - 900,
+                timestamp: today_ts(19, 52),
                 is_edited: false,
                 is_revoked: false,
-                sender_jid: Some("628000000001@s.whatsapp.net".to_string()),
-                sender_name: Some("Rani".to_string()),
-                sender_phone: Some("+62 800-0000-0001".to_string()),
+                sender_jid: Some("628000000002@s.whatsapp.net".to_string()),
+                sender_name: Some("Andi Contoh".to_string()),
+                sender_phone: Some("+62 800-0000-0002".to_string()),
+                // Pesan asli Gi berada di luar rentang tampil layar 03.
                 quoted_id: None,
-                quoted_sender: None,
-                quoted_body: None,
+                quoted_sender: Some("~ Gi".to_string()),
+                quoted_body: Some(
+                    "Kalau build release pakai egui + Rust biasanya binary-nya berapa MB?"
+                        .to_string(),
+                ),
                 reaction: None,
                 ..Default::default()
             },
@@ -447,36 +685,11 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 chat_id: chat_grup_demo.clone(),
                 direction: MessageDirection::Inbound,
                 msg_type: "text".to_string(),
-                body: "Kalau strip symbols + lto = true + opt-level = 'z' bisa turun sampai sekitar 12 MB."
-                    .to_string(),
-                media_ref: None,
-                ack: 3,
-                timestamp: now_ts - 600,
-                is_edited: false,
-                is_revoked: false,
-                sender_jid: Some("628000000002@s.whatsapp.net".to_string()),
-                sender_name: Some("Andi Contoh".to_string()),
-                sender_phone: Some("+62 800-0000-0002".to_string()),
-                quoted_id: Some("demo-vd-1".to_string()),
-                quoted_sender: Some("~ Gi".to_string()),
-                quoted_body: Some(
-                    "Kalau build release pakai egui + Rust biasanya binary-nya berapa MB?"
-                        .to_string(),
-                ),
-                reaction: Some("🔥".to_string()),
-                ..Default::default()
-            },
-            Message {
-                account_id: DEMO_ACCOUNT_ID.to_string(),
-                message_id: "demo-vd-3".to_string(),
-                chat_id: chat_grup_demo.clone(),
-                direction: MessageDirection::Inbound,
-                msg_type: "text".to_string(),
                 body: "Mantap banget, berarti masih jauh lebih ringan dibanding Electron ya."
                     .to_string(),
                 media_ref: None,
                 ack: 3,
-                timestamp: now_ts - 420,
+                timestamp: today_ts(19, 55),
                 is_edited: false,
                 is_revoked: false,
                 sender_jid: Some("628000000001@s.whatsapp.net".to_string()),
@@ -490,66 +703,20 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             },
             Message {
                 account_id: DEMO_ACCOUNT_ID.to_string(),
-                message_id: "demo-vd-4".to_string(),
-                chat_id: chat_grup_demo.clone(),
-                direction: MessageDirection::Inbound,
-                msg_type: "document".to_string(),
-                body: "Benchmark_WahaDesk_v3.pdf".to_string(),
-                file_name: Some("Benchmark_WahaDesk_v3.pdf".to_string()),
-                file_size: Some(245_760),
-                mime_type: Some("application/pdf".to_string()),
-                media_ref: None,
-                ack: 3,
-                timestamp: now_ts - 360,
-                is_edited: false,
-                is_revoked: false,
-                sender_jid: Some("628000000002@s.whatsapp.net".to_string()),
-                sender_name: Some("Andi Contoh".to_string()),
-                sender_phone: Some("+62 800-0000-0002".to_string()),
-                quoted_id: None,
-                quoted_sender: None,
-                quoted_body: None,
-                reaction: None,
-                ..Default::default()
-            },
-            Message {
-                account_id: DEMO_ACCOUNT_ID.to_string(),
-                message_id: "demo-vd-5".to_string(),
-                chat_id: chat_grup_demo.clone(),
-                direction: MessageDirection::Outbound,
-                msg_type: "text".to_string(),
-                body: "Betul! Dokumentasi profil build ada di https://doc.rust-lang.org/cargo/reference/profiles.html"
-                    .to_string(),
-                media_ref: None,
-                ack: 3,
-                timestamp: now_ts - 260,
-                is_edited: false,
-                is_revoked: false,
-                sender_jid: Some("628000000000@s.whatsapp.net".to_string()),
-                sender_name: Some("Anda".to_string()),
-                sender_phone: Some("+62 800-0000-0000".to_string()),
-                quoted_id: None,
-                quoted_sender: None,
-                quoted_body: None,
-                reaction: Some("👍".to_string()),
-                ..Default::default()
-            },
-            Message {
-                account_id: DEMO_ACCOUNT_ID.to_string(),
-                message_id: "demo-vd-6".to_string(),
+                message_id: "demo-vd-3".to_string(),
                 chat_id: chat_grup_demo.clone(),
                 direction: MessageDirection::Inbound,
                 msg_type: "text".to_string(),
                 body: "wajib bikin issue biar binary nya kecil wkwk".to_string(),
                 media_ref: None,
                 ack: 2,
-                timestamp: now_ts - 180,
+                timestamp: today_ts(19, 57),
                 is_edited: false,
                 is_revoked: false,
                 sender_jid: Some("628000000003@s.whatsapp.net".to_string()),
                 sender_name: Some("Dedi".to_string()),
                 sender_phone: Some("+62 800-0000-0003".to_string()),
-                quoted_id: Some("demo-vd-2".to_string()),
+                quoted_id: Some("demo-vd-1".to_string()),
                 quoted_sender: Some("~ Andi Contoh".to_string()),
                 quoted_body: Some(
                     "Kalau strip symbols + lto = true + opt-level = 'z'...".to_string(),
@@ -606,7 +773,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 quoted_id: None,
                 quoted_sender: None,
                 quoted_body: None,
-                reaction: None,
+                reaction: Some("👍".to_string()),
                 ..Default::default()
             },
         ],
@@ -725,7 +892,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
         chat_grup_demo.clone(),
         GroupMetadata {
             chat_id: chat_grup_demo.clone(),
-            name: "Komunitas Demo".to_string(),
+            name: "Grup Demo Komunitas".to_string(),
             description: "Grup utama komunitas komunitas demo — ruang diskusi Rust, egui, WebAssembly, desktop performance, arsitektur aplikasi lokal-first, dan sesi bedah kode mingguan setiap hari Sabtu pukul 20.00 WIB.".to_string(),
             community_jid: Some(comm_demo_jid.clone()),
             community_name: Some("Komunitas Demo".to_string()),
@@ -962,9 +1129,24 @@ mod tests {
         assert!(snap.chats.iter().any(|c| c.chat_id.ends_with("@g.us")));
         assert!(!snap.messages.is_empty());
         assert!(snap.messages.iter().any(|m| m.quoted_body.is_some()));
-        assert!(snap.messages.iter().any(|m| m.reaction.is_some()));
-        assert!(snap.messages.iter().any(|m| m.msg_type == "document"));
-        assert!(snap.messages.iter().any(|m| m.body.contains("https://")));
+        assert!(snap
+            .store
+            .messages_by_chat
+            .values()
+            .flatten()
+            .any(|m| m.reaction.is_some()));
+        assert!(snap
+            .store
+            .messages_by_chat
+            .values()
+            .flatten()
+            .any(|m| m.msg_type == "document"));
+        assert!(snap
+            .store
+            .messages_by_chat
+            .values()
+            .flatten()
+            .any(|m| m.body.contains("https://")));
         assert!(snap.statuses.len() >= 2);
         assert!(!snap.security_events.is_empty());
     }
@@ -1046,13 +1228,11 @@ mod tests {
     #[test]
     fn parse_demo_cli_and_env_flags() {
         let base = vec!["wahadesk.exe".to_string()];
-        assert_eq!(parse_demo_config(&base, None, None), None);
-        assert_eq!(parse_demo_config(&base, Some("0"), None), None);
+        assert_eq!(parse_demo_config(&base, None, None, None, None), None);
+        assert_eq!(parse_demo_config(&base, Some("0"), None, None, None), None);
         assert_eq!(
-            parse_demo_config(&base, Some("1"), Some("kalender")),
-            Some(DemoConfig {
-                screen: DemoScreen::Kalender
-            })
+            parse_demo_config(&base, Some("1"), Some("kalender"), None, None),
+            Some(DemoConfig::new(DemoScreen::Kalender))
         );
 
         let args = vec![
@@ -1062,10 +1242,8 @@ mod tests {
             "14_media_hub_media".to_string(),
         ];
         assert_eq!(
-            parse_demo_config(&args, None, None),
-            Some(DemoConfig {
-                screen: DemoScreen::MediaHubMedia
-            })
+            parse_demo_config(&args, None, None, None, None),
+            Some(DemoConfig::new(DemoScreen::MediaHubMedia))
         );
 
         let eq_args = vec![
@@ -1073,10 +1251,119 @@ mod tests {
             "--demo-screen=login".to_string(),
         ];
         assert_eq!(
-            parse_demo_config(&eq_args, None, None),
-            Some(DemoConfig {
-                screen: DemoScreen::Login
+            parse_demo_config(&eq_args, None, None, None, None),
+            Some(DemoConfig::new(DemoScreen::Login))
+        );
+    }
+
+    #[test]
+    fn parse_screenshot_and_window_only_with_demo() {
+        // Tanpa demo: screenshot/window diabaikan.
+        let no_demo = vec![
+            "wahadesk.exe".to_string(),
+            "--screenshot=out.png".to_string(),
+            "--window=1440x900".to_string(),
+        ];
+        assert_eq!(parse_demo_config(&no_demo, None, None, None, None), None);
+        assert_eq!(
+            parse_demo_config(&no_demo, None, None, Some("env.png"), Some("1440x900")),
+            None
+        );
+
+        let args = vec![
+            "wahadesk.exe".to_string(),
+            "--demo-screen=03_chat_grup_demo".to_string(),
+            "--screenshot".to_string(),
+            "shots/03.png".to_string(),
+            "--window=1440x900".to_string(),
+        ];
+        let cfg = parse_demo_config(&args, None, None, Some("env.png"), Some("800x600"))
+            .expect("demo config");
+        assert_eq!(cfg.screen, DemoScreen::Chat);
+        assert_eq!(cfg.screenshot, Some(PathBuf::from("shots/03.png")));
+        assert_eq!(cfg.window, Some((1440, 900)));
+
+        // Env saja (bersama env demo) juga berlaku.
+        let cfg = parse_demo_config(
+            &base_args(),
+            Some("1"),
+            None,
+            Some("env.png"),
+            Some("1440X900"),
+        )
+        .expect("demo config dari env");
+        assert_eq!(cfg.screenshot, Some(PathBuf::from("env.png")));
+        assert_eq!(cfg.window, Some((1440, 900)));
+
+        assert_eq!(parse_window_size("1440x900"), Some((1440, 900)));
+        assert_eq!(parse_window_size("0x900"), None);
+        assert_eq!(parse_window_size("1440"), None);
+        assert_eq!(parse_window_size("abc"), None);
+    }
+
+    fn base_args() -> Vec<String> {
+        vec!["wahadesk.exe".to_string()]
+    }
+
+    #[test]
+    fn demo_screen_03_matches_figcraft_golden_data() {
+        use chrono::Timelike;
+        let snap = build_demo_snapshot();
+        let visible_names: Vec<&str> = snap
+            .chats
+            .iter()
+            .filter(|c| !c.is_archived && !c.is_channel)
+            .take(9)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            visible_names,
+            vec![
+                "Grup Pengembang Demo",
+                "@pengguna_demo (Anda)",
+                "Grup Demo Komunitas",
+                "Pameran Proyek Demo",
+                "Komunitas Kafe Demo",
+                "Grup Demo Komunitas #2",
+                "#KomunitasKota Demo",
+                "Ruang Kerja Demo",
+                "Kelompok Belajar Demo",
+            ]
+        );
+        let selected = snap
+            .chats
+            .iter()
+            .find(|c| c.chat_id == snap.selected_chat_id)
+            .expect("chat terpilih");
+        assert_eq!(selected.name, "Grup Demo Komunitas");
+        assert_eq!(selected.unread_count, 1);
+        assert!(selected.community_jid.is_some());
+
+        assert_eq!(snap.messages.len(), 3);
+        let senders: Vec<Option<&str>> = snap
+            .messages
+            .iter()
+            .map(|m| m.sender_name.as_deref())
+            .collect();
+        assert_eq!(senders, vec![Some("Andi Contoh"), Some("Rani"), Some("Dedi")]);
+        let times: Vec<(u32, u32)> = snap
+            .messages
+            .iter()
+            .map(|m| {
+                let dt = Local
+                    .timestamp_opt(m.timestamp, 0)
+                    .single()
+                    .expect("timestamp valid");
+                (dt.hour(), dt.minute())
             })
+            .collect();
+        assert_eq!(times, vec![(19, 52), (19, 55), (19, 57)]);
+        assert!(snap.messages[0].body.contains("strip symbols"));
+        assert_eq!(snap.messages[0].quoted_sender.as_deref(), Some("~ Gi"));
+        assert!(snap.messages[2].body.contains("wajib bikin issue"));
+        assert_eq!(
+            snap.messages[2].quoted_sender.as_deref(),
+            Some("~ Andi Contoh")
         );
     }
 }

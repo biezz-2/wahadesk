@@ -9,11 +9,36 @@ mod worker;
 
 use directories::ProjectDirs;
 use eframe::egui;
+use eframe::App as _;
 use std::path::PathBuf;
 
 use app_state::WahaDeskApp;
-use demo::parse_demo_config;
+use demo::{parse_demo_config, ScreenshotHarness};
 use theme::{apply_figcraft_dark_theme, configure_fonts, WINDOW_DEFAULT_H, WINDOW_DEFAULT_W};
+
+/// Wrapper tipis agar harness screenshot berjalan tanpa hook di
+/// `app_state.rs`: render aplikasi seperti biasa, lalu tick harness.
+struct HarnessApp {
+    inner: WahaDeskApp,
+    screenshot: Option<ScreenshotHarness>,
+}
+
+impl eframe::App for HarnessApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.inner.update(ctx, frame);
+        if let Some(harness) = self.screenshot.as_mut() {
+            harness.tick(ctx);
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.inner.save(storage);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.inner.on_exit(gl);
+    }
+}
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
@@ -26,7 +51,24 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let env_demo = std::env::var("WAHADESK_DEMO").ok();
     let env_screen = std::env::var("WAHADESK_DEMO_SCREEN").ok();
-    let demo_cfg = parse_demo_config(&args, env_demo.as_deref(), env_screen.as_deref());
+    let env_screenshot = std::env::var("WAHADESK_SCREENSHOT").ok();
+    let env_window = std::env::var("WAHADESK_WINDOW").ok();
+    let demo_cfg = parse_demo_config(
+        &args,
+        env_demo.as_deref(),
+        env_screen.as_deref(),
+        env_screenshot.as_deref(),
+        env_window.as_deref(),
+    );
+    if demo_cfg.is_none()
+        && args.iter().any(|a| {
+            a == "--screenshot" || a.starts_with("--screenshot=") || a.starts_with("--window")
+        })
+    {
+        eprintln!(
+            "[wahadesk-screenshot] --screenshot/--window hanya aktif bersama --demo; diabaikan"
+        );
+    }
 
     let db_path = default_db_path();
     let title = if demo_cfg.is_some() {
@@ -34,11 +76,34 @@ fn main() -> eframe::Result<()> {
     } else {
         "WahaDesk"
     };
+    // Ukuran jendela harness: --window=1440x900 (hanya mode demo).
+    // Bila screenshot diminta tanpa --window, pakai ukuran golden 1440x900.
+    let (window_w, window_h) = match demo_cfg.as_ref() {
+        Some(cfg) => match cfg.window {
+            Some((w, h)) => (w as f32, h as f32),
+            None => (WINDOW_DEFAULT_W, WINDOW_DEFAULT_H),
+        },
+        None => (WINDOW_DEFAULT_W, WINDOW_DEFAULT_H),
+    };
+    let screenshot_mode = demo_cfg
+        .as_ref()
+        .map(|cfg| cfg.screenshot.is_some())
+        .unwrap_or(false);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([window_w, window_h])
+        .with_title(title);
+    if screenshot_mode {
+        // Kunci ukuran agar PNG persis ukuran yang diminta (poin logis;
+        // piksel fisik = poin x pixels_per_point, jadi pakai scaling 100%).
+        viewport = viewport
+            .with_min_inner_size([window_w, window_h])
+            .with_max_inner_size([window_w, window_h])
+            .with_resizable(false);
+    } else {
+        viewport = viewport.with_min_inner_size([900.0, 580.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([WINDOW_DEFAULT_W, WINDOW_DEFAULT_H])
-            .with_min_inner_size([900.0, 580.0])
-            .with_title(title),
+        viewport,
         ..Default::default()
     };
 
@@ -48,11 +113,17 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
             apply_figcraft_dark_theme(&cc.egui_ctx);
-            let app = match demo_cfg {
-                Some(cfg) => WahaDeskApp::new_demo(cc.egui_ctx.clone(), cfg),
-                None => WahaDeskApp::new(cc.egui_ctx.clone(), db_path),
+            let (app, screenshot) = match demo_cfg {
+                Some(cfg) => {
+                    let screenshot = cfg.screenshot.clone().map(ScreenshotHarness::new);
+                    (WahaDeskApp::new_demo(cc.egui_ctx.clone(), cfg), screenshot)
+                }
+                None => (WahaDeskApp::new(cc.egui_ctx.clone(), db_path), None),
             };
-            Ok(Box::new(app))
+            Ok(Box::new(HarnessApp {
+                inner: app,
+                screenshot,
+            }))
         }),
     )
 }

@@ -1,0 +1,3914 @@
+{
+  "screen": "03",
+  "root_id": "963",
+  "root_name": "WhatsApp Web — Chat (Grup Demo Komunitas)",
+  "canvas_position": {
+    "x": 3040.0,
+    "y": 0.0
+  },
+  "width": 1440.0,
+  "height": 900.0,
+  "node_count": 197,
+  "nodes": [
+    {
+      "id": "963",
+      "name": "WhatsApp Web — Chat (Grup Demo Komunitas)",
+      "type": "frame",
+      "depth": 0,
+      "parent_id": null,
+      "rect": {
+        "x": 0.0,
+        "y": 0.0,
+        "width": 1440.0,
+        "height": 900.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#161717",
+      "fills": [
+        "#161717"
+      ]
+    },
+    {
+      "id": "964",
+      "name": "Col 1 - Left Navigation Rail",
+      "type": "frame",
+      "depth": 1,
+      "parent_id": "963",
+      "rect": {
+        "x": 0.0,
+        "y": 0.0,
+        "width": 64.0,
+        "height": 900.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#1D1F1F",
+      "fills": [
+        "#1D1F1F"
+      ]
+    },
+    {
+      "id": "965",
+      "name": "Rail Top Group",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "964",
+      "rect": {
+        "x": 11.5,
+        "y": 12.0,
+        "width": 40.0,
+        "height": 231.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "966",
+      "name": "Nav - Chat (Active)",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "965",
+      "rect": {
+        "x": 11.5,
+        "y": 12.0,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "967",
+      "name": "Chat Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "966",
+      "rect": {
+        "x": 23.5,
+        "y": 24.0,
+        "width": 20.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "968",
+      "name": "Unread Badge 6",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "966",
+      "rect": {
+        "x": 33.5,
+        "y": 14.0,
+        "width": 18.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "969",
+      "name": "Badge Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "968",
+      "rect": {
+        "x": 39.5,
+        "y": 17.0,
+        "width": 6.0,
+        "height": 12.0
+      },
+      "text": "6",
+      "font": {
+        "family": "Inter",
+        "size": 10.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#0A0A0A",
+      "fills": [
+        "#0A0A0A"
+      ]
+    },
+    {
+      "id": "970",
+      "name": "Nav - Status",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "965",
+      "rect": {
+        "x": 11.5,
+        "y": 58.0,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "971",
+      "name": "Status Ring",
+      "type": "ellipse",
+      "depth": 4,
+      "parent_id": "970",
+      "rect": {
+        "x": 21.5,
+        "y": 68.0,
+        "width": 20.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "972",
+      "name": "Status Dot",
+      "type": "ellipse",
+      "depth": 4,
+      "parent_id": "970",
+      "rect": {
+        "x": 35.5,
+        "y": 64.0,
+        "width": 10.0,
+        "height": 10.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "973",
+      "name": "Nav - Saluran",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "965",
+      "rect": {
+        "x": 11.5,
+        "y": 104.0,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "974",
+      "name": "Channels Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "973",
+      "rect": {
+        "x": 23.5,
+        "y": 116.0,
+        "width": 20.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "975",
+      "name": "Channels Dot",
+      "type": "ellipse",
+      "depth": 4,
+      "parent_id": "973",
+      "rect": {
+        "x": 35.5,
+        "y": 110.0,
+        "width": 10.0,
+        "height": 10.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "976",
+      "name": "Nav - Komunitas",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "965",
+      "rect": {
+        "x": 11.5,
+        "y": 150.0,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "977",
+      "name": "Communities Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "976",
+      "rect": {
+        "x": 21.5,
+        "y": 166.0,
+        "width": 22.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "978",
+      "name": "Rail Divider",
+      "type": "rectangle",
+      "depth": 3,
+      "parent_id": "965",
+      "rect": {
+        "x": 17.5,
+        "y": 196.0,
+        "width": 28.0,
+        "height": 1.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "979",
+      "name": "Nav - Meta AI",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "965",
+      "rect": {
+        "x": 11.5,
+        "y": 203.0,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "980",
+      "name": "Meta AI Ring",
+      "type": "ellipse",
+      "depth": 4,
+      "parent_id": "979",
+      "rect": {
+        "x": 20.5,
+        "y": 212.0,
+        "width": 22.0,
+        "height": 22.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "981",
+      "name": "Rail Bottom Group",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "964",
+      "rect": {
+        "x": 11.5,
+        "y": 802.0,
+        "width": 40.0,
+        "height": 86.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "982",
+      "name": "Nav - Media",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "981",
+      "rect": {
+        "x": 11.5,
+        "y": 802.0,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "983",
+      "name": "Media Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "982",
+      "rect": {
+        "x": 25.5,
+        "y": 816.0,
+        "width": 18.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "984",
+      "name": "Nav - Anda",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "981",
+      "rect": {
+        "x": 11.5,
+        "y": 848.0,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "985",
+      "name": "Avatar Anda",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "984",
+      "rect": {
+        "x": 18.5,
+        "y": 855.0,
+        "width": 26.0,
+        "height": 26.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#35271E",
+      "fills": [
+        "#35271E"
+      ]
+    },
+    {
+      "id": "986",
+      "name": "Initials",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "985",
+      "rect": {
+        "x": 27.5,
+        "y": 861.5,
+        "width": 8.0,
+        "height": 13.0
+      },
+      "text": "B",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#DBA685",
+      "fills": [
+        "#DBA685"
+      ]
+    },
+    {
+      "id": "987",
+      "name": "Col 2 - Chat List Panel",
+      "type": "frame",
+      "depth": 1,
+      "parent_id": "963",
+      "rect": {
+        "x": 64.0,
+        "y": 0.0,
+        "width": 412.0,
+        "height": 900.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#161717",
+      "fills": [
+        "#161717"
+      ]
+    },
+    {
+      "id": "988",
+      "name": "Chat List Header",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "987",
+      "rect": {
+        "x": 64.0,
+        "y": 0.0,
+        "width": 411.0,
+        "height": 64.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "989",
+      "name": "WahaDesk Wordmark",
+      "type": "text",
+      "depth": 3,
+      "parent_id": "988",
+      "rect": {
+        "x": 84.0,
+        "y": 19.0,
+        "width": 120.0,
+        "height": 26.0
+      },
+      "text": "WahaDesk",
+      "font": {
+        "family": "Inter",
+        "size": 22.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "990",
+      "name": "Header Actions",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "988",
+      "rect": {
+        "x": 377.0,
+        "y": 14.0,
+        "width": 80.0,
+        "height": 36.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "991",
+      "name": "New Chat FAB",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "990",
+      "rect": {
+        "x": 377.0,
+        "y": 14.0,
+        "width": 36.0,
+        "height": 36.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "992",
+      "name": "New Chat Icon",
+      "type": "vector",
+      "depth": 5,
+      "parent_id": "991",
+      "rect": {
+        "x": 387.0,
+        "y": 24.0,
+        "width": 16.0,
+        "height": 16.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#0A0A0A",
+      "fills": [
+        "#0A0A0A"
+      ]
+    },
+    {
+      "id": "993",
+      "name": "Menu Button",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "990",
+      "rect": {
+        "x": 421.0,
+        "y": 14.0,
+        "width": 36.0,
+        "height": 36.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "994",
+      "name": "More Icon",
+      "type": "vector",
+      "depth": 5,
+      "parent_id": "993",
+      "rect": {
+        "x": 437.0,
+        "y": 24.0,
+        "width": 4.0,
+        "height": 16.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "995",
+      "name": "Search Bar Container",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "987",
+      "rect": {
+        "x": 64.0,
+        "y": 64.0,
+        "width": 411.0,
+        "height": 48.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "996",
+      "name": "Search Pill",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "995",
+      "rect": {
+        "x": 80.0,
+        "y": 64.0,
+        "width": 379.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "997",
+      "name": "Search Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "996",
+      "rect": {
+        "x": 94.0,
+        "y": 76.0,
+        "width": 16.0,
+        "height": 16.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "998",
+      "name": "Search Placeholder",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "996",
+      "rect": {
+        "x": 122.0,
+        "y": 76.0,
+        "width": 176.0,
+        "height": 16.0
+      },
+      "text": "Cari atau mulai obrolan baru",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "999",
+      "name": "Filter Chips Row",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "987",
+      "rect": {
+        "x": 64.0,
+        "y": 112.0,
+        "width": 411.0,
+        "height": 44.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1000",
+      "name": "Chip - Semua (Active)",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "999",
+      "rect": {
+        "x": 80.0,
+        "y": 115.0,
+        "width": 65.0,
+        "height": 32.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#103529",
+      "fills": [
+        "#103529"
+      ]
+    },
+    {
+      "id": "1001",
+      "name": "Label",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1000",
+      "rect": {
+        "x": 92.0,
+        "y": 123.5,
+        "width": 41.0,
+        "height": 15.0
+      },
+      "text": "Semua",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#D9FDD3",
+      "fills": [
+        "#D9FDD3"
+      ]
+    },
+    {
+      "id": "1002",
+      "name": "Chip - Belum dibaca",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "999",
+      "rect": {
+        "x": 151.0,
+        "y": 115.0,
+        "width": 116.0,
+        "height": 32.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1003",
+      "name": "Label",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1002",
+      "rect": {
+        "x": 164.0,
+        "y": 123.5,
+        "width": 90.0,
+        "height": 15.0
+      },
+      "text": "Belum dibaca 6",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1004",
+      "name": "Chip - Favorit",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "999",
+      "rect": {
+        "x": 273.0,
+        "y": 115.0,
+        "width": 66.0,
+        "height": 32.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1005",
+      "name": "Label",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1004",
+      "rect": {
+        "x": 286.0,
+        "y": 123.5,
+        "width": 40.0,
+        "height": 15.0
+      },
+      "text": "Favorit",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1006",
+      "name": "Chip - Grup",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "999",
+      "rect": {
+        "x": 345.0,
+        "y": 115.0,
+        "width": 65.0,
+        "height": 32.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1007",
+      "name": "Label",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1006",
+      "rect": {
+        "x": 358.0,
+        "y": 123.5,
+        "width": 39.0,
+        "height": 15.0
+      },
+      "text": "Grup 5",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1008",
+      "name": "Archived Row",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "987",
+      "rect": {
+        "x": 64.0,
+        "y": 156.0,
+        "width": 411.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1009",
+      "name": "Archive Left",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1008",
+      "rect": {
+        "x": 86.0,
+        "y": 170.0,
+        "width": 106.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1010",
+      "name": "Archive Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "1009",
+      "rect": {
+        "x": 86.0,
+        "y": 171.0,
+        "width": 16.0,
+        "height": 16.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1011",
+      "name": "Diarsipkan Label",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1009",
+      "rect": {
+        "x": 120.0,
+        "y": 170.0,
+        "width": 72.0,
+        "height": 18.0
+      },
+      "text": "Diarsipkan",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Medium"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1012",
+      "name": "Archive Count",
+      "type": "text",
+      "depth": 3,
+      "parent_id": "1008",
+      "rect": {
+        "x": 439.0,
+        "y": 172.0,
+        "width": 14.0,
+        "height": 14.0
+      },
+      "text": "34",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1013",
+      "name": "Chat Rows List",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "987",
+      "rect": {
+        "x": 64.0,
+        "y": 202.0,
+        "width": 411.0,
+        "height": 638.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1014",
+      "name": "Row - Grup Pengembang Demo",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 202.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1015",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1014",
+      "rect": {
+        "x": 84.0,
+        "y": 213.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#092642",
+      "fills": [
+        "#092642"
+      ]
+    },
+    {
+      "id": "1016",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1015",
+      "rect": {
+        "x": 100.0,
+        "y": 227.0,
+        "width": 14.0,
+        "height": 18.0
+      },
+      "text": "D!",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#53A6FD",
+      "fills": [
+        "#53A6FD"
+      ]
+    },
+    {
+      "id": "1017",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1014",
+      "rect": {
+        "x": 142.0,
+        "y": 217.5,
+        "width": 313.0,
+        "height": 37.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1018",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1017",
+      "rect": {
+        "x": 142.0,
+        "y": 217.5,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1019",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1018",
+      "rect": {
+        "x": 142.0,
+        "y": 217.5,
+        "width": 86.0,
+        "height": 18.0
+      },
+      "text": "Grup Pengembang Demo",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Medium"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1020",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1018",
+      "rect": {
+        "x": 412.0,
+        "y": 220.0,
+        "width": 43.0,
+        "height": 13.0
+      },
+      "text": "6.17 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1021",
+      "name": "Bottom Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1017",
+      "rect": {
+        "x": 142.0,
+        "y": 239.5,
+        "width": 313.0,
+        "height": 15.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1022",
+      "name": "Preview",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1021",
+      "rect": {
+        "x": 142.0,
+        "y": 239.5,
+        "width": 245.0,
+        "height": 15.0
+      },
+      "text": "~Admin: Update jadwal meetup bulan ini...",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1023",
+      "name": "Pin Icon",
+      "type": "vector",
+      "depth": 6,
+      "parent_id": "1021",
+      "rect": {
+        "x": 445.0,
+        "y": 241.0,
+        "width": 10.0,
+        "height": 12.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1024",
+      "name": "Row - @pengguna_demo (Anda)",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 272.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1025",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1024",
+      "rect": {
+        "x": 84.0,
+        "y": 283.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#35271E",
+      "fills": [
+        "#35271E"
+      ]
+    },
+    {
+      "id": "1026",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1025",
+      "rect": {
+        "x": 102.0,
+        "y": 297.0,
+        "width": 10.0,
+        "height": 18.0
+      },
+      "text": "B",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#DBA685",
+      "fills": [
+        "#DBA685"
+      ]
+    },
+    {
+      "id": "1027",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1024",
+      "rect": {
+        "x": 142.0,
+        "y": 287.5,
+        "width": 313.0,
+        "height": 37.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1028",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1027",
+      "rect": {
+        "x": 142.0,
+        "y": 287.5,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1029",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1028",
+      "rect": {
+        "x": 142.0,
+        "y": 287.5,
+        "width": 113.0,
+        "height": 18.0
+      },
+      "text": "@pengguna_demo (Anda)",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Medium"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1030",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1028",
+      "rect": {
+        "x": 426.0,
+        "y": 290.0,
+        "width": 29.0,
+        "height": 13.0
+      },
+      "text": "Senin",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1031",
+      "name": "Bottom Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1027",
+      "rect": {
+        "x": 142.0,
+        "y": 309.5,
+        "width": 313.0,
+        "height": 15.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1032",
+      "name": "Preview",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1031",
+      "rect": {
+        "x": 142.0,
+        "y": 309.5,
+        "width": 53.0,
+        "height": 15.0
+      },
+      "text": "✓✓ Foto",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#53BDEB",
+      "fills": [
+        "#53BDEB"
+      ]
+    },
+    {
+      "id": "1033",
+      "name": "Pin Icon",
+      "type": "vector",
+      "depth": 6,
+      "parent_id": "1031",
+      "rect": {
+        "x": 445.0,
+        "y": 311.0,
+        "width": 10.0,
+        "height": 12.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1034",
+      "name": "Row - Grup Demo Komunitas (Selected)",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 64.0,
+        "y": 342.0,
+        "width": 411.0,
+        "height": 84.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1035",
+      "name": "Stacked Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1034",
+      "rect": {
+        "x": 84.0,
+        "y": 361.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1036",
+      "name": "Community Squircle",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1035",
+      "rect": {
+        "x": 84.0,
+        "y": 361.0,
+        "width": 30.0,
+        "height": 30.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#092642",
+      "fills": [
+        "#092642"
+      ]
+    },
+    {
+      "id": "1037",
+      "name": "Comm Text",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1036",
+      "rect": {
+        "x": 95.0,
+        "y": 369.5,
+        "width": 8.0,
+        "height": 13.0
+      },
+      "text": "V",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#53A6FD",
+      "fills": [
+        "#53A6FD"
+      ]
+    },
+    {
+      "id": "1038",
+      "name": "Subgroup Circle",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1035",
+      "rect": {
+        "x": 100.0,
+        "y": 377.0,
+        "width": 30.0,
+        "height": 30.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#103529",
+      "fills": [
+        "#103529"
+      ]
+    },
+    {
+      "id": "1039",
+      "name": "Sub Text",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1038",
+      "rect": {
+        "x": 107.5,
+        "y": 385.5,
+        "width": 15.0,
+        "height": 13.0
+      },
+      "text": "VD",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1040",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1034",
+      "rect": {
+        "x": 142.0,
+        "y": 357.5,
+        "width": 313.0,
+        "height": 53.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1041",
+      "name": "Community Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1040",
+      "rect": {
+        "x": 142.0,
+        "y": 357.5,
+        "width": 313.0,
+        "height": 14.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1042",
+      "name": "Community Label",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1041",
+      "rect": {
+        "x": 142.0,
+        "y": 357.5,
+        "width": 195.0,
+        "height": 14.0
+      },
+      "text": "Komunitas Pengembang Demo (Komunitas Demo...",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1043",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1041",
+      "rect": {
+        "x": 412.0,
+        "y": 358.0,
+        "width": 43.0,
+        "height": 13.0
+      },
+      "text": "7.57 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1044",
+      "name": "Title",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1040",
+      "rect": {
+        "x": 142.0,
+        "y": 374.5,
+        "width": 76.0,
+        "height": 18.0
+      },
+      "text": "Grup Demo Komunitas",
+      "font": {
+        "family": "Inter",
+        "size": 15.5,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1045",
+      "name": "Preview",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1040",
+      "rect": {
+        "x": 142.0,
+        "y": 395.5,
+        "width": 264.0,
+        "height": 15.0
+      },
+      "text": "~Dedi: wajib bikin issue biar binary nya kecil...",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1046",
+      "name": "Row - Pameran Proyek Demo",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 428.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1047",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1046",
+      "rect": {
+        "x": 84.0,
+        "y": 439.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#242447",
+      "fills": [
+        "#242447"
+      ]
+    },
+    {
+      "id": "1048",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1047",
+      "rect": {
+        "x": 98.0,
+        "y": 454.0,
+        "width": 18.0,
+        "height": 16.0
+      },
+      "text": "PS",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#A791FF",
+      "fills": [
+        "#A791FF"
+      ]
+    },
+    {
+      "id": "1049",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1046",
+      "rect": {
+        "x": 142.0,
+        "y": 443.5,
+        "width": 313.0,
+        "height": 37.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1050",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1049",
+      "rect": {
+        "x": 142.0,
+        "y": 443.5,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1051",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1050",
+      "rect": {
+        "x": 142.0,
+        "y": 443.5,
+        "width": 195.0,
+        "height": 18.0
+      },
+      "text": "Grup Demo Komunitas - Project Showc...",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Medium"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1052",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1050",
+      "rect": {
+        "x": 412.0,
+        "y": 446.0,
+        "width": 43.0,
+        "height": 13.0
+      },
+      "text": "7.30 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1053",
+      "name": "Preview",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1049",
+      "rect": {
+        "x": 142.0,
+        "y": 465.5,
+        "width": 247.0,
+        "height": 15.0
+      },
+      "text": "~Fajar: barusan deploy v2.1 ke production!",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1054",
+      "name": "Row - Komunitas Kafe Demo",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 498.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1055",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1054",
+      "rect": {
+        "x": 84.0,
+        "y": 509.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#35221E",
+      "fills": [
+        "#35221E"
+      ]
+    },
+    {
+      "id": "1056",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1055",
+      "rect": {
+        "x": 98.0,
+        "y": 524.0,
+        "width": 18.0,
+        "height": 16.0
+      },
+      "text": "TC",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#FC9775",
+      "fills": [
+        "#FC9775"
+      ]
+    },
+    {
+      "id": "1057",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1054",
+      "rect": {
+        "x": 142.0,
+        "y": 511.0,
+        "width": 313.0,
+        "height": 42.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1058",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1057",
+      "rect": {
+        "x": 142.0,
+        "y": 511.0,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1059",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1058",
+      "rect": {
+        "x": 142.0,
+        "y": 511.0,
+        "width": 158.0,
+        "height": 18.0
+      },
+      "text": "Komunitas Kafe Demo",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1060",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1058",
+      "rect": {
+        "x": 411.0,
+        "y": 513.5,
+        "width": 44.0,
+        "height": 13.0
+      },
+      "text": "6.35 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1061",
+      "name": "Bottom Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1057",
+      "rect": {
+        "x": 142.0,
+        "y": 533.0,
+        "width": 313.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1062",
+      "name": "Preview",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1061",
+      "rect": {
+        "x": 142.0,
+        "y": 535.5,
+        "width": 228.0,
+        "height": 15.0
+      },
+      "text": "Lowongan Frontend Engineer Remote...",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1063",
+      "name": "Unread Badge",
+      "type": "frame",
+      "depth": 6,
+      "parent_id": "1061",
+      "rect": {
+        "x": 435.0,
+        "y": 533.0,
+        "width": 20.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1064",
+      "name": "Count",
+      "type": "text",
+      "depth": 7,
+      "parent_id": "1063",
+      "rect": {
+        "x": 441.5,
+        "y": 536.5,
+        "width": 7.0,
+        "height": 13.0
+      },
+      "text": "4",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#0A0A0A",
+      "fills": [
+        "#0A0A0A"
+      ]
+    },
+    {
+      "id": "1065",
+      "name": "Row - Grup Demo Komunitas #2",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 568.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1066",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1065",
+      "rect": {
+        "x": 84.0,
+        "y": 579.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#092C3D",
+      "fills": [
+        "#092C3D"
+      ]
+    },
+    {
+      "id": "1067",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1066",
+      "rect": {
+        "x": 98.5,
+        "y": 594.0,
+        "width": 17.0,
+        "height": 16.0
+      },
+      "text": "#2",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#53BDEB",
+      "fills": [
+        "#53BDEB"
+      ]
+    },
+    {
+      "id": "1068",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1065",
+      "rect": {
+        "x": 142.0,
+        "y": 581.0,
+        "width": 313.0,
+        "height": 42.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1069",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1068",
+      "rect": {
+        "x": 142.0,
+        "y": 581.0,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1070",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1069",
+      "rect": {
+        "x": 142.0,
+        "y": 581.0,
+        "width": 104.0,
+        "height": 18.0
+      },
+      "text": "Grup Demo Komunitas - #2",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1071",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1069",
+      "rect": {
+        "x": 411.0,
+        "y": 583.5,
+        "width": 44.0,
+        "height": 13.0
+      },
+      "text": "7.30 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1072",
+      "name": "Bottom Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1068",
+      "rect": {
+        "x": 142.0,
+        "y": 603.0,
+        "width": 313.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1073",
+      "name": "Preview",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1072",
+      "rect": {
+        "x": 142.0,
+        "y": 605.5,
+        "width": 192.0,
+        "height": 15.0
+      },
+      "text": "~Fajar: cek PR terbaru dong guys",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1074",
+      "name": "Unread Badge",
+      "type": "frame",
+      "depth": 6,
+      "parent_id": "1072",
+      "rect": {
+        "x": 435.0,
+        "y": 603.0,
+        "width": 20.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1075",
+      "name": "Count",
+      "type": "text",
+      "depth": 7,
+      "parent_id": "1074",
+      "rect": {
+        "x": 441.5,
+        "y": 606.5,
+        "width": 7.0,
+        "height": 13.0
+      },
+      "text": "1",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#0A0A0A",
+      "fills": [
+        "#0A0A0A"
+      ]
+    },
+    {
+      "id": "1076",
+      "name": "Row - #KomunitasKota Demo",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 638.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1077",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1076",
+      "rect": {
+        "x": 84.0,
+        "y": 649.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#36192A",
+      "fills": [
+        "#36192A"
+      ]
+    },
+    {
+      "id": "1078",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1077",
+      "rect": {
+        "x": 97.5,
+        "y": 664.5,
+        "width": 19.0,
+        "height": 15.0
+      },
+      "text": "WF",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#FF72A1",
+      "fills": [
+        "#FF72A1"
+      ]
+    },
+    {
+      "id": "1079",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1076",
+      "rect": {
+        "x": 142.0,
+        "y": 651.0,
+        "width": 313.0,
+        "height": 42.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1080",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1079",
+      "rect": {
+        "x": 142.0,
+        "y": 651.0,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1081",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1080",
+      "rect": {
+        "x": 142.0,
+        "y": 651.0,
+        "width": 121.0,
+        "height": 18.0
+      },
+      "text": "#KomunitasKota Demo",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1082",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1080",
+      "rect": {
+        "x": 411.0,
+        "y": 653.5,
+        "width": 44.0,
+        "height": 13.0
+      },
+      "text": "4.33 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1083",
+      "name": "Bottom Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1079",
+      "rect": {
+        "x": 142.0,
+        "y": 673.0,
+        "width": 313.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1084",
+      "name": "Preview",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1083",
+      "rect": {
+        "x": 142.0,
+        "y": 675.5,
+        "width": 197.0,
+        "height": 15.0
+      },
+      "text": "~Maya: besok jadi di alun-alun jam 10?",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1085",
+      "name": "Unread Badge",
+      "type": "frame",
+      "depth": 6,
+      "parent_id": "1083",
+      "rect": {
+        "x": 435.0,
+        "y": 673.0,
+        "width": 20.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1086",
+      "name": "Count",
+      "type": "text",
+      "depth": 7,
+      "parent_id": "1085",
+      "rect": {
+        "x": 441.5,
+        "y": 676.5,
+        "width": 7.0,
+        "height": 13.0
+      },
+      "text": "7",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#0A0A0A",
+      "fills": [
+        "#0A0A0A"
+      ]
+    },
+    {
+      "id": "1087",
+      "name": "Row - Ruang Kerja Demo",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 708.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1088",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1087",
+      "rect": {
+        "x": 84.0,
+        "y": 719.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#103529",
+      "fills": [
+        "#103529"
+      ]
+    },
+    {
+      "id": "1089",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1088",
+      "rect": {
+        "x": 97.5,
+        "y": 734.0,
+        "width": 19.0,
+        "height": 16.0
+      },
+      "text": "HZ",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#25D366",
+      "fills": [
+        "#25D366"
+      ]
+    },
+    {
+      "id": "1090",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1087",
+      "rect": {
+        "x": 142.0,
+        "y": 723.5,
+        "width": 313.0,
+        "height": 37.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1091",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1090",
+      "rect": {
+        "x": 142.0,
+        "y": 723.5,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1092",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1091",
+      "rect": {
+        "x": 142.0,
+        "y": 723.5,
+        "width": 75.0,
+        "height": 18.0
+      },
+      "text": "Ruang Kerja Demo",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Medium"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1093",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1091",
+      "rect": {
+        "x": 412.0,
+        "y": 726.0,
+        "width": 43.0,
+        "height": 13.0
+      },
+      "text": "4.24 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1094",
+      "name": "Preview",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1090",
+      "rect": {
+        "x": 142.0,
+        "y": 745.5,
+        "width": 154.0,
+        "height": 15.0
+      },
+      "text": "Siap, nanti dikabari ya mas",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1095",
+      "name": "Row - Kelompok Belajar Demo",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1013",
+      "rect": {
+        "x": 72.0,
+        "y": 778.0,
+        "width": 395.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1096",
+      "name": "Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1095",
+      "rect": {
+        "x": 84.0,
+        "y": 789.0,
+        "width": 46.0,
+        "height": 46.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#242447",
+      "fills": [
+        "#242447"
+      ]
+    },
+    {
+      "id": "1097",
+      "name": "Avatar Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1096",
+      "rect": {
+        "x": 98.0,
+        "y": 804.0,
+        "width": 18.0,
+        "height": 16.0
+      },
+      "text": "SC",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#A791FF",
+      "fills": [
+        "#A791FF"
+      ]
+    },
+    {
+      "id": "1098",
+      "name": "Content",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1095",
+      "rect": {
+        "x": 142.0,
+        "y": 793.5,
+        "width": 313.0,
+        "height": 37.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1099",
+      "name": "Top Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1098",
+      "rect": {
+        "x": 142.0,
+        "y": 793.5,
+        "width": 313.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1100",
+      "name": "Title",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1099",
+      "rect": {
+        "x": 142.0,
+        "y": 793.5,
+        "width": 95.0,
+        "height": 18.0
+      },
+      "text": "Kelompok Belajar Demo",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Medium"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1101",
+      "name": "Time",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1099",
+      "rect": {
+        "x": 412.0,
+        "y": 796.0,
+        "width": 43.0,
+        "height": 13.0
+      },
+      "text": "7.06 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1102",
+      "name": "Preview",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1098",
+      "rect": {
+        "x": 142.0,
+        "y": 815.5,
+        "width": 237.0,
+        "height": 15.0
+      },
+      "text": "Materi algoritma sudah diupload ke Drive",
+      "font": {
+        "family": "Inter",
+        "size": 13.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1107",
+      "name": "Col 3 - Main Conversation Panel",
+      "type": "frame",
+      "depth": 1,
+      "parent_id": "963",
+      "rect": {
+        "x": 476.0,
+        "y": 0.0,
+        "width": 964.0,
+        "height": 900.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#161717",
+      "fills": [
+        "#161717"
+      ]
+    },
+    {
+      "id": "1108",
+      "name": "Chat Header",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "1107",
+      "rect": {
+        "x": 476.0,
+        "y": 0.0,
+        "width": 963.0,
+        "height": 64.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#161717",
+      "fills": [
+        "#161717"
+      ]
+    },
+    {
+      "id": "1109",
+      "name": "Header Left",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1108",
+      "rect": {
+        "x": 492.0,
+        "y": 11.5,
+        "width": 266.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1110",
+      "name": "Group Avatar",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1109",
+      "rect": {
+        "x": 492.0,
+        "y": 11.5,
+        "width": 40.0,
+        "height": 40.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#103529",
+      "fills": [
+        "#103529"
+      ]
+    },
+    {
+      "id": "1111",
+      "name": "VD Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1110",
+      "rect": {
+        "x": 502.5,
+        "y": 23.5,
+        "width": 19.0,
+        "height": 16.0
+      },
+      "text": "VD",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Bold"
+      },
+      "fill_hex": "#21C063",
+      "fills": [
+        "#21C063"
+      ]
+    },
+    {
+      "id": "1112",
+      "name": "Header Titles",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1109",
+      "rect": {
+        "x": 544.0,
+        "y": 14.0,
+        "width": 214.0,
+        "height": 35.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1113",
+      "name": "Group Title",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1112",
+      "rect": {
+        "x": 544.0,
+        "y": 14.0,
+        "width": 79.0,
+        "height": 19.0
+      },
+      "text": "Grup Demo Komunitas",
+      "font": {
+        "family": "Inter",
+        "size": 16.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1114",
+      "name": "Members Subtitle",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1112",
+      "rect": {
+        "x": 544.0,
+        "y": 35.0,
+        "width": 214.0,
+        "height": 14.0
+      },
+      "text": "Anda, ~Gi, ~Muh, ~Andi Contoh, +62 898...",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1115",
+      "name": "Header Right Actions",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1108",
+      "rect": {
+        "x": 1332.0,
+        "y": 21.5,
+        "width": 89.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1116",
+      "name": "Video Call Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "1115",
+      "rect": {
+        "x": 1332.0,
+        "y": 23.5,
+        "width": 20.0,
+        "height": 16.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1117",
+      "name": "Divider",
+      "type": "rectangle",
+      "depth": 4,
+      "parent_id": "1115",
+      "rect": {
+        "x": 1368.0,
+        "y": 21.5,
+        "width": 1.0,
+        "height": 20.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1118",
+      "name": "Search Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "1115",
+      "rect": {
+        "x": 1385.0,
+        "y": 23.5,
+        "width": 16.0,
+        "height": 16.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1119",
+      "name": "More Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "1115",
+      "rect": {
+        "x": 1417.0,
+        "y": 23.5,
+        "width": 4.0,
+        "height": 16.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1120",
+      "name": "Messages Area",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "1107",
+      "rect": {
+        "x": 476.0,
+        "y": 64.0,
+        "width": 963.0,
+        "height": 768.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#161717",
+      "fills": [
+        "#161717"
+      ]
+    },
+    {
+      "id": "1121",
+      "name": "System Notice Pill",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1120",
+      "rect": {
+        "x": 733.5,
+        "y": 80.0,
+        "width": 448.0,
+        "height": 42.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#1D1F1F",
+      "fills": [
+        "#1D1F1F"
+      ]
+    },
+    {
+      "id": "1122",
+      "name": "Notice Text",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1121",
+      "rect": {
+        "x": 747.5,
+        "y": 88.0,
+        "width": 420.0,
+        "height": 26.0
+      },
+      "text": "Gunakan WhatsApp di telepon Anda untuk melihat pesan yang lebih lama sebelum 3/9/2026.",
+      "font": {
+        "family": "Inter",
+        "size": 11.5,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1123",
+      "name": "Date Pill - Hari Ini",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1120",
+      "rect": {
+        "x": 926.0,
+        "y": 134.0,
+        "width": 63.0,
+        "height": 24.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#1D1F1F",
+      "fills": [
+        "#1D1F1F"
+      ]
+    },
+    {
+      "id": "1124",
+      "name": "Date Text",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1123",
+      "rect": {
+        "x": 938.0,
+        "y": 139.0,
+        "width": 39.0,
+        "height": 14.0
+      },
+      "text": "Hari Ini",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1125",
+      "name": "Message Row 1 - Andi",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1120",
+      "rect": {
+        "x": 496.0,
+        "y": 170.0,
+        "width": 923.0,
+        "height": 147.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1128",
+      "name": "Bubble - Andi",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1125",
+      "rect": {
+        "x": 496.0,
+        "y": 170.0,
+        "width": 368.0,
+        "height": 134.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#242626",
+      "fills": [
+        "#242626"
+      ]
+    },
+    {
+      "id": "1129",
+      "name": "Author Header",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1128",
+      "rect": {
+        "x": 506.0,
+        "y": 177.0,
+        "width": 348.0,
+        "height": 15.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1130",
+      "name": "Author Name",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1129",
+      "rect": {
+        "x": 506.0,
+        "y": 177.0,
+        "width": 151.0,
+        "height": 15.0
+      },
+      "text": "~ Andi Contoh Aufa Rizqullah",
+      "font": {
+        "family": "Inter",
+        "size": 12.5,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FFD279",
+      "fills": [
+        "#FFD279"
+      ]
+    },
+    {
+      "id": "1131",
+      "name": "Phone",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1129",
+      "rect": {
+        "x": 657.0,
+        "y": 178.0,
+        "width": 96.0,
+        "height": 13.0
+      },
+      "text": "+62 812-3456-7890",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1132",
+      "name": "Quoted Reply Box",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1128",
+      "rect": {
+        "x": 506.0,
+        "y": 197.0,
+        "width": 348.0,
+        "height": 50.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#000000",
+      "fills": [
+        "#000000"
+      ]
+    },
+    {
+      "id": "1133",
+      "name": "Quote Bar",
+      "type": "rectangle",
+      "depth": 6,
+      "parent_id": "1132",
+      "rect": {
+        "x": 512.0,
+        "y": 203.0,
+        "width": 4.0,
+        "height": 38.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#53A6FD",
+      "fills": [
+        "#53A6FD"
+      ]
+    },
+    {
+      "id": "1134",
+      "name": "Quote Body",
+      "type": "frame",
+      "depth": 6,
+      "parent_id": "1132",
+      "rect": {
+        "x": 524.0,
+        "y": 207.0,
+        "width": 320.0,
+        "height": 30.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1135",
+      "name": "Quoted Author",
+      "type": "text",
+      "depth": 7,
+      "parent_id": "1134",
+      "rect": {
+        "x": 524.0,
+        "y": 207.0,
+        "width": 23.0,
+        "height": 14.0
+      },
+      "text": "~ Gi",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#53A6FD",
+      "fills": [
+        "#53A6FD"
+      ]
+    },
+    {
+      "id": "1136",
+      "name": "Quoted Text",
+      "type": "text",
+      "depth": 7,
+      "parent_id": "1134",
+      "rect": {
+        "x": 524.0,
+        "y": 223.0,
+        "width": 320.0,
+        "height": 14.0
+      },
+      "text": "Kalau build pakai Rust release mode hasilnya berapa MB?",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1137",
+      "name": "Message Body",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1128",
+      "rect": {
+        "x": 506.0,
+        "y": 252.0,
+        "width": 348.0,
+        "height": 40.0
+      },
+      "text": "Kalau strip symbols + lto = true + opt-level = 'z', biasanya bisa turun sampai ~4 MB aja sih.",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1138",
+      "name": "Time Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1128",
+      "rect": {
+        "x": 784.0,
+        "y": 284.0,
+        "width": 70.0,
+        "height": 13.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1139",
+      "name": "Timestamp",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1138",
+      "rect": {
+        "x": 823.0,
+        "y": 284.0,
+        "width": 41.0,
+        "height": 13.0
+      },
+      "text": "7.52 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1140",
+      "name": "Message Row 2 - Gi",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1120",
+      "rect": {
+        "x": 496.0,
+        "y": 329.0,
+        "width": 923.0,
+        "height": 90.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1143",
+      "name": "Bubble - Gi",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1140",
+      "rect": {
+        "x": 496.0,
+        "y": 329.0,
+        "width": 340.0,
+        "height": 77.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#242626",
+      "fills": [
+        "#242626"
+      ]
+    },
+    {
+      "id": "1144",
+      "name": "Author Name",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1143",
+      "rect": {
+        "x": 506.0,
+        "y": 336.0,
+        "width": 24.0,
+        "height": 15.0
+      },
+      "text": "~ Gi",
+      "font": {
+        "family": "Inter",
+        "size": 12.5,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FC9775",
+      "fills": [
+        "#FC9775"
+      ]
+    },
+    {
+      "id": "1145",
+      "name": "Message Body",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1143",
+      "rect": {
+        "x": 506.0,
+        "y": 355.0,
+        "width": 320.0,
+        "height": 40.0
+      },
+      "text": "Mantap banget, berarti masih jauh lebih ringan dibanding Electron ya.",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1146",
+      "name": "Time Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1143",
+      "rect": {
+        "x": 756.0,
+        "y": 386.0,
+        "width": 70.0,
+        "height": 13.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1147",
+      "name": "Timestamp",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1146",
+      "rect": {
+        "x": 1035.0,
+        "y": 386.0,
+        "width": 41.0,
+        "height": 13.0
+      },
+      "text": "7.55 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1148",
+      "name": "Unread Messages Banner",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1120",
+      "rect": {
+        "x": 496.0,
+        "y": 431.0,
+        "width": 923.0,
+        "height": 36.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#000000",
+      "fills": [
+        "#000000"
+      ]
+    },
+    {
+      "id": "1149",
+      "name": "Unread Pill",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1148",
+      "rect": {
+        "x": 882.5,
+        "y": 437.0,
+        "width": 150.0,
+        "height": 24.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#1D1F1F",
+      "fills": [
+        "#1D1F1F"
+      ]
+    },
+    {
+      "id": "1150",
+      "name": "Unread Text",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1149",
+      "rect": {
+        "x": 898.5,
+        "y": 442.0,
+        "width": 118.0,
+        "height": 14.0
+      },
+      "text": "1 pesan belum dibaca",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Medium"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1151",
+      "name": "Message Row 3 - Muh",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1120",
+      "rect": {
+        "x": 496.0,
+        "y": 479.0,
+        "width": 923.0,
+        "height": 127.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1154",
+      "name": "Bubble - Muh",
+      "type": "frame",
+      "depth": 4,
+      "parent_id": "1151",
+      "rect": {
+        "x": 496.0,
+        "y": 479.0,
+        "width": 350.0,
+        "height": 114.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#242626",
+      "fills": [
+        "#242626"
+      ]
+    },
+    {
+      "id": "1155",
+      "name": "Author Name",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1154",
+      "rect": {
+        "x": 506.0,
+        "y": 486.0,
+        "width": 37.0,
+        "height": 15.0
+      },
+      "text": "~ Muh",
+      "font": {
+        "family": "Inter",
+        "size": 12.5,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#A791FF",
+      "fills": [
+        "#A791FF"
+      ]
+    },
+    {
+      "id": "1156",
+      "name": "Quoted Reply Box",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1154",
+      "rect": {
+        "x": 506.0,
+        "y": 506.0,
+        "width": 330.0,
+        "height": 50.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#000000",
+      "fills": [
+        "#000000"
+      ]
+    },
+    {
+      "id": "1157",
+      "name": "Quote Bar",
+      "type": "rectangle",
+      "depth": 6,
+      "parent_id": "1156",
+      "rect": {
+        "x": 512.0,
+        "y": 512.0,
+        "width": 4.0,
+        "height": 38.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFD279",
+      "fills": [
+        "#FFD279"
+      ]
+    },
+    {
+      "id": "1158",
+      "name": "Quote Body",
+      "type": "frame",
+      "depth": 6,
+      "parent_id": "1156",
+      "rect": {
+        "x": 524.0,
+        "y": 516.0,
+        "width": 302.0,
+        "height": 30.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1159",
+      "name": "Quoted Author",
+      "type": "text",
+      "depth": 7,
+      "parent_id": "1158",
+      "rect": {
+        "x": 524.0,
+        "y": 516.0,
+        "width": 145.0,
+        "height": 14.0
+      },
+      "text": "~ Andi Contoh Aufa Rizqullah",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Semi Bold"
+      },
+      "fill_hex": "#FFD279",
+      "fills": [
+        "#FFD279"
+      ]
+    },
+    {
+      "id": "1160",
+      "name": "Quoted Text",
+      "type": "text",
+      "depth": 7,
+      "parent_id": "1158",
+      "rect": {
+        "x": 524.0,
+        "y": 532.0,
+        "width": 300.0,
+        "height": 14.0
+      },
+      "text": "Kalau strip symbols + lto = true + opt-level = 'z'...",
+      "font": {
+        "family": "Inter",
+        "size": 12.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1161",
+      "name": "Message Body",
+      "type": "text",
+      "depth": 5,
+      "parent_id": "1154",
+      "rect": {
+        "x": 506.0,
+        "y": 561.0,
+        "width": 330.0,
+        "height": 20.0
+      },
+      "text": "wajib bikin issue biar binary nya kecil wkwk",
+      "font": {
+        "family": "Inter",
+        "size": 14.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FAFAFA",
+      "fills": [
+        "#FAFAFA"
+      ]
+    },
+    {
+      "id": "1162",
+      "name": "Time Row",
+      "type": "frame",
+      "depth": 5,
+      "parent_id": "1154",
+      "rect": {
+        "x": 766.0,
+        "y": 573.0,
+        "width": 70.0,
+        "height": 13.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1163",
+      "name": "Timestamp",
+      "type": "text",
+      "depth": 6,
+      "parent_id": "1162",
+      "rect": {
+        "x": 1055.0,
+        "y": 573.0,
+        "width": 41.0,
+        "height": 13.0
+      },
+      "text": "7.57 PM",
+      "font": {
+        "family": "Inter",
+        "size": 11.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1164",
+      "name": "Composer Footer",
+      "type": "frame",
+      "depth": 2,
+      "parent_id": "1107",
+      "rect": {
+        "x": 476.0,
+        "y": 832.0,
+        "width": 963.0,
+        "height": 68.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": null,
+      "fills": []
+    },
+    {
+      "id": "1165",
+      "name": "Composer Pill",
+      "type": "frame",
+      "depth": 3,
+      "parent_id": "1164",
+      "rect": {
+        "x": 490.0,
+        "y": 836.0,
+        "width": 935.0,
+        "height": 52.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#242626",
+      "fills": [
+        "#242626"
+      ]
+    },
+    {
+      "id": "1166",
+      "name": "Attach Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "1165",
+      "rect": {
+        "x": 506.0,
+        "y": 853.0,
+        "width": 18.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1167",
+      "name": "Emoji Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "1165",
+      "rect": {
+        "x": 538.0,
+        "y": 853.0,
+        "width": 18.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1168",
+      "name": "Composer Placeholder",
+      "type": "text",
+      "depth": 4,
+      "parent_id": "1165",
+      "rect": {
+        "x": 570.0,
+        "y": 853.0,
+        "width": 811.0,
+        "height": 18.0
+      },
+      "text": "Ketik pesan",
+      "font": {
+        "family": "Inter",
+        "size": 15.0,
+        "style": "Regular"
+      },
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    },
+    {
+      "id": "1169",
+      "name": "Mic Icon",
+      "type": "vector",
+      "depth": 4,
+      "parent_id": "1165",
+      "rect": {
+        "x": 1395.0,
+        "y": 853.0,
+        "width": 14.0,
+        "height": 18.0
+      },
+      "text": null,
+      "font": null,
+      "fill_hex": "#FFFFFF",
+      "fills": [
+        "#FFFFFF"
+      ]
+    }
+  ],
+  "source": "/tmp/test.figcraft"
+}
