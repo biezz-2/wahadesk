@@ -8,10 +8,10 @@ use crate::theme::{
     ACCENT_DANGER, ACCENT_GREEN, BG_DATE_PILL_ALT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_QUOTE_IN,
     BG_SURFACE, BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::avatar::draw_circle_avatar;
 use crate::ui::anim::{
     anim_bool, entrance, fade, DUR_DRAWER, DUR_HOVER, DUR_MESSAGE, DUR_POPOVER, DUR_TRAY,
 };
+use crate::ui::avatar::draw_circle_avatar;
 use crate::ui::composer::{
     attach_drawer_anim_id, emoji_drawer_anim_id, render_composer_bar, sticker_drawer_anim_id,
     ComposerAction,
@@ -63,12 +63,21 @@ fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 ((seed >> 16) & 0x7FFF) as f32 / 32767.0
             };
-            let origin = egui::pos2(rect.left() + tx as f32 * tile, rect.top() + ty as f32 * tile);
+            let origin = egui::pos2(
+                rect.left() + tx as f32 * tile,
+                rect.top() + ty as f32 * tile,
+            );
             for i in 0..6 {
                 let cx = origin.x + 18.0 + rnd() * (tile - 36.0);
                 let cy = origin.y + 18.0 + rnd() * (tile - 36.0);
                 let r = 5.0 + rnd() * 9.0;
-                let color = if i % 3 == 2 { ink_green } else if i % 2 == 0 { ink } else { ink_soft };
+                let color = if i % 3 == 2 {
+                    ink_green
+                } else if i % 2 == 0 {
+                    ink
+                } else {
+                    ink_soft
+                };
                 let stroke = egui::Stroke::new(1.2_f32, color);
                 match (rnd() * 6.0) as u32 {
                     0 => {
@@ -76,14 +85,10 @@ fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
                     }
                     1 => {
                         // Four-point star / sparkle.
-                        painter.line_segment(
-                            [egui::pos2(cx, cy - r), egui::pos2(cx, cy + r)],
-                            stroke,
-                        );
-                        painter.line_segment(
-                            [egui::pos2(cx - r, cy), egui::pos2(cx + r, cy)],
-                            stroke,
-                        );
+                        painter
+                            .line_segment([egui::pos2(cx, cy - r), egui::pos2(cx, cy + r)], stroke);
+                        painter
+                            .line_segment([egui::pos2(cx - r, cy), egui::pos2(cx + r, cy)], stroke);
                         painter.circle_filled(egui::pos2(cx, cy), 1.6, color);
                     }
                     2 => {
@@ -107,7 +112,10 @@ fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
                         // Leaf-ish arc pair.
                         painter.circle_stroke(egui::pos2(cx, cy), r * 0.8, stroke);
                         painter.line_segment(
-                            [egui::pos2(cx - r * 0.55, cy + r * 0.55), egui::pos2(cx + r * 0.55, cy - r * 0.55)],
+                            [
+                                egui::pos2(cx - r * 0.55, cy + r * 0.55),
+                                egui::pos2(cx + r * 0.55, cy - r * 0.55),
+                            ],
                             stroke,
                         );
                     }
@@ -212,10 +220,8 @@ fn cached_text_measure(
     let hash = hasher.finish();
     let key = (message_id.to_string(), max_w.round() as i32);
     let cache_id = egui::Id::new("wahadesk_measure_cache");
-    type Cache = std::collections::HashMap<
-        (String, i32),
-        (u64, crate::ui::message_bubble::WrappedMeasure),
-    >;
+    type Cache =
+        std::collections::HashMap<(String, i32), (u64, crate::ui::message_bubble::WrappedMeasure)>;
     if let Some(hit) = ctx.data_mut(|d| {
         d.get_temp_mut_or_insert_with::<Cache>(cache_id, Cache::default)
             .get(&key)

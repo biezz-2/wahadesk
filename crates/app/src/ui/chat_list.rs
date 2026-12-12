@@ -3,9 +3,9 @@ use eframe::egui;
 use crate::app_state::WahaDeskApp;
 use crate::theme::{
     font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_GREEN,
-    ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_NAV_RAIL, BG_POPOVER,
-    BG_INPUT, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W,
-    TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_INPUT, BG_NAV_RAIL,
+    BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W, TEXT_BRIGHT,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::anim::{anim_bool, anim_value, fade, lerp_color, DUR_HOVER, DUR_POPOVER, DUR_TAB};
 use crate::ui::avatar::{paint_circle_avatar, paint_stacked_community_avatar};
@@ -653,7 +653,10 @@ impl WahaDeskApp {
                             );
                             let selected_t = anim_bool(
                                 ui.ctx(),
-                                egui::Id::new(("wahadesk_chat_row_selected", chat.chat_id.as_str())),
+                                egui::Id::new((
+                                    "wahadesk_chat_row_selected",
+                                    chat.chat_id.as_str(),
+                                )),
                                 is_selected,
                                 DUR_TAB,
                             );
@@ -665,11 +668,8 @@ impl WahaDeskApp {
                                 );
                             }
                             if selected_t > 0.01 {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    0.0,
-                                    fade(BG_INPUT, selected_t),
-                                );
+                                ui.painter()
+                                    .rect_filled(row_rect, 0.0, fade(BG_INPUT, selected_t));
                             }
 
                             // Avatar 46 (bertumpuk untuk chat komunitas).
@@ -750,20 +750,13 @@ impl WahaDeskApp {
                             let cluster_w = [chev_w, badge_w, pin_w, mute_w, lock_w]
                                 .iter()
                                 .filter(|w| **w > 0.5)
-                                .fold(0.0_f32, |acc, w| {
-                                    if acc > 0.0 {
-                                        acc + 5.0 + w
-                                    } else {
-                                        *w
-                                    }
-                                });
+                                .fold(0.0_f32, |acc, w| if acc > 0.0 { acc + 5.0 + w } else { *w });
 
                             // Baris bawah: preview 13 (ellipsis piksel),
                             // draf, dan centang bila preview berprefiks
                             // "✓"/"✓✓" (model Chat belum punya field status
                             // pesan terakhir; lihat laporan Fase 4).
-                            let preview_max =
-                                (right - text_x - cluster_w - 8.0).max(40.0);
+                            let preview_max = (right - text_x - cluster_w - 8.0).max(40.0);
                             if let Some(draft) = draft_text {
                                 let draft_lbl_w = text_w(ui, "Draf: ", font_medium(13.0));
                                 ui.painter().text(
@@ -787,10 +780,8 @@ impl WahaDeskApp {
                                     ICON_MUTED,
                                 );
                             } else {
-                                let prev_raw =
-                                    chat.last_message_preview.as_deref().unwrap_or("");
-                                let (tick, prev) = if let Some(rest) =
-                                    prev_raw.strip_prefix("✓✓ ")
+                                let prev_raw = chat.last_message_preview.as_deref().unwrap_or("");
+                                let (tick, prev) = if let Some(rest) = prev_raw.strip_prefix("✓✓ ")
                                 {
                                     (Some(Icon::CheckDouble), rest)
                                 } else if let Some(rest) = prev_raw.strip_prefix("✓ ") {
@@ -813,8 +804,7 @@ impl WahaDeskApp {
                                     px += 20.0;
                                     avail = (avail - 20.0).max(24.0);
                                 }
-                                let prev_disp =
-                                    ellipsize_px(ui, prev, font_regular(13.0), avail);
+                                let prev_disp = ellipsize_px(ui, prev, font_regular(13.0), avail);
                                 ui.painter().text(
                                     egui::pos2(px, preview_y),
                                     egui::Align2::LEFT_CENTER,
@@ -828,10 +818,8 @@ impl WahaDeskApp {
                             let mut cx = right;
                             if hover_t > 0.01 {
                                 // Chevron fade + geser 4px dari kanan.
-                                let chev_center = egui::pos2(
-                                    cx - 10.0 + (1.0 - hover_t) * 4.0,
-                                    preview_y,
-                                );
+                                let chev_center =
+                                    egui::pos2(cx - 10.0 + (1.0 - hover_t) * 4.0, preview_y);
                                 let chev_rect = egui::Rect::from_center_size(
                                     chev_center,
                                     egui::vec2(20.0, 20.0),
@@ -872,8 +860,7 @@ impl WahaDeskApp {
                             }
                             if chat.unread_count > 0 {
                                 let badge_center = egui::pos2(cx - 10.0, preview_y);
-                                ui.painter()
-                                    .circle_filled(badge_center, 10.0, ACCENT_GREEN);
+                                ui.painter().circle_filled(badge_center, 10.0, ACCENT_GREEN);
                                 ui.painter().text(
                                     badge_center,
                                     egui::Align2::CENTER_CENTER,
@@ -909,10 +896,7 @@ impl WahaDeskApp {
                                     paint_icon(
                                         ui,
                                         icon,
-                                        egui::Rect::from_center_size(
-                                            icon_center,
-                                            egui::vec2(w, w),
-                                        ),
+                                        egui::Rect::from_center_size(icon_center, egui::vec2(w, w)),
                                         if icon == Icon::Lock {
                                             ACCENT_GREEN
                                         } else {
@@ -1055,10 +1039,7 @@ impl WahaDeskApp {
                     let resp = egui::Frame::new()
                         .fill(fade(BG_POPOVER, menu_alpha))
                         .corner_radius(egui::CornerRadius::same(12))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            fade(BORDER_SUBTLE, menu_alpha),
-                        ))
+                        .stroke(egui::Stroke::new(1.0_f32, fade(BORDER_SUBTLE, menu_alpha)))
                         .inner_margin(egui::Margin::symmetric(6, 6))
                         .show(ui, |ui| {
                             ui.set_width(210.0 * menu_scale);
@@ -1303,15 +1284,9 @@ mod tests {
     #[test]
     fn ellipsize_truncates_to_pixel_budget() {
         // Anggaran 50: 4 karakter + ellipsis (10) = 50.
-        assert_eq!(
-            ellipsize_with("Halo dunia", 50.0, measure10),
-            "Halo…"
-        );
+        assert_eq!(ellipsize_with("Halo dunia", 50.0, measure10), "Halo…");
         // Spasi di ujung potongan dibuang sebelum ellipsis.
-        assert_eq!(
-            ellipsize_with("Halo dunia", 60.0, measure10),
-            "Halo…"
-        );
+        assert_eq!(ellipsize_with("Halo dunia", 60.0, measure10), "Halo…");
     }
 
     #[test]
