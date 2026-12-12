@@ -4721,6 +4721,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
+ "sha2",
  "thiserror 2.0.21",
  "url",
 ]

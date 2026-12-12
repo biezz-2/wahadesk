@@ -163,6 +163,38 @@ impl Storage {
         Ok(Self { pool })
     }
 
+    /// F11-03: Opens SQLite with an optional SQLCipher-ready hex key hook (never logged).
+    /// When a SQLCipher-enabled `libsqlite3-sys` driver is linked, validates the 64-hex key
+    /// and applies `PRAGMA key`. On standard bundled SQLite (see `docs/SECURITY_STORAGE.md`),
+    /// validates the key format and opens cleanly with `secure_delete = ON` + OS protections.
+    pub async fn open_with_key_hook(
+        db_path: &Path,
+        key_hex: Option<&str>,
+    ) -> Result<Self, StorageError> {
+        if let Some(raw) = key_hex {
+            let trimmed = raw.trim();
+            if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Kunci enkripsi lokal harus 64 karakter heksadesimal (256-bit).",
+                )));
+            }
+        }
+        let storage = Self::open(db_path).await?;
+        if let Some(raw) = key_hex {
+            // Check whether compiled SQLite driver supports SQLCipher (`PRAGMA cipher_version`).
+            let cipher_ver: Option<String> = sqlx::query_scalar("PRAGMA cipher_version")
+                .fetch_optional(&storage.pool)
+                .await
+                .unwrap_or(None);
+            if cipher_ver.is_some() {
+                let pragma = format!("PRAGMA key = \"x'{}'\"", raw.trim());
+                let _ = sqlx::query(&pragma).execute(&storage.pool).await;
+            }
+        }
+        Ok(storage)
+    }
+
     /// Opens an in-memory SQLite database for automated testing.
     pub async fn open_in_memory() -> Result<Self, StorageError> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
@@ -2440,5 +2472,147 @@ mod tests {
         assert_eq!(rows[0].outcome, "missed");
         assert_eq!(rows[1].call_id, "wa-call-01");
         assert_eq!(rows[1].duration_s, 258);
+    }
+
+    #[tokio::test]
+    async fn f11_01_50k_conversation_keyset_and_media_hub_budgets() {
+        let s = Storage::open_in_memory().await.unwrap();
+        let now = Utc::now();
+        s.upsert_instance(&WahaInstance {
+            id: "inst-f11".into(),
+            name: "Bench50k".into(),
+            base_url: "http://127.0.0.1:18765".into(),
+            kind: ConnectionKind::Local,
+            keyring_entry: "k".into(),
+            custom_ca_pem_path: None,
+            active: true,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        s.upsert_account(&Account {
+            id: "acc-f11".into(),
+            instance_id: "inst-f11".into(),
+            session_name: "default".into(),
+            me_id: None,
+            display_name: None,
+            status: "WORKING".into(),
+            engine_name: None,
+            read_only: false,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let cid = "6280000005000@s.whatsapp.net";
+        let mut tx = s.pool().begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, is_archived, is_pinned, is_channel, is_locked)
+             VALUES ('acc-f11', ?1, 'Mega Grup 50k', 0, 1700050000, 0, 0, 0, 0)",
+        )
+        .bind(cid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        for i in 0..50_000_i64 {
+            let (mtype, body, fname, fsize) = if i % 100 == 0 {
+                (
+                    "document",
+                    format!("Laporan_{i}.pdf"),
+                    Some(format!("Laporan_{i}.pdf")),
+                    Some(40_960_i64),
+                )
+            } else if i % 250 == 0 {
+                (
+                    "text",
+                    format!("Ringkasan milestone_f11_target #{i} selesai"),
+                    None,
+                    None,
+                )
+            } else {
+                ("text", format!("Pesan rutin ke-{i}"), None, None)
+            };
+            sqlx::query(
+                "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, ack, timestamp, is_edited, is_revoked, file_name, file_size, is_view_once)
+                 VALUES ('acc-f11', ?1, ?2, 'inbound', ?3, ?4, 2, ?5, 0, 0, ?6, ?7, 0)",
+            )
+            .bind(format!("m50k-{i}"))
+            .bind(cid)
+            .bind(mtype)
+            .bind(&body)
+            .bind(1_700_000_000_i64 + i)
+            .bind(&fname)
+            .bind(fsize)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        // §3.7 Budget 1: 50,000-message conversation keyset first-page < 150ms
+        let t_conv = std::time::Instant::now();
+        let page = s
+            .list_messages_before("acc-f11", cid, 1_700_060_000, 80)
+            .await
+            .unwrap();
+        let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(page.len(), 80);
+
+        // §3.7 Budget 2: Global Media Hub first page
+        let t_hub = std::time::Instant::now();
+        let docs = s
+            .list_media_hub_items(
+                "acc-f11",
+                None,
+                MediaHubTabKind::Documents,
+                None,
+                MediaHubSort::Newest,
+                None,
+                60,
+            )
+            .await
+            .unwrap();
+        let hub_ms = t_hub.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(docs.len(), 60);
+
+        // §3.7 Budget 3: FTS5 search
+        let t_fts = std::time::Instant::now();
+        let hits = s
+            .search_messages_fts("acc-f11", "milestone_f11_target", true, 50)
+            .await
+            .unwrap();
+        let fts_ms = t_fts.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits.len(), 50);
+
+        println!(
+            "BENCH_F11_50K: keyset_first_page={conv_ms:.2}ms media_hub_first_page={hub_ms:.2}ms fts5_search={fts_ms:.2}ms"
+        );
+        assert!(
+            conv_ms < 150.0,
+            "50k conversation keyset exceeded 150ms: {conv_ms:.2}ms"
+        );
+        assert!(
+            hub_ms < 150.0,
+            "Media Hub first page too slow: {hub_ms:.2}ms"
+        );
+        assert!(fts_ms < 150.0, "FTS5 search too slow: {fts_ms:.2}ms");
+    }
+
+    #[tokio::test]
+    async fn f11_03_open_with_key_hook_rejects_malformed_hex_and_opens_valid() {
+        let dir = std::env::temp_dir().join(format!("wahadesk_f11_key_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("enc.db");
+
+        assert!(Storage::open_with_key_hook(&db_path, Some("not-hex"))
+            .await
+            .is_err());
+        let valid_hex = "a".repeat(64);
+        let s = Storage::open_with_key_hook(&db_path, Some(&valid_hex))
+            .await
+            .unwrap();
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

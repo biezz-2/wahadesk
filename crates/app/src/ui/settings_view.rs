@@ -390,8 +390,67 @@ impl WahaDeskApp {
                     SettingsSection::Privacy => {
                         ui.heading("Privacy & Security");
                         ui.add_space(10.0);
-                        ui.label("Cache SQLite lokal mengandalkan enkripsi disk OS (ADR-05). API key Remote disimpan hanya di OS Keyring (FR-003).");
+                        ui.label("Cache SQLite lokal memakai secure_delete = ON, cadangan pra-migrasi, serta hook PRAGMA key siap-SQLCipher (docs/SECURITY_STORAGE.md). API key disimpan eksklusif di Windows Credential Manager (FR-003).");
                         ui.label("Batas kirim anti-ban aktif: maksimal 10 pesan/menit per akun (FR-023).");
+                        ui.add_space(10.0);
+
+                        // F11-03: App-level Argon2id PIN Lock Screen
+                        egui::Frame::new()
+                            .fill(BG_SIDEBAR)
+                            .corner_radius(10.0)
+                            .inner_margin(14.0)
+                            .show(ui, |ui| {
+                                ui.strong("Kunci Aplikasi (App Lock — Argon2id PIN, F11-03)");
+                                ui.colored_label(
+                                    TEXT_MUTED,
+                                    "Kunci seluruh jendela WahaDesk saat ditinggalkan. PIN disimpan hanya sebagai hash Argon2id.",
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(
+                                            &mut self.app_lock_enabled,
+                                            "Aktifkan Kunci Aplikasi (Ctrl+L untuk mengunci cepat)",
+                                        )
+                                        .changed()
+                                    {
+                                        if self.app_lock_enabled && self.local_pin_hash.is_none() {
+                                            self.pin_dialog.open = true;
+                                        }
+                                        self.send_cmd(AppCommand::SaveSetting {
+                                            key: "app_lock_enabled".into(),
+                                            value: if self.app_lock_enabled {
+                                                "1".into()
+                                            } else {
+                                                "0".into()
+                                            },
+                                        });
+                                    }
+                                    if ui
+                                        .button(if self.local_pin_hash.is_some() {
+                                            "Ubah PIN"
+                                        } else {
+                                            "Buat PIN"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.pin_dialog.open = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            self.local_pin_hash.is_some(),
+                                            egui::Button::new("Kunci Aplikasi Sekarang"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.app_lock_enabled = true;
+                                        self.app_locked = true;
+                                        self.app_lock_pin_input.clear();
+                                        self.app_lock_error = None;
+                                    }
+                                });
+                            });
+
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label("Mode Auth WebSocket:");
@@ -522,10 +581,14 @@ impl WahaDeskApp {
                         );
                     }
                     SettingsSection::Shortcuts => {
-                        ui.heading("Keyboard Shortcuts");
+                        ui.heading("Keyboard Shortcuts & Aksesibilitas (F11-02)");
                         ui.add_space(10.0);
+                        ui.label("• Ctrl + F — Buka pencarian pesan pada chat aktif (atau fokus pencarian sidebar)");
+                        ui.label("• Alt + Panah Atas / Bawah — Pindah ke obrolan sebelumnya / berikutnya");
+                        ui.label("• Ctrl + L — Kunci jendela aplikasi segera (bila PIN sudah dibuat)");
+                        ui.label("• Esc — Tutup dialog, popover, kalender, mode pilih pesan, atau panel kanan");
                         ui.label("• Enter — Kirim pesan / jalankan pencarian");
-                        ui.label("• Esc — Tutup drawer stiker atau dialog konfirmasi");
+                        ui.label("• Shift + Enter — Baris baru di kotak pesan");
                     }
                     SettingsSection::Logout => {
                         ui.heading("Log out & Hapus Data Lokal");
