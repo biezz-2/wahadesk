@@ -1890,4 +1890,123 @@ mod tests {
         assert_eq!(global_docs[0].chat_name, "Terbuka");
         assert_eq!(global_docs[0].file_size_bytes, Some(20_480));
     }
+
+    #[tokio::test]
+    async fn f7_media_hub_and_fts_benchmark_on_large_db() {
+        let s = Storage::open_in_memory().await.unwrap();
+        let now = Utc::now();
+        s.upsert_instance(&WahaInstance {
+            id: "inst-b".into(),
+            name: "Bench".into(),
+            base_url: "http://127.0.0.1:18765".into(),
+            kind: ConnectionKind::Local,
+            keyring_entry: "k".into(),
+            custom_ca_pem_path: None,
+            active: true,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        s.upsert_account(&Account {
+            id: "acc-b".into(),
+            instance_id: "inst-b".into(),
+            session_name: "default".into(),
+            me_id: None,
+            display_name: None,
+            status: "WORKING".into(),
+            engine_name: None,
+            read_only: false,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let mut tx = s.pool().begin().await.unwrap();
+        for c in 0..20 {
+            let cid = format!("628000000{:04}@s.whatsapp.net", c);
+            sqlx::query(
+                "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, is_archived, is_pinned, is_channel, is_locked)
+                 VALUES ('acc-b', ?1, ?2, 0, ?3, 0, 0, 0, ?4)",
+            )
+            .bind(&cid)
+            .bind(format!("Chat Bench {c}"))
+            .bind(1_700_000_000_i64 + c)
+            .bind(if c == 19 { 1i64 } else { 0i64 })
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        for i in 0..5_000_i64 {
+            let cid = format!("628000000{:04}@s.whatsapp.net", i % 20);
+            let (mtype, body, fname, fsize) = match i % 5 {
+                0 => ("image", format!("Foto proyek #{i}"), None, None),
+                1 => (
+                    "document",
+                    format!("Invoice_{i}.pdf"),
+                    Some(format!("Invoice_{i}.pdf")),
+                    Some(20_480 + (i % 500) * 1024),
+                ),
+                2 => (
+                    "text",
+                    format!("Cek tautan laporan https://example.com/report/{i} sekarang"),
+                    None,
+                    None,
+                ),
+                _ => (
+                    "text",
+                    format!("Diskusi rutin sprint ke-{i} dengan kata kunci target_bench_token"),
+                    None,
+                    None,
+                ),
+            };
+            sqlx::query(
+                "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, ack, timestamp, is_edited, is_revoked, file_name, file_size, is_view_once)
+                 VALUES ('acc-b', ?1, ?2, 'inbound', ?3, ?4, 2, ?5, 0, 0, ?6, ?7, 0)",
+            )
+            .bind(format!("bm-{i}"))
+            .bind(&cid)
+            .bind(mtype)
+            .bind(&body)
+            .bind(1_700_000_000_i64 + i)
+            .bind(&fname)
+            .bind(fsize)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        let docs = s
+            .list_media_hub_items(
+                "acc-b",
+                None,
+                MediaHubTabKind::Documents,
+                None,
+                MediaHubSort::Newest,
+                None,
+                60,
+            )
+            .await
+            .unwrap();
+        let hub_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(docs.len(), 60);
+        assert!(docs
+            .iter()
+            .all(|d| d.chat_id != "6280000000019@s.whatsapp.net"));
+
+        let t1 = std::time::Instant::now();
+        let fts_hits = s
+            .search_messages_fts("acc-b", "target_bench_token", true, 50)
+            .await
+            .unwrap();
+        let fts_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(fts_hits.len(), 50);
+
+        assert!(
+            hub_ms < 250.0,
+            "Media Hub first page query too slow: {hub_ms:.2} ms"
+        );
+        assert!(fts_ms < 250.0, "FTS5 search query too slow: {fts_ms:.2} ms");
+    }
 }

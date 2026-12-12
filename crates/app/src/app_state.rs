@@ -162,6 +162,7 @@ pub(crate) struct WahaDeskApp {
     pub(crate) confirm_clear_chat_id: Option<String>,
     pub(crate) confirm_leave_group_id: Option<String>,
     pub(crate) chat_theme_idx: usize,
+    pub(crate) media_hub_ui: crate::ui::media_hub::MediaHubUiState,
 }
 
 impl WahaDeskApp {
@@ -285,6 +286,7 @@ impl WahaDeskApp {
             confirm_clear_chat_id: None,
             confirm_leave_group_id: None,
             chat_theme_idx: 0,
+            media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
         }
     }
 
@@ -441,6 +443,7 @@ impl WahaDeskApp {
             confirm_clear_chat_id: None,
             confirm_leave_group_id: None,
             chat_theme_idx: 0,
+            media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
         }
     }
 
@@ -774,6 +777,119 @@ impl WahaDeskApp {
                     );
                     self.banner_info =
                         Some("Pembaruan status media dipublikasikan (mode demo).".into());
+                }
+                AppCommand::LoadMediaHub {
+                    chat_id,
+                    tab,
+                    query,
+                    sort,
+                    cursor_ts,
+                    ..
+                } => {
+                    let q_lower = query
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let mut items: Vec<MediaHubItem> = Vec::new();
+                    for (cid, msgs) in &store.messages_by_chat {
+                        if let Some(ref only_cid) = chat_id {
+                            if cid != only_cid {
+                                continue;
+                            }
+                        } else if self.chats.iter().any(|c| c.chat_id == *cid && c.is_locked) {
+                            // F7-05: Always exclude locked chats in global cross-chat Media Hub!
+                            continue;
+                        }
+                        let cname = self
+                            .chats
+                            .iter()
+                            .find(|c| c.chat_id == *cid)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| cid.clone());
+                        for m in msgs {
+                            if m.is_view_once || m.is_revoked {
+                                continue;
+                            }
+                            let tab_ok = match tab {
+                                wahadesk_core::MediaHubTabKind::Media => {
+                                    matches!(
+                                        m.msg_type.as_str(),
+                                        "image" | "video" | "gif" | "sticker"
+                                    )
+                                }
+                                wahadesk_core::MediaHubTabKind::Documents => {
+                                    m.msg_type == "document"
+                                }
+                                wahadesk_core::MediaHubTabKind::Links => {
+                                    !crate::ui::extract_urls(&m.body).is_empty()
+                                }
+                            };
+                            if !tab_ok {
+                                continue;
+                            }
+                            if let Some(ref ql) = q_lower {
+                                let in_b = m.body.to_ascii_lowercase().contains(ql);
+                                let in_f = m
+                                    .file_name
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(ql);
+                                let in_c = cname.to_ascii_lowercase().contains(ql);
+                                if !(in_b || in_f || in_c) {
+                                    continue;
+                                }
+                            }
+                            if let Some(cts) = cursor_ts {
+                                if sort == wahadesk_core::MediaHubSort::Oldest {
+                                    if m.timestamp <= cts {
+                                        continue;
+                                    }
+                                } else if m.timestamp >= cts {
+                                    continue;
+                                }
+                            }
+                            items.push(MediaHubItem {
+                                account_id: m.account_id.clone(),
+                                message_id: m.message_id.clone(),
+                                chat_id: m.chat_id.clone(),
+                                chat_name: cname.clone(),
+                                sender_name: m.sender_name.clone(),
+                                msg_type: m.msg_type.clone(),
+                                body: m.body.clone(),
+                                media_ref: m.media_ref.clone(),
+                                file_name: m.file_name.clone(),
+                                file_size_bytes: m.file_size,
+                                mime_type: m.mime_type.clone(),
+                                duration_s: m.duration_s,
+                                timestamp: m.timestamp,
+                            });
+                        }
+                    }
+                    match sort {
+                        wahadesk_core::MediaHubSort::Newest => {
+                            items.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+                        }
+                        wahadesk_core::MediaHubSort::Oldest => {
+                            items.sort_by_key(|a| a.timestamp);
+                        }
+                        wahadesk_core::MediaHubSort::NameAsc => {
+                            items.sort_by(|a, b| {
+                                let na = a.file_name.as_deref().unwrap_or(&a.body).to_lowercase();
+                                let nb = b.file_name.as_deref().unwrap_or(&b.body).to_lowercase();
+                                na.cmp(&nb)
+                            });
+                        }
+                        wahadesk_core::MediaHubSort::SizeDesc => {
+                            items
+                                .sort_by_key(|a| std::cmp::Reverse(a.file_size_bytes.unwrap_or(0)));
+                        }
+                    }
+                    if cursor_ts.is_some() {
+                        self.media_hub_items.extend(items);
+                    } else {
+                        self.media_hub_items = items;
+                    }
                 }
                 AppCommand::FetchAvatar { .. }
                 | AppCommand::FetchMedia { .. }
@@ -2485,19 +2601,44 @@ impl WahaDeskApp {
             crate::ui::status_view::StatusViewerAction::None => {}
         }
 
-        // Screens 14, 15, 16: Media Hub Modal (1152x812, radius 18px, scrim rgba(11,12,12,0.72))
-        let hub_chat_title = self
-            .current_chat()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Semua Obrolan".to_string());
+        // Screens 14, 15, 16: Media Hub Modal (F7-01..F7-06)
+        let hub_scope_title = match self.media_hub_scope_chat_id.as_deref() {
+            Some(cid) => self
+                .chats
+                .iter()
+                .find(|c| c.chat_id == cid)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| cid.to_string()),
+            None => "Semua obrolan".to_string(),
+        };
+        let hub_scope_opt = self.media_hub_scope_chat_id.clone();
         match crate::ui::media_hub::render_media_hub_modal(
             ctx,
             &mut self.media_hub_open,
             &mut self.media_hub_tab,
-            &hub_chat_title,
-            &self.messages,
+            hub_scope_opt.as_deref(),
+            &hub_scope_title,
+            &self.media_hub_items,
             &self.media_textures,
+            &mut self.media_hub_ui,
         ) {
+            crate::ui::media_hub::MediaHubAction::Reload {
+                tab,
+                query,
+                sort,
+                cursor_ts,
+            } => {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::LoadMediaHub {
+                        account_id: acc_id,
+                        chat_id: hub_scope_opt,
+                        tab,
+                        query,
+                        sort,
+                        cursor_ts,
+                    });
+                }
+            }
             crate::ui::media_hub::MediaHubAction::OpenLocalFile(path) => {
                 let pb = PathBuf::from(&path);
                 let ext = pb
@@ -2534,8 +2675,77 @@ impl WahaDeskApp {
                     let _ = open::that(&path);
                 }
             }
+            crate::ui::media_hub::MediaHubAction::SaveAsFile {
+                source_path,
+                suggested_name,
+            } => {
+                if let Some(dst) = rfd::FileDialog::new()
+                    .set_file_name(&suggested_name)
+                    .save_file()
+                {
+                    if let Err(e) = std::fs::copy(&source_path, &dst) {
+                        self.banner_error = Some(format!("Gagal menyimpan berkas: {e}"));
+                    } else {
+                        self.banner_info = Some(format!("Berkas disimpan ke {}", dst.display()));
+                    }
+                }
+            }
+            crate::ui::media_hub::MediaHubAction::ShowInFolder(path) => {
+                if let Some(parent) = PathBuf::from(&path).parent() {
+                    let _ = open::that(parent);
+                }
+            }
             crate::ui::media_hub::MediaHubAction::OpenUrl(url) => {
                 ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            crate::ui::media_hub::MediaHubAction::CopyText(txt) => {
+                ctx.copy_text(txt);
+                self.banner_info = Some("Disalin ke clipboard.".into());
+            }
+            crate::ui::media_hub::MediaHubAction::JumpToMessage {
+                chat_id,
+                message_id,
+            } => {
+                let now_secs = ctx.input(|i| i.time);
+                let focused = ctx.input(|i| i.focused);
+                self.media_hub_open = false;
+                if self.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+                    self.open_chat(chat_id, focused);
+                }
+                self.scroll_to_message_id = Some(message_id.clone());
+                self.highlighted_message_id = Some((message_id, now_secs));
+            }
+            crate::ui::media_hub::MediaHubAction::ExportSelected(picked) => {
+                let summary: String = picked
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "[{}] {} ({})",
+                            p.chat_name,
+                            p.file_name.as_deref().unwrap_or(&p.body),
+                            p.msg_type
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ctx.copy_text(summary);
+                self.banner_info = Some(format!(
+                    "{} item Media Hub diekspor (daftar disalin ke clipboard).",
+                    picked.len()
+                ));
+            }
+            crate::ui::media_hub::MediaHubAction::DangerousFileBlocked(fname) => {
+                self.dangerous_file_warning = Some(fname);
+            }
+            crate::ui::media_hub::MediaHubAction::FetchMediaIfMissing { message_id } => {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::FetchMedia {
+                        account_id: acc_id,
+                        message_id,
+                        open_after: true,
+                        thumb_only: false,
+                    });
+                }
             }
             crate::ui::media_hub::MediaHubAction::None => {}
         }

@@ -269,6 +269,7 @@ impl WahaDeskApp {
                                     )
                                     .clicked()
                                     {
+                                        self.media_hub_scope_chat_id = Some(chat_id.clone());
                                         self.media_hub_tab = MediaHubTab::Media;
                                         self.media_hub_open = true;
                                     }
