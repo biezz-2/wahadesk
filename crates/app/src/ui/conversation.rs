@@ -29,7 +29,7 @@ use crate::ui::message_bubble::{
     should_group_messages, truncate_to_max_rows, MetaPlacement, BUBBLE_MAX_W, BUBBLE_PAD_X,
     META_ROW_H,
 };
-use crate::ui::{MediaHubTab, RightDrawerMode};
+use crate::ui::RightDrawerMode;
 use crate::worker::AppCommand;
 
 /// Original procedural doodle wallpaper on the chat canvas (C2-8).
@@ -66,10 +66,10 @@ fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect, theme_idx: usize) {
     let cols = (rect.width() / tile).ceil() as i32 + 1;
     let rows = (rect.height() / tile).ceil() as i32 + 1;
     // Very low alpha so text stays perfectly readable (WhatsApp-like).
-    let ink = egui::Color32::from_rgba_unmultiplied(ink_rgb.0, ink_rgb.1, ink_rgb.2, 7);
-    let ink_soft = egui::Color32::from_rgba_unmultiplied(ink_rgb.0, ink_rgb.1, ink_rgb.2, 5);
+    let ink = egui::Color32::from_rgba_unmultiplied(ink_rgb.0, ink_rgb.1, ink_rgb.2, 13);
+    let ink_soft = egui::Color32::from_rgba_unmultiplied(ink_rgb.0, ink_rgb.1, ink_rgb.2, 10);
     let ink_green =
-        egui::Color32::from_rgba_unmultiplied(accent_rgb.0, accent_rgb.1, accent_rgb.2, 6);
+        egui::Color32::from_rgba_unmultiplied(accent_rgb.0, accent_rgb.1, accent_rgb.2, 11);
     for ty in 0..rows {
         for tx in 0..cols {
             // Deterministic per-tile pseudo-random stream (LCG).
@@ -469,14 +469,50 @@ impl WahaDeskApp {
                 }
 
                 let dynamic_subtitle = if is_group {
-                    let cnt = chat_snapshot
-                        .as_ref()
-                        .map(|c| c.participant_count)
-                        .unwrap_or(0);
-                    if cnt > 0 {
-                        format!("{cnt} anggota · klik untuk info grup")
+                    // Subtitle grup WhatsApp = daftar peserta, bukan
+                    // "{N} anggota". Sumber: metadata grup; cadangan:
+                    // pengirim yang teramati di pesan termuat.
+                    let mut names: Vec<String> = Vec::new();
+                    if let Some(meta) = self.group_metadata.get(&chat_id) {
+                        for m in &meta.members {
+                            let n = if !m.name.trim().is_empty() {
+                                m.name.trim().to_string()
+                            } else if !m.phone.trim().is_empty() {
+                                m.phone.trim().to_string()
+                            } else {
+                                continue;
+                            };
+                            if !names.contains(&n) {
+                                names.push(n);
+                            }
+                        }
+                    }
+                    if names.is_empty() {
+                        for m in &self.messages {
+                            if let Some(n) = m
+                                .sender_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|n| !n.is_empty())
+                            {
+                                if !names.iter().any(|x| x == n) {
+                                    names.push(n.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if !names.is_empty() {
+                        names.join(", ")
                     } else {
-                        "Grup · klik untuk info grup".to_string()
+                        let cnt = chat_snapshot
+                            .as_ref()
+                            .map(|c| c.participant_count)
+                            .unwrap_or(0);
+                        if cnt > 0 {
+                            format!("{cnt} anggota")
+                        } else {
+                            "Grup".to_string()
+                        }
                     }
                 } else if is_channel {
                     "Saluran WhatsApp".to_string()
@@ -492,7 +528,7 @@ impl WahaDeskApp {
                 // F4-06: Header 64px: avatar 40, title 16px SemiBold, dynamic subtitle; right gap 16
                 egui::Frame::new()
                     .fill(BG_SURFACE)
-                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.set_min_height(40.0);
@@ -511,7 +547,7 @@ impl WahaDeskApp {
                             let subtitle_disp = ellipsis_to_width(
                                 ctx,
                                 &dynamic_subtitle,
-                                font_regular(12.0),
+                                font_regular(13.0),
                                 title_max_w,
                             );
                             let header_left = ui
@@ -569,7 +605,7 @@ impl WahaDeskApp {
                                             ui.add(
                                                 egui::Label::new(rich_regular(
                                                     subtitle_disp,
-                                                    12.0,
+                                                    13.0,
                                                     TEXT_SECONDARY,
                                                 ))
                                                 .truncate(),
@@ -597,14 +633,14 @@ impl WahaDeskApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    ui.spacing_mut().item_spacing.x = 4.0;
 
                                     // More menu (Screen 12)
                                     let more_btn = icon_button(
                                         ui,
                                         Icon::More,
-                                        16.0,
-                                        egui::vec2(34.0, 34.0),
+                                        20.0,
+                                        egui::vec2(40.0, 40.0),
                                         TEXT_BRIGHT,
                                         BG_HOVER_SUBTLE,
                                         "Menu opsi chat",
@@ -626,8 +662,8 @@ impl WahaDeskApp {
                                     if icon_button(
                                         ui,
                                         Icon::Search,
-                                        16.0,
-                                        egui::vec2(34.0, 34.0),
+                                        20.0,
+                                        egui::vec2(40.0, 40.0),
                                         if search_active {
                                             ACCENT_GREEN
                                         } else {
@@ -656,64 +692,74 @@ impl WahaDeskApp {
                                     );
                                     ui.painter().rect_filled(div_r, 0.0, BORDER_SUBTLE);
 
-                                    // D3 & F4-06: Call button if engine + flag support calls, else Media Hub shortcut with tooltip
+// Ikon video + suara SELALU tampil seperti WhatsApp.
+                                    // Bila fitur/engine belum mendukung: redup,
+                                    // tooltip jujur, klik = banner penjelasan.
+                                    // (Layout RTL: render suara dulu agar visual
+                                    // kiri->kanan = video, suara, divider, cari, menu.)
                                     let calls_ready = self.feature_flags.calls_audio
                                         && self.engine_capabilities.supports_any_calls();
-                                    if calls_ready {
-                                        if self.feature_flags.calls_video
-                                            && icon_button(
-                                                ui,
-                                                Icon::VideoCall,
-                                                20.0,
-                                                egui::vec2(34.0, 34.0),
-                                                TEXT_BRIGHT,
-                                                BG_HOVER_SUBTLE,
-                                                "Mulai panggilan video",
-                                            )
-                                            .clicked()
-                                                && !locked_behind_pin
-                                        {
-                                            self.start_outgoing_call(
-                                                chat_id.clone(),
-                                                chat_title.clone(),
-                                                true,
-                                                is_group,
-                                            );
-                                        }
-                                        if icon_button(
-                                            ui,
-                                            Icon::Phone,
-                                            18.0,
-                                            egui::vec2(34.0, 34.0),
-                                            TEXT_BRIGHT,
-                                            BG_HOVER_SUBTLE,
-                                            "Mulai panggilan suara",
-                                        )
-                                        .clicked()
-                                            && !locked_behind_pin
-                                        {
+                                    let video_ready =
+                                        calls_ready && self.feature_flags.calls_video;
+                                    if icon_button(
+                                        ui,
+                                        Icon::Phone,
+                                        20.0,
+                                        egui::vec2(40.0, 40.0),
+                                        if calls_ready { TEXT_BRIGHT } else { ICON_MUTED },
+                                        BG_HOVER_SUBTLE,
+                                        if calls_ready {
+                                            "Mulai panggilan suara"
+                                        } else {
+                                            "Panggilan suara belum tersedia"
+                                        },
+                                    )
+                                    .clicked()
+                                        && !locked_behind_pin
+                                    {
+                                        if calls_ready {
                                             self.start_outgoing_call(
                                                 chat_id.clone(),
                                                 chat_title.clone(),
                                                 false,
                                                 is_group,
                                             );
+                                        } else {
+                                            self.banner_info = Some(
+                                                "Panggilan suara belum tersedia di WahaDesk (fitur/engine belum mendukung)."
+                                                    .to_string(),
+                                            );
                                         }
-                                    } else if icon_button(
+                                    }
+                                    if icon_button(
                                         ui,
-                                        Icon::Media,
-                                        18.0,
-                                        egui::vec2(34.0, 34.0),
-                                        ICON_MUTED,
+                                        Icon::VideoCall,
+                                        22.0,
+                                        egui::vec2(40.0, 40.0),
+                                        if video_ready { TEXT_BRIGHT } else { ICON_MUTED },
                                         BG_HOVER_SUBTLE,
-                                        "Media, dokumen & tautan (Panggilan suara/video belum aktif)",
+                                        if video_ready {
+                                            "Mulai panggilan video"
+                                        } else {
+                                            "Panggilan video belum tersedia"
+                                        },
                                     )
                                     .clicked()
                                         && !locked_behind_pin
                                     {
-                                        self.media_hub_scope_chat_id = Some(chat_id.clone());
-                                        self.media_hub_tab = MediaHubTab::Media;
-                                        self.media_hub_open = true;
+                                        if video_ready {
+                                            self.start_outgoing_call(
+                                                chat_id.clone(),
+                                                chat_title.clone(),
+                                                true,
+                                                is_group,
+                                            );
+                                        } else {
+                                            self.banner_info = Some(
+                                                "Panggilan video belum tersedia di WahaDesk (fitur/engine belum mendukung)."
+                                                    .to_string(),
+                                            );
+                                        }
                                     }
                                 },
                             );
@@ -872,7 +918,7 @@ impl WahaDeskApp {
                 let composer_h = if self.selection_mode {
                     68.0
                 } else {
-                    72.0 + (composer_rows - 1) as f32 * 19.0
+                    68.0 + (composer_rows - 1) as f32 * 19.0
                         + if self.ambiguous_send_warning || self.reply_target.is_some() {
                             36.0
                         } else {
@@ -950,8 +996,9 @@ impl WahaDeskApp {
                     .show(ui, |ui| {
                         ui.add_space(14.0);
 
-                        // F4-07: E2EE system pill (max 448, centered, measured)
-                        {
+                        // F4-07: E2EE system pill hanya di awal riwayat
+                        // (muatan pesan < 50, termasuk demo), bukan selalu.
+                        if self.messages.len() < 50 {
                             let pill_t = entrance_once(
                                 ctx,
                                 egui::Id::new(("e2ee_pill", &chat_id)),
@@ -1089,42 +1136,60 @@ impl WahaDeskApp {
                                     egui::Id::new(("unread_banner", &chat_id, msg_idx)),
                                     DUR_POPOVER,
                                 );
+                                // Band inset 20px, fill #121313, radius 12
+                                // (bukan full-bleed putih 4%).
                                 egui::Frame::new()
-                                    .fill(rgba_const(255, 255, 255, 10))
-                                    .inner_margin(egui::Margin::symmetric(16, 6))
+                                    .inner_margin(egui::Margin {
+                                        left: 20,
+                                        right: 20,
+                                        top: 0,
+                                        bottom: 0,
+                                    })
                                     .show(ui, |ui| {
-                                        ui.set_opacity(banner_t);
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            let pill_txt = format!(
-                                                "{} pesan belum dibaca",
-                                                self.chat_initial_unread
-                                            );
-                                            let avail = ui.available_width();
-                                            let est_w = measure_text_width(
-                                                ctx,
-                                                &pill_txt,
-                                                crate::theme::font_medium(12.0),
-                                            ) + 28.0;
-                                            ui.add_space(((avail - est_w) * 0.5).max(8.0));
-                                            egui::Frame::new()
-                                                .fill(BG_DATE_PILL_ALT)
-                                                .corner_radius(egui::CornerRadius::same(14))
-                                                .inner_margin(egui::Margin::symmetric(14, 5))
-                                                .show(ui, |ui| {
-                                                    ui.label(rich_medium(
+                                        egui::Frame::new()
+                                            .fill(egui::Color32::from_rgb(0x12, 0x13, 0x13))
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .inner_margin(egui::Margin::symmetric(16, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_opacity(banner_t);
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let pill_txt = format!(
+                                                        "{} pesan belum dibaca",
+                                                        self.chat_initial_unread
+                                                    );
+                                                    let avail = ui.available_width();
+                                                    let est_w = measure_text_width(
+                                                        ctx,
                                                         &pill_txt,
-                                                        12.0,
-                                                        TEXT_PRIMARY,
-                                                    ));
+                                                        crate::theme::font_medium(12.0),
+                                                    ) + 28.0;
+                                                    ui.add_space(
+                                                        ((avail - est_w) * 0.5).max(8.0),
+                                                    );
+                                                    egui::Frame::new()
+                                                        .fill(BG_DATE_PILL_ALT)
+                                                        .corner_radius(
+                                                            egui::CornerRadius::same(14),
+                                                        )
+                                                        .inner_margin(
+                                                            egui::Margin::symmetric(14, 5),
+                                                        )
+                                                        .show(ui, |ui| {
+                                                            ui.label(rich_medium(
+                                                                &pill_txt,
+                                                                12.0,
+                                                                TEXT_PRIMARY,
+                                                            ));
+                                                        });
+                                                    if self.feature_flags.assistant
+                                                        && ui.small_button("Ringkas").clicked()
+                                                    {
+                                                        self.nav_tab =
+                                                            crate::ui::NavTab::Assistant;
+                                                    }
                                                 });
-                                            // F9-U02: Optional "Ringkas" trigger ONLY when assistant feature is ON
-                                            if self.feature_flags.assistant
-                                                && ui.small_button("Ringkas").clicked()
-                                            {
-                                                self.nav_tab = crate::ui::NavTab::Assistant;
-                                            }
-                                        });
+                                            });
                                     });
                                 ui.add_space(8.0);
                             }
@@ -1346,6 +1411,14 @@ impl WahaDeskApp {
                                                 let frame_resp = egui::Frame::new()
                                                     .fill(bubble_fill)
                                                     .corner_radius(corners)
+                                                    .shadow(egui::epaint::Shadow {
+                                                        offset: [0, 1],
+                                                        blur: 3,
+                                                        spread: 0,
+                                                        color: egui::Color32::from_rgba_unmultiplied(
+                                                            0, 0, 0, 56,
+                                                        ),
+                                                    })
                                                     .inner_margin(egui::Margin::symmetric(
                                                         BUBBLE_PAD_X as i8,
                                                         7,
@@ -1756,6 +1829,50 @@ impl WahaDeskApp {
 
                                                 let bubble_rect = frame_resp.rect;
 
+                                                // Ekor bubble segitiga di sudut luar
+                                                // atas (pesan pertama rangkaian saja,
+                                                // seperti WhatsApp).
+                                                if !is_continuation {
+                                                    let tail = if is_out {
+                                                        vec![
+                                                            egui::pos2(
+                                                                bubble_rect.right() - 1.0,
+                                                                bubble_rect.top(),
+                                                            ),
+                                                            egui::pos2(
+                                                                bubble_rect.right() + 8.0,
+                                                                bubble_rect.top(),
+                                                            ),
+                                                            egui::pos2(
+                                                                bubble_rect.right() - 1.0,
+                                                                bubble_rect.top() + 10.0,
+                                                            ),
+                                                        ]
+                                                    } else {
+                                                        vec![
+                                                            egui::pos2(
+                                                                bubble_rect.left() + 1.0,
+                                                                bubble_rect.top(),
+                                                            ),
+                                                            egui::pos2(
+                                                                bubble_rect.left() - 8.0,
+                                                                bubble_rect.top(),
+                                                            ),
+                                                            egui::pos2(
+                                                                bubble_rect.left() + 1.0,
+                                                                bubble_rect.top() + 10.0,
+                                                            ),
+                                                        ]
+                                                    };
+                                                    ui.painter().add(
+                                                        egui::Shape::convex_polygon(
+                                                            tail,
+                                                            fade(bubble_fill, entrance_t),
+                                                            egui::Stroke::NONE,
+                                                        ),
+                                                    );
+                                                }
+
                                                 // Hover chevron (masuk 90/keluar 150 ms)
                                                 // membuka menu pesan custom dari rect
                                                 // chevron, seperti WhatsApp.
@@ -1901,23 +2018,25 @@ impl WahaDeskApp {
                                                     }
                                                 }
 
-                                                // Reaction pill overlapping the bubble's
-                                                // bottom edge; the 12px strip reserves
-                                                // space so it never covers the next bubble.
+                                                // Reaksi overlay di tepi bawah bubble,
+                                                // searah bubble (keluar=kanan,
+                                                // masuk=kiri), tanpa menggeser layout.
+                                                // Model hanya satu emoji (tanpa count).
                                                 if let Some(ref react) = msg.reaction {
-                                                    let (strip, _) = ui.allocate_exact_size(
-                                                        egui::vec2(bubble_rect.width(), 12.0),
-                                                        egui::Sense::hover(),
-                                                    );
                                                     let pill_w = measure_text_width(
                                                         ctx,
                                                         react,
                                                         font_regular(12.0),
                                                     ) + 14.0;
+                                                    let pill_x = if is_out {
+                                                        bubble_rect.right() - 8.0 - pill_w
+                                                    } else {
+                                                        bubble_rect.left() + 8.0
+                                                    };
                                                     let pill = egui::Rect::from_min_size(
                                                         egui::pos2(
-                                                            strip.left() + 8.0,
-                                                            strip.top() - 8.0,
+                                                            pill_x,
+                                                            bubble_rect.bottom() - 14.0,
                                                         ),
                                                         egui::vec2(pill_w, 20.0),
                                                     );
@@ -2331,35 +2450,92 @@ impl WahaDeskApp {
                         }
                     });
                 // Lacak kedekatan ke bawah untuk auto-scroll pesan masuk.
-                {
+                let dist_to_bottom = {
                     let max_offset =
                         (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
-                    self.conversation_near_bottom =
-                        max_offset - scroll_out.state.offset.y <= 96.0;
+                    let dist = max_offset - scroll_out.state.offset.y;
+                    self.conversation_near_bottom = dist <= 96.0;
                     if self.conversation_near_bottom {
                         self.pending_new_message_count = 0;
                     }
-                }
-                if self.pending_new_message_count > 0 && !self.conversation_near_bottom {
-                    let label = format!(
-                        "{} pesan baru \u{2193}",
-                        self.pending_new_message_count
+                    dist
+                };
+                // FAB scroll-to-bottom: fade + geser 140 ms, badge unread,
+                // klik = scroll ke pesan terbaru (mekanisme scroll_to_cursor
+                // + stick_to_bottom yang sudah ada).
+                {
+                    let fab_visible = dist_to_bottom > 240.0;
+                    let fab_t = anim_bool(
+                        ctx,
+                        egui::Id::new(("wahadesk_scroll_fab", &chat_id)),
+                        fab_visible,
+                        0.14,
                     );
-                    ui.horizontal(|ui| {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(18.0);
-                                if ui.button(label).clicked() {
-                                    self.scroll_to_bottom_frames = 4;
-                                    self.conversation_near_bottom = true;
-                                    self.pending_new_message_count = 0;
-                                }
-                            },
+                    if fab_t > 0.01 {
+                        let center = egui::pos2(
+                            canvas_rect.right() - 44.0,
+                            canvas_rect.bottom() - 36.0 + (1.0 - fab_t) * 8.0,
                         );
-                    });
+                        let fab_rect =
+                            egui::Rect::from_center_size(center, egui::vec2(40.0, 40.0));
+                        let fab_resp = ui.interact(
+                            fab_rect,
+                            egui::Id::new(("wahadesk_scroll_fab_btn", &chat_id)),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().circle_filled(
+                            center + egui::vec2(0.0, 2.0),
+                            20.0,
+                            fade(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90), fab_t),
+                        );
+                        ui.painter()
+                            .circle_filled(center, 20.0, fade(BG_ELEVATED, fab_t));
+                        ui.painter().circle_stroke(
+                            center,
+                            20.0,
+                            egui::Stroke::new(1.0_f32, fade(BORDER_SUBTLE, fab_t)),
+                        );
+                        paint_icon(
+                            ui,
+                            Icon::ChevronDown,
+                            egui::Rect::from_center_size(center, egui::vec2(20.0, 20.0)),
+                            fade(TEXT_BRIGHT, fab_t),
+                        );
+                        let badge_n = if self.pending_new_message_count > 0 {
+                            self.pending_new_message_count
+                        } else {
+                            self.chat_initial_unread
+                        };
+                        if badge_n > 0 {
+                            let badge_pos =
+                                egui::pos2(fab_rect.right() - 4.0, fab_rect.top() + 4.0);
+                            let badge_txt = if badge_n > 99 {
+                                "99+".to_string()
+                            } else {
+                                badge_n.to_string()
+                            };
+                            let badge_w = if badge_txt.len() > 2 { 24.0 } else { 18.0 };
+                            let badge_rect = egui::Rect::from_center_size(
+                                badge_pos,
+                                egui::vec2(badge_w, 18.0),
+                            );
+                            ui.painter()
+                                .rect_filled(badge_rect, 9.0, fade(ACCENT_GREEN, fab_t));
+                            ui.painter().text(
+                                badge_pos,
+                                egui::Align2::CENTER_CENTER,
+                                badge_txt,
+                                font_semibold(10.0),
+                                fade(egui::Color32::from_rgb(0x0A, 0x0A, 0x0A), fab_t),
+                            );
+                        }
+                        if fab_resp.on_hover_text("Ke pesan terbaru").clicked() && fab_visible {
+                            self.scroll_to_bottom_frames = 6;
+                            self.conversation_near_bottom = true;
+                            self.pending_new_message_count = 0;
+                        }
+                    }
                 }
-
                 if consume_scroll_target {
                     self.scroll_to_message_id = None;
                 }

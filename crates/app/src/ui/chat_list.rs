@@ -240,7 +240,8 @@ impl WahaDeskApp {
                     egui::Id::new("wahadesk_sidebar_search_clear"),
                     !self.search_query.is_empty(),
                 );
-                egui::Frame::new()
+                let mut search_x_rect: Option<egui::Rect> = None;
+                let pill_resp = egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 4))
                     .show(ui, |ui| {
                         egui::Frame::new()
@@ -304,6 +305,7 @@ impl WahaDeskApp {
                                             egui::Sense::hover()
                                         },
                                     );
+                                    search_x_rect = Some(x_rect);
                                     if clear_t > 0.01 {
                                         let x_hover_t = anim_hover(
                                             ui.ctx(),
@@ -334,22 +336,36 @@ impl WahaDeskApp {
                                         {
                                             self.search_query.clear();
                                             self.search_results.clear();
+                                            resp.request_focus();
                                         }
                                     }
                                 });
                             });
                     });
+                // Seluruh pill pencarian bisa diklik untuk fokus (bukan
+                // hanya area teks); klik tombol x dikecualikan.
+                if let (Some(sid), Some(pos)) = (
+                    search_id,
+                    ctx.input(|i| {
+                        if i.pointer.primary_clicked() {
+                            i.pointer.interact_pos()
+                        } else {
+                            None
+                        }
+                    }),
+                ) {
+                    if pill_resp.response.rect.contains(pos)
+                        && !search_x_rect.is_some_and(|r| r.contains(pos))
+                    {
+                        ctx.memory_mut(|m| m.request_focus(sid));
+                    }
+                }
 
                 // F4-03: Filter Chips (32px, r=16, gap 6) OR Tab Header (Archived / Communities / Channels)
-                let unread_chats = self
-                    .chats
-                    .iter()
-                    .filter(|c| !c.is_archived && c.unread_count > 0)
-                    .count();
                 let group_chats = self
                     .chats
                     .iter()
-                    .filter(|c| !c.is_archived && c.chat_id.ends_with("@g.us"))
+                    .filter(|c| !c.is_archived && !c.is_channel && c.chat_id.ends_with("@g.us"))
                     .count();
                 let archived_chats = self.chats.iter().filter(|c| c.is_archived).count();
 
@@ -432,25 +448,12 @@ impl WahaDeskApp {
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                // Label chip polos seperti WhatsApp (tanpa hitungan).
                                 let pills: &[(ChatFilter, String)] = &[
                                     (ChatFilter::All, "Semua".into()),
-                                    (
-                                        ChatFilter::Unread,
-                                        if unread_chats > 0 {
-                                            format!("Belum dibaca {unread_chats}")
-                                        } else {
-                                            "Belum dibaca".into()
-                                        },
-                                    ),
+                                    (ChatFilter::Unread, "Belum dibaca".into()),
                                     (ChatFilter::Favorites, "Favorit".into()),
-                                    (
-                                        ChatFilter::Groups,
-                                        if group_chats > 0 {
-                                            format!("Grup {group_chats}")
-                                        } else {
-                                            "Grup".into()
-                                        },
-                                    ),
+                                    (ChatFilter::Groups, "Grup".into()),
                                 ];
                                 for (filt, lbl) in pills {
                                     let active =
@@ -502,8 +505,12 @@ impl WahaDeskApp {
                         });
 
                     // F4-04: Dedicated 46px Diarsipkan row (pad 0/22, Icon::Archive 16x16 #21C063, count right)
-                    // Selalu tampil seperti WhatsApp, juga saat arsip kosong,
-                    // agar layar Diarsipkan tetap terjangkau.
+                    // Tampil di daftar utama (juga saat arsip kosong),
+                    // tetapi disembunyikan saat mencari / filter / label
+                    // aktif agar hasil tidak tercampur baris arsip.
+                    if self.search_query.trim().is_empty()
+                        && self.chat_filter == ChatFilter::All
+                        && self.selected_label.is_none()
                     {
                         let (ar, aresp) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 46.0),
@@ -569,17 +576,30 @@ impl WahaDeskApp {
                         let matches_tab = match self.nav_tab {
                             NavTab::Archived => c.is_archived,
                             NavTab::Channels => c.is_channel || c.chat_id.ends_with("@newsletter"),
-                            NavTab::Communities => !c.is_archived && c.chat_id.ends_with("@g.us"),
+                            NavTab::Communities => {
+                                !c.is_archived && !c.is_channel && c.chat_id.ends_with("@g.us")
+                            }
                             _ => match self.chat_filter {
-                                ChatFilter::All => !c.is_archived && !c.is_channel,
-                                ChatFilter::Unread => !c.is_archived && c.unread_count > 0,
+                                ChatFilter::All => {
+                                    !c.is_archived
+                                        && !c.is_channel
+                                        && !c.chat_id.ends_with("@newsletter")
+                                }
+                                ChatFilter::Unread => {
+                                    !c.is_archived
+                                        && !c.is_channel
+                                        && !c.chat_id.ends_with("@newsletter")
+                                        && c.unread_count > 0
+                                }
                                 ChatFilter::Favorites => {
                                     !c.is_archived
+                                        && !c.is_channel
+                                        && !c.chat_id.ends_with("@newsletter")
                                         && (c.is_favorite
                                             || self.favorite_chats.contains(&c.chat_id))
                                 }
                                 ChatFilter::Groups => {
-                                    !c.is_archived && c.chat_id.ends_with("@g.us")
+                                    !c.is_archived && !c.is_channel && c.chat_id.ends_with("@g.us")
                                 }
                             },
                         };
@@ -635,9 +655,89 @@ impl WahaDeskApp {
                 ui.style_mut().spacing.scroll.bar_width = 6.0;
                 let prev_item_spacing = ui.spacing().item_spacing;
                 ui.spacing_mut().item_spacing.y = 0.0;
+                if visible_indices.is_empty() {
+                    // Empty state jujur untuk pencarian/filter/label.
+                    let (empty_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), list_h),
+                        egui::Sense::hover(),
+                    );
+                    let (empty_title, empty_sub) = if !q_lower.is_empty() {
+                        (
+                            format!("Tidak ada hasil untuk \"{}\"", self.search_query.trim()),
+                            "Coba kata kunci lain atau periksa ejaan.".to_string(),
+                        )
+                    } else if self.selected_label.is_some() {
+                        (
+                            "Tidak ada chat dengan label ini".to_string(),
+                            "Chat berlabel ini akan muncul di sini.".to_string(),
+                        )
+                    } else {
+                        match self.nav_tab {
+                            NavTab::Archived => (
+                                "Tidak ada chat diarsipkan".to_string(),
+                                "Chat yang Anda arsipkan akan muncul di sini.".to_string(),
+                            ),
+                            NavTab::Channels => (
+                                "Belum mengikuti saluran".to_string(),
+                                "Saluran WhatsApp yang Anda ikuti akan muncul di sini.".to_string(),
+                            ),
+                            _ => match self.chat_filter {
+                                ChatFilter::Unread => (
+                                    "Tidak ada pesan belum dibaca".to_string(),
+                                    "Semua chat sudah dibaca.".to_string(),
+                                ),
+                                ChatFilter::Favorites => (
+                                    "Belum ada chat favorit".to_string(),
+                                    "Tandai chat sebagai favorit agar muncul di sini.".to_string(),
+                                ),
+                                ChatFilter::Groups => (
+                                    "Tidak ada grup".to_string(),
+                                    "Grup WhatsApp Anda akan muncul di sini.".to_string(),
+                                ),
+                                ChatFilter::All => (
+                                    "Belum ada chat".to_string(),
+                                    "Mulai obrolan baru untuk melihatnya di sini.".to_string(),
+                                ),
+                            },
+                        }
+                    };
+                    paint_icon(
+                        ui,
+                        Icon::Search,
+                        egui::Rect::from_center_size(
+                            egui::pos2(empty_rect.center().x, empty_rect.center().y - 52.0),
+                            egui::vec2(40.0, 40.0),
+                        ),
+                        ICON_MUTED,
+                    );
+                    ui.painter().text(
+                        egui::pos2(empty_rect.center().x, empty_rect.center().y - 8.0),
+                        egui::Align2::CENTER_CENTER,
+                        empty_title,
+                        font_medium(15.0),
+                        TEXT_PRIMARY,
+                    );
+                    ui.painter().text(
+                        egui::pos2(empty_rect.center().x, empty_rect.center().y + 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        empty_sub,
+                        font_regular(13.0),
+                        TEXT_SECONDARY,
+                    );
+                }
                 egui::ScrollArea::vertical()
-                    .id_salt("virtual_chat_list")
-                    .max_height(list_h)
+                    // Ganti tab/filter/label = scroll kembali ke atas.
+                    .id_salt(format!(
+                        "virtual_chat_list_{:?}_{:?}_{}",
+                        self.nav_tab,
+                        self.chat_filter,
+                        self.selected_label.as_deref().unwrap_or("")
+                    ))
+                    .max_height(if visible_indices.is_empty() {
+                        0.0
+                    } else {
+                        list_h
+                    })
                     .auto_shrink([false; 2])
                     .show_rows(ui, 68.0, visible_indices.len(), |ui, row_range| {
                         for row_idx in row_range {

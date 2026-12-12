@@ -1559,7 +1559,8 @@ impl WahaDeskApp {
                         // boleh membajak chat aktif; cukup masuk cache agar
                         // klik berikutnya instan.
                         if !is_selected && !is_pending_open {
-                            self.messages_cache.insert(chat_id.clone(), messages.clone());
+                            self.messages_cache
+                                .insert(chat_id.clone(), messages.clone());
                         }
                         if is_selected || is_pending_open {
                             if is_pending_open && !is_selected {
@@ -3463,6 +3464,9 @@ impl WahaDeskApp {
                 } else {
                     self.assistant_activation_open = true;
                 }
+            }
+            crate::ui::nav_rail::NavRailAction::DisabledFeature(msg) => {
+                self.banner_info = Some(msg.to_string());
             }
             crate::ui::nav_rail::NavRailAction::ToggleProfilePopover(pos) => {
                 self.profile_popover_anchor = pos;

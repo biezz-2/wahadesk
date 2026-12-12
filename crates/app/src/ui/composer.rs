@@ -198,10 +198,16 @@ pub fn render_composer_bar(
         ui.add_space(4.0 * attach_t);
     }
 
-    // Outer composer footer area (margin 14 left/right like WhatsApp)
+    // Outer composer footer area (margin 14 kiri/kanan, bawah 12,
+    // atas 4; total reservasi 68 = pill 52 + 4 + 12)
     egui::Frame::new()
         .fill(BG_SURFACE)
-        .inner_margin(egui::Margin::symmetric(14, 8))
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 14,
+            top: 4,
+            bottom: 12,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 

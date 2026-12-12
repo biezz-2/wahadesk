@@ -481,6 +481,49 @@ fn render_group_info_drawer(
                             }
                         });
                     }
+                    // Pintu langsung tab Dokumen/Tautan di Media Hub.
+                    ui.add_space(10.0);
+                    for (label, count, tab, icon) in [
+                        ("Dokumen", doc_count, MediaHubTab::Documents, Icon::Document),
+                        ("Tautan", link_count, MediaHubTab::Links, Icon::Link),
+                    ] {
+                        let (row_r, row_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 40.0),
+                            egui::Sense::click(),
+                        );
+                        if row_resp.hovered() {
+                            ui.painter().rect_filled(row_r, 8.0, BG_HOVER_SUBTLE);
+                        }
+                        paint_icon(
+                            ui,
+                            icon,
+                            egui::Rect::from_center_size(
+                                egui::pos2(row_r.left() + 18.0, row_r.center().y),
+                                egui::vec2(20.0, 20.0),
+                            ),
+                            ICON_MUTED,
+                        );
+                        ui.painter().text(
+                            egui::pos2(row_r.left() + 42.0, row_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            font_regular(14.0),
+                            TEXT_PRIMARY,
+                        );
+                        ui.painter().text(
+                            egui::pos2(row_r.right() - 8.0, row_r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{count}"),
+                            font_regular(13.0),
+                            TEXT_SECONDARY,
+                        );
+                        if row_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = RightDrawerAction::OpenMediaHub(tab);
+                        }
+                    }
                 });
 
             // F5-04: Group Members Section (1:1 contact info omits this entire section!)
@@ -1077,7 +1120,8 @@ fn render_calendar_popover(
                                 let is_prev_month = day_offset < 0;
                                 let is_next_month = day_offset >= days_in_month;
                                 let is_curr_month = !is_prev_month && !is_next_month;
-                                let is_sel = cal.selected_date == Some((date.year(), date.month(), date.day()));
+                                let is_sel = cal.selected_date
+                                    == Some((date.year(), date.month(), date.day()));
                                 let has_msg = dates_with_msgs.contains(&date);
 
                                 let (r, resp) = ui.allocate_exact_size(

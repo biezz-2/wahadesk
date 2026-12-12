@@ -11,6 +11,7 @@ pub enum NavRailAction {
     SelectTab(NavTab),
     OpenMediaHub,
     ClickAssistant,
+    DisabledFeature(&'static str),
     ToggleProfilePopover(egui::Pos2),
 }
 
@@ -31,9 +32,11 @@ pub struct NavRailParams<'a> {
 
 /// Col 1 — Left Navigation Rail (`64 x 900`, bg `#1D1F1F`, right border `1px #FFFFFF@0.10`) — F3-07, F3-08, D1, D6
 ///
-/// Keputusan D5 (Fase 4): urutan inti WhatsApp di atas — Chat, Status,
-/// Saluran, Komunitas — lalu divider 28px dan item ekstra WahaDesk
-/// (Panggilan, Asisten). Bawah: Media, Setelan, avatar profil.
+/// Urutan rail WhatsApp 2026: Chat, Panggilan, Status, Saluran,
+/// Komunitas, divider, Asisten, lalu di bawah Media, Setelan, profil.
+/// Panggilan/Asisten selalu tampil agar dapat ditemukan; bila fitur
+/// nonaktif/disembunyikan, ikon redup + tooltip jujur dan klik memberi
+/// banner penjelasan (bukan hilang diam-diam, bukan pura-pura aktif).
 /// Arsip TIDAK lagi di rail: aksesnya lewat baris "Diarsipkan" di daftar
 /// chat. `NavTab::Archived` dan `NavRailParams::archived_count` sengaja
 /// dipertahankan (enum/field milik koordinator & pemanggil di app_state)
@@ -63,7 +66,7 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
             );
 
             ui.vertical_centered(|ui| {
-                // Top Group (40x40 buttons, gap 6)
+                // Top Group (40x40 buttons, gap 6) -- urutan WhatsApp 2026
                 if rail_icon_btn(
                     ui,
                     Icon::Chat,
@@ -82,6 +85,32 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
                     None,
                 ) {
                     action = NavRailAction::SelectTab(NavTab::Chats);
+                }
+                ui.add_space(6.0);
+
+                // Panggilan tepat setelah Chat. Selalu tampil; nonaktif
+                // (flag/engine belum mendukung) = redup + banner jujur.
+                if rail_icon_btn_ex(
+                    ui,
+                    Icon::Phone,
+                    if params.show_calls_tab {
+                        "Panggilan"
+                    } else {
+                        "Panggilan (belum tersedia)"
+                    },
+                    params.active_tab == NavTab::Calls,
+                    None,
+                    false,
+                    None,
+                    params.show_calls_tab,
+                ) {
+                    action = if params.show_calls_tab {
+                        NavRailAction::SelectTab(NavTab::Calls)
+                    } else {
+                        NavRailAction::DisabledFeature(
+                            "Panggilan belum tersedia: fitur panggilan nonaktif atau engine tidak mendukung panggilan.",
+                        )
+                    };
                 }
                 ui.add_space(6.0);
 
@@ -123,47 +152,29 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
                     action = NavRailAction::SelectTab(NavTab::Communities);
                 }
 
-                // D5: divider 28px memisahkan inti WhatsApp dari ekstra
-                // WahaDesk. Hanya digambar bila ada item ekstra di bawahnya,
-                // agar tidak ada garis menggantung saat keduanya disembunyikan.
-                if params.show_calls_tab || params.show_assistant_icon {
-                    ui.add_space(8.0);
-                    let (div_r, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0, 1.0), egui::Sense::hover());
-                    ui.painter().rect_filled(div_r, 0.0, BORDER_SUBTLE);
-                    ui.add_space(2.0);
-                }
+                // Divider 28px sebelum Asisten (slot Meta AI di WhatsApp).
+                ui.add_space(8.0);
+                let (div_r, _) =
+                    ui.allocate_exact_size(egui::vec2(28.0, 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(div_r, 0.0, BORDER_SUBTLE);
+                ui.add_space(8.0);
 
-                // D6: Calls tab ONLY visible when calls feature & capability are active
-                if params.show_calls_tab {
-                    ui.add_space(6.0);
-                    if rail_icon_btn(
-                        ui,
-                        Icon::Phone,
-                        "Panggilan",
-                        params.active_tab == NavTab::Calls,
-                        None,
-                        false,
-                        None,
-                    ) {
-                        action = NavRailAction::SelectTab(NavTab::Calls);
-                    }
-                }
-
-                // F3-08 & D2: Assistant Ring at Meta AI slot (hideable in Settings)
-                if params.show_assistant_icon {
-                    ui.add_space(6.0);
-                    let tip = if params.assistant_enabled {
+                // Asisten selalu tampil agar dapat ditemukan, termasuk
+                // saat ikonnya disembunyikan di Setelan (redup + jujur).
+                {
+                    let tip = if !params.show_assistant_icon {
+                        "Asisten WahaDesk (disembunyikan di Setelan)"
+                    } else if params.assistant_enabled {
                         "Asisten WahaDesk"
                     } else {
-                        "Asisten WahaDesk (Nonaktif — klik untuk aktivasi)"
+                        "Asisten WahaDesk (Nonaktif - klik untuk aktivasi)"
                     };
-                    let ring_tint = if params.assistant_enabled {
+                    let ring_tint = if params.assistant_enabled && params.show_assistant_icon {
                         ACCENT_BLUE
                     } else {
                         egui::Color32::from_rgb(0x4C, 0x9B, 0xC8)
                     };
-                    if rail_icon_btn(
+                    if rail_icon_btn_ex(
                         ui,
                         Icon::Assistant,
                         tip,
@@ -171,8 +182,15 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
                         None,
                         false,
                         Some(ring_tint),
+                        params.show_assistant_icon,
                     ) {
-                        action = NavRailAction::ClickAssistant;
+                        action = if params.show_assistant_icon {
+                            NavRailAction::ClickAssistant
+                        } else {
+                            NavRailAction::DisabledFeature(
+                                "Ikon Asisten sedang disembunyikan. Aktifkan kembali lewat Setelan.",
+                            )
+                        };
                     }
                 }
 
@@ -266,6 +284,20 @@ fn rail_icon_btn(
     dot: bool,
     custom_tint: Option<egui::Color32>,
 ) -> bool {
+    rail_icon_btn_ex(ui, icon, tooltip, active, badge, dot, custom_tint, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rail_icon_btn_ex(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tooltip: &str,
+    active: bool,
+    badge: Option<String>,
+    dot: bool,
+    custom_tint: Option<egui::Color32>,
+    enabled: bool,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
     // Fase 4/5: latar aktif (putih 10%) crossfade antar item selama
     // DUR_TAB, hover masuk 90/keluar 150 ms, warna ikon ikut bertransisi.
@@ -292,7 +324,9 @@ fn rail_icon_btn(
             .circle_filled(rect.center(), 20.0, fade(NAV_ACTIVE_BG, active_t));
     }
 
+    // Nonaktif #959595, terpilih putih #FAFAFA (TEXT_BRIGHT).
     let color = custom_tint.unwrap_or_else(|| lerp_color(ICON_MUTED, TEXT_BRIGHT, active_t));
+    let color = if enabled { color } else { fade(color, 0.55) };
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
     paint_icon(ui, icon, icon_rect, color);
 
