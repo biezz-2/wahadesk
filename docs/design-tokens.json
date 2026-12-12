@@ -1,0 +1,657 @@
+{
+  "source": "Design/whatsapp-web-ui.figcraft",
+  "document_name": "whatsapp-web-ui",
+  "exported_at": "2026-12-12",
+  "stats": {
+    "pages": 1,
+    "screens": 16,
+    "total_nodes": 3442,
+    "distinct_vectors": 16,
+    "canvas_center": {
+      "cx": 5280.0,
+      "cy": 1470.0
+    }
+  },
+  "geometry": {
+    "window_default_w": 1440.0,
+    "window_default_h": 900.0,
+    "nav_rail_w": 64.0,
+    "sidebar_w": 412.0,
+    "right_drawer_w": 412.0,
+    "header_h": 64.0,
+    "search_bar_h": 48.0,
+    "search_pill_w": 379.0,
+    "search_pill_h": 40.0,
+    "filter_chips_h": 44.0,
+    "filter_chip_h": 32.0,
+    "archived_row_h": 46.0,
+    "chat_row_h": 68.0,
+    "chat_row_community_h": 84.0,
+    "bottom_banner_h": 60.0,
+    "composer_footer_h": 68.0,
+    "composer_pill_h": 52.0,
+    "composer_pill_radius": 26.0,
+    "media_hub_w": 1152.0,
+    "media_hub_h": 812.0,
+    "media_hub_radius": 18.0,
+    "login_card_w": 880.0,
+    "login_card_radius": 24.0,
+    "login_qr_size": 240.0,
+    "calendar_popover_w": 316.0,
+    "calendar_popover_h": 284.0,
+    "chat_menu_popover_w": 248.0,
+    "label_dropdown_w": 224.0,
+    "status_stage_w": 460.0,
+    "status_stage_h": 840.0
+  },
+  "colors": {
+    "surfaces": {
+      "BG_SURFACE": "#161717",
+      "BG_NAV_RAIL": "#1D1F1F",
+      "BG_ELEVATED": "#202222",
+      "BG_INPUT": "#242626",
+      "BG_POPOVER": "#232626",
+      "BG_SELECTED": "#2A2F32",
+      "BG_TABLE_HEADER": "#1A1C1C",
+      "BG_TABLE_ROW_ALT": "#1B1E1E",
+      "BG_MEDIA_CARD": "#1F2222",
+      "BG_DOC_CARD": "#182229",
+      "BG_DATE_PILL_ALT": "#1D2225",
+      "BG_STATUS_VIEWER": "#0B0C0C",
+      "BG_STATUS_STAGE": "#141617",
+      "BG_STATUS_BTN": "#1E2020",
+      "BG_STATUS_CANVAS": "#1A1D1F",
+      "BG_STATUS_FOOTER": "#121415",
+      "BG_STATUS_PILL": "#202426",
+      "BUBBLE_OUT": "#103529",
+      "BUBBLE_IN": "#242626"
+    },
+    "overlays": {
+      "BG_SELECTED_OVERLAY": "rgba(255,255,255,0.10)",
+      "BG_HOVER_SUBTLE": "rgba(255,255,255,0.06)",
+      "BG_QUOTE_IN": "rgba(0,0,0,0.20)",
+      "BG_SCRIM": "rgba(11,12,12,0.72)"
+    },
+    "borders": {
+      "BORDER_SUBTLE": "rgba(255,255,255,0.10)",
+      "BORDER_DIVIDER_SOFT": "rgba(255,255,255,0.08)",
+      "BORDER_MENU": "#363939",
+      "BORDER_MODAL": "#2A2E2E",
+      "BORDER_DRAWER": "#2B2E2E",
+      "BORDER_AVATAR_RING": "#757778",
+      "BORDER_SUBGROUP_CUTOUT": "#2A2C2C",
+      "BORDER_LIGHT_QR": "#E9EDEF"
+    },
+    "brand_semantic": {
+      "ACCENT_GREEN": "#21C063",
+      "BRAND_WA_GREEN": "#25D366",
+      "ACCENT_TEAL": "#00A884",
+      "BRAND_TEAL_DARK": "#008069",
+      "ACCENT_BLUE": "#53BDEB",
+      "ACCENT_DANGER": "#F15C6D",
+      "ACTIVE_PILL_BG": "#103529",
+      "ACTIVE_PILL_TEXT": "#D9FDD3"
+    },
+    "text": {
+      "TEXT_PRIMARY": "#E9EDEF",
+      "TEXT_BRIGHT": "#FAFAFA",
+      "TEXT_SECONDARY": "#8696A0",
+      "TEXT_MUTED": "#AEBAC1",
+      "TEXT_DIM": "#667781",
+      "TEXT_SNIPPET": "#D1D7DB",
+      "TEXT_CAL_OVERFLOW": "#3B4A54",
+      "ICON_MUTED": "rgba(255,255,255,0.60)"
+    },
+    "login_light": {
+      "LOGIN_BG": "#FCF5EB",
+      "LOGIN_CARD": "#FFFFFF",
+      "LOGIN_BORDER": "#111B21",
+      "LOGIN_TEXT": "#111B21",
+      "LOGIN_SUBTEXT": "#54656F"
+    },
+    "file_badges": {
+      "DOCX": "#2B579A",
+      "PDF": "#D93025",
+      "XLS": "#1E7E34",
+      "PPT": "#D97706"
+    },
+    "avatar_pairs": [
+      {
+        "bg": "#092642",
+        "fg": "#53A6FD"
+      },
+      {
+        "bg": "#35271E",
+        "fg": "#DBA685"
+      },
+      {
+        "bg": "#35271E",
+        "fg": "#FFD279"
+      },
+      {
+        "bg": "#35221E",
+        "fg": "#FC9775"
+      },
+      {
+        "bg": "#242447",
+        "fg": "#A791FF"
+      },
+      {
+        "bg": "#092C3D",
+        "fg": "#53BDEB"
+      },
+      {
+        "bg": "#36192A",
+        "fg": "#FF72A1"
+      },
+      {
+        "bg": "#103529",
+        "fg": "#25D366"
+      }
+    ]
+  },
+  "typography_scale": [
+    {
+      "family": "Roboto",
+      "style": "Regular",
+      "size": 13.0,
+      "count": 139
+    },
+    {
+      "family": "Roboto",
+      "style": "Bold",
+      "size": 11.0,
+      "count": 97
+    },
+    {
+      "family": "Roboto",
+      "style": "Bold",
+      "size": 14.0,
+      "count": 72
+    },
+    {
+      "family": "Roboto",
+      "style": "Regular",
+      "size": 11.5,
+      "count": 69
+    },
+    {
+      "family": "Roboto",
+      "style": "Medium",
+      "size": 15.0,
+      "count": 65
+    },
+    {
+      "family": "Roboto",
+      "style": "Regular",
+      "size": 12.0,
+      "count": 59
+    },
+    {
+      "family": "Inter",
+      "style": "Regular",
+      "size": 11.0,
+      "count": 59
+    },
+    {
+      "family": "Inter",
+      "style": "Regular",
+      "size": 13.0,
+      "count": 54
+    },
+    {
+      "family": "Roboto",
+      "style": "SemiBold",
+      "size": 12.0,
+      "count": 46
+    },
+    {
+      "family": "Roboto",
+      "style": "Regular",
+      "size": 14.0,
+      "count": 44
+    },
+    {
+      "family": "Roboto",
+      "style": "Regular",
+      "size": 11.0,
+      "count": 44
+    },
+    {
+      "family": "Inter",
+      "style": "Medium",
+      "size": 15.0,
+      "count": 42
+    },
+    {
+      "family": "Inter",
+      "style": "Regular",
+      "size": 12.0,
+      "count": 34
+    },
+    {
+      "family": "Roboto",
+      "style": "SemiBold",
+      "size": 12.5,
+      "count": 33
+    },
+    {
+      "family": "Roboto",
+      "style": "Bold",
+      "size": 13.0,
+      "count": 32
+    },
+    {
+      "family": "Inter",
+      "style": "Regular",
+      "size": 14.0,
+      "count": 31
+    },
+    {
+      "family": "Roboto",
+      "style": "SemiBold",
+      "size": 15.0,
+      "count": 30
+    },
+    {
+      "family": "Roboto",
+      "style": "SemiBold",
+      "size": 11.5,
+      "count": 30
+    },
+    {
+      "family": "Inter",
+      "style": "Medium",
+      "size": 13.0,
+      "count": 26
+    },
+    {
+      "family": "Inter",
+      "style": "Medium",
+      "size": 12.0,
+      "count": 25
+    },
+    {
+      "family": "Inter",
+      "style": "SemiBold",
+      "size": 12.0,
+      "count": 21
+    },
+    {
+      "family": "Roboto",
+      "style": "Bold",
+      "size": 15.0,
+      "count": 20
+    },
+    {
+      "family": "Roboto",
+      "style": "Regular",
+      "size": 13.5,
+      "count": 20
+    },
+    {
+      "family": "Roboto",
+      "style": "Medium",
+      "size": 14.0,
+      "count": 19
+    },
+    {
+      "family": "Roboto",
+      "style": "Medium",
+      "size": 14.5,
+      "count": 18
+    },
+    {
+      "family": "Roboto",
+      "style": "Regular",
+      "size": 15.0,
+      "count": 15
+    },
+    {
+      "family": "Roboto",
+      "style": "Medium",
+      "size": 12.0,
+      "count": 13
+    },
+    {
+      "family": "Inter",
+      "style": "Regular",
+      "size": 16.0,
+      "count": 13
+    },
+    {
+      "family": "Roboto",
+      "style": "SemiBold",
+      "size": 16.0,
+      "count": 12
+    },
+    {
+      "family": "Roboto",
+      "style": "Medium",
+      "size": 11.0,
+      "count": 12
+    },
+    {
+      "family": "Roboto",
+      "style": "Bold",
+      "size": 10.0,
+      "count": 11
+    },
+    {
+      "family": "Inter",
+      "style": "Regular",
+      "size": 18.0,
+      "count": 11
+    },
+    {
+      "family": "Roboto",
+      "style": "Bold",
+      "size": 22.0,
+      "count": 10
+    },
+    {
+      "family": "Roboto",
+      "style": "SemiBold",
+      "size": 13.0,
+      "count": 10
+    },
+    {
+      "family": "Roboto",
+      "style": "SemiBold",
+      "size": 15.5,
+      "count": 10
+    }
+  ],
+  "vectors": [
+    {
+      "ref": 0,
+      "name": "Chat Icon",
+      "width": 20.0,
+      "height": 20.0,
+      "svg_path": "M 18.00 0.00 L 2.00 0.00 C 0.90 0.00, 0.00 0.90, 0.00 2.00 L 0.00 20.00 L 4.00 16.00 L 18.00 16.00 C 19.10 16.00, 20.00 15.10, 20.00 14.00 L 20.00 2.00 C 20.00 0.90, 19.10 0.00, 18.00 0.00 Z"
+    },
+    {
+      "ref": 1,
+      "name": "Channels Icon",
+      "width": 20.0,
+      "height": 20.0,
+      "svg_path": "M 10.00 0.00 C 4.48 0.00, 0.00 4.48, 0.00 10.00 C 0.00 15.52, 4.48 20.00, 10.00 20.00 C 15.52 20.00, 20.00 15.52, 20.00 10.00 C 20.00 4.48, 15.52 0.00, 10.00 0.00 Z M 10.00 4.00 C 13.31 4.00, 16.00 6.69, 16.00 10.00 C 16.00 13.31, 13.31 16.00, 10.00 16.00 C 6.69 16.00, 4.00 13.31, 4.00 10.00 C 4.00 6.69, 6.69 4.00, 10.00 4.00 Z"
+    },
+    {
+      "ref": 2,
+      "name": "Communities Icon",
+      "width": 22.0,
+      "height": 18.0,
+      "svg_path": "M 15.00 7.71 C 16.66 7.71, 17.99 5.99, 17.99 3.86 C 17.99 1.72, 16.66 0.00, 15.00 0.00 C 13.34 0.00, 12.00 1.72, 12.00 3.86 C 12.00 5.99, 13.34 7.71, 15.00 7.71 Z M 7.00 7.71 C 8.66 7.71, 9.99 5.99, 9.99 3.86 C 9.99 1.72, 8.66 0.00, 7.00 0.00 C 5.34 0.00, 4.00 1.72, 4.00 3.86 C 4.00 5.99, 5.34 7.71, 7.00 7.71 Z M 7.00 10.29 C 4.67 10.29, 0.00 11.79, 0.00 14.79 L 0.00 18.00 L 14.00 18.00 L 14.00 14.79 C 14.00 11.79, 9.33 10.29, 7.00 10.29 Z M 15.00 10.29 C 14.71 10.29, 14.38 10.31, 14.03 10.35 C 15.19 11.43, 16.00 12.88, 16.00 14.79 L 16.00 18.00 L 22.00 18.00 L 22.00 14.79 C 22.00 11.79, 17.33 10.29, 15.00 10.29 Z"
+    },
+    {
+      "ref": 3,
+      "name": "Media Icon",
+      "width": 18.0,
+      "height": 18.0,
+      "svg_path": "M 18.00 16.00 L 18.00 2.00 C 18.00 0.90, 17.10 0.00, 16.00 0.00 L 2.00 0.00 C 0.90 0.00, 0.00 0.90, 0.00 2.00 L 0.00 16.00 C 0.00 17.10, 0.90 18.00, 2.00 18.00 L 16.00 18.00 C 17.10 18.00, 18.00 17.10, 18.00 16.00 Z M 5.50 10.50 L 8.00 13.51 L 11.50 9.00 L 16.00 15.00 L 2.00 15.00 L 5.50 10.50 Z"
+    },
+    {
+      "ref": 4,
+      "name": "New Chat Icon",
+      "width": 16.0,
+      "height": 16.0,
+      "svg_path": "M 16.00 9.14 L 9.14 9.14 L 9.14 16.00 L 6.86 16.00 L 6.86 9.14 L 0.00 9.14 L 0.00 6.86 L 6.86 6.86 L 6.86 0.00 L 9.14 0.00 L 9.14 6.86 L 16.00 6.86 L 16.00 9.14 Z"
+    },
+    {
+      "ref": 5,
+      "name": "More Icon",
+      "width": 4.0,
+      "height": 16.0,
+      "svg_path": "M 2.00 4.00 C 3.10 4.00, 4.00 3.10, 4.00 2.00 C 4.00 0.90, 3.10 0.00, 2.00 0.00 C 0.90 0.00, 0.00 0.90, 0.00 2.00 C 0.00 3.10, 0.90 4.00, 2.00 4.00 Z M 2.00 6.00 C 0.90 6.00, 0.00 6.90, 0.00 8.00 C 0.00 9.10, 0.90 10.00, 2.00 10.00 C 3.10 10.00, 4.00 9.10, 4.00 8.00 C 4.00 6.90, 3.10 6.00, 2.00 6.00 Z M 2.00 12.00 C 0.90 12.00, 0.00 12.90, 0.00 14.00 C 0.00 15.10, 0.90 16.00, 2.00 16.00 C 3.10 16.00, 4.00 15.10, 4.00 14.00 C 4.00 12.90, 3.10 12.00, 2.00 12.00 Z"
+    },
+    {
+      "ref": 6,
+      "name": "Search Icon",
+      "width": 16.0,
+      "height": 16.0,
+      "svg_path": "M 11.44 10.06 L 10.71 10.06 L 10.46 9.82 C 11.35 8.77, 11.89 7.42, 11.89 5.95 C 11.89 2.66, 9.23 0.00, 5.95 0.00 C 2.66 0.00, 0.00 2.66, 0.00 5.95 C 0.00 9.23, 2.66 11.89, 5.95 11.89 C 7.42 11.89, 8.77 11.35, 9.82 10.46 L 10.06 10.71 L 10.06 11.44 L 14.64 16.00 L 16.00 14.64 L 11.44 10.06 Z M 5.95 10.06 C 3.67 10.06, 1.83 8.22, 1.83 5.95 C 1.83 3.67, 3.67 1.83, 5.95 1.83 C 8.22 1.83, 10.06 3.67, 10.06 5.95 C 10.06 8.22, 8.22 10.06, 5.95 10.06 Z"
+    },
+    {
+      "ref": 7,
+      "name": "Archive Icon",
+      "width": 16.0,
+      "height": 16.0,
+      "svg_path": "M 15.59 1.98 L 14.36 0.49 C 14.12 0.19, 13.75 0.00, 13.33 0.00 L 2.67 0.00 C 2.25 0.00, 1.88 0.19, 1.64 0.49 L 0.41 1.98 C 0.15 2.28, 0.00 2.68, 0.00 3.11 L 0.00 14.22 C 0.00 15.20, 0.80 16.00, 1.78 16.00 L 14.22 16.00 C 15.20 16.00, 16.00 15.20, 16.00 14.22 L 16.00 3.11 C 16.00 2.68, 15.85 2.28, 15.59 1.98 Z M 8.00 12.89 L 3.11 8.00 L 6.22 8.00 L 6.22 6.22 L 9.78 6.22 L 9.78 8.00 L 12.89 8.00 L 8.00 12.89 Z M 1.88 1.78 L 2.60 0.89 L 13.27 0.89 L 14.11 1.78 L 1.88 1.78 Z"
+    },
+    {
+      "ref": 8,
+      "name": "Pin Icon",
+      "width": 10.0,
+      "height": 12.0,
+      "svg_path": "M 8.33 6.00 L 8.33 1.20 L 9.17 1.20 L 9.17 0.00 L 0.83 0.00 L 0.83 1.20 L 1.67 1.20 L 1.67 6.00 L 0.00 7.20 L 0.00 8.40 L 4.33 8.40 L 4.33 12.00 L 5.67 12.00 L 5.67 8.40 L 10.00 8.40 L 10.00 7.20 L 8.33 6.00 Z"
+    },
+    {
+      "ref": 9,
+      "name": "Video Call Icon",
+      "width": 20.0,
+      "height": 16.0,
+      "svg_path": "M 15.56 6.00 L 15.56 1.33 C 15.56 0.60, 15.06 0.00, 14.44 0.00 L 1.11 0.00 C 0.50 0.00, 0.00 0.60, 0.00 1.33 L 0.00 14.67 C 0.00 15.40, 0.50 16.00, 1.11 16.00 L 14.44 16.00 C 15.06 16.00, 15.56 15.40, 15.56 14.67 L 15.56 10.00 L 20.00 15.33 L 20.00 0.67 L 15.56 6.00 Z"
+    },
+    {
+      "ref": 10,
+      "name": "Attach Icon",
+      "width": 18.0,
+      "height": 18.0,
+      "svg_path": "M 18.00 10.29 L 10.29 10.29 L 10.29 18.00 L 7.71 18.00 L 7.71 10.29 L 0.00 10.29 L 0.00 7.71 L 7.71 7.71 L 7.71 0.00 L 10.29 0.00 L 10.29 7.71 L 18.00 7.71 L 18.00 10.29 Z"
+    },
+    {
+      "ref": 11,
+      "name": "Emoji Icon",
+      "width": 18.0,
+      "height": 18.0,
+      "svg_path": "M 9.00 0.00 C 4.03 0.00, 0.00 4.03, 0.00 9.00 C 0.00 13.97, 4.03 18.00, 9.00 18.00 C 13.97 18.00, 18.00 13.97, 18.00 9.00 C 18.00 4.03, 13.97 0.00, 9.00 0.00 Z M 9.00 16.20 C 5.03 16.20, 1.80 12.97, 1.80 9.00 C 1.80 5.03, 5.03 1.80, 9.00 1.80 C 12.97 1.80, 16.20 5.03, 16.20 9.00 C 16.20 12.97, 12.97 16.20, 9.00 16.20 Z M 12.15 8.10 C 12.90 8.10, 13.50 7.50, 13.50 6.75 C 13.50 6.00, 12.90 5.40, 12.15 5.40 C 11.40 5.40, 10.80 6.00, 10.80 6.75 C 10.80 7.50, 11.40 8.10, 12.15 8.10 Z M 5.85 8.10 C 6.60 8.10, 7.20 7.50, 7.20 6.75 C 7.20 6.00, 6.60 5.40, 5.85 5.40 C 5.10 5.40, 4.50 6.00, 4.50 6.75 C 4.50 7.50, 5.10 8.10, 5.85 8.10 Z M 9.00 13.95 C 11.10 13.95, 12.88 12.64, 13.60 10.80 L 4.40 10.80 C 5.12 12.64, 6.90 13.95, 9.00 13.95 Z"
+    },
+    {
+      "ref": 12,
+      "name": "Mic Icon",
+      "width": 14.0,
+      "height": 18.0,
+      "svg_path": "M 7.00 11.37 C 8.66 11.37, 10.00 10.10, 10.00 8.53 L 10.00 2.84 C 10.00 1.27, 8.66 0.00, 7.00 0.00 C 5.34 0.00, 4.00 1.27, 4.00 2.84 L 4.00 8.53 C 4.00 10.10, 5.34 11.37, 7.00 11.37 Z M 12.30 8.53 C 12.30 11.37, 9.76 13.36, 7.00 13.36 C 4.24 13.36, 1.70 11.37, 1.70 8.53 L 0.00 8.53 C 0.00 11.76, 2.72 14.43, 6.00 14.89 L 6.00 18.00 L 8.00 18.00 L 8.00 14.89 C 11.28 14.43, 14.00 11.76, 14.00 8.53 L 12.30 8.53 Z"
+    },
+    {
+      "ref": 13,
+      "name": "Close Icon",
+      "width": 14.0,
+      "height": 14.0,
+      "svg_path": "M 14.00 1.41 L 12.59 0.00 L 7.00 5.59 L 1.41 0.00 L 0.00 1.41 L 5.59 7.00 L 0.00 12.59 L 1.41 14.00 L 7.00 8.41 L 12.59 14.00 L 14.00 12.59 L 8.41 7.00 L 14.00 1.41 Z"
+    },
+    {
+      "ref": 14,
+      "name": "Search Icon",
+      "width": 18.0,
+      "height": 18.0,
+      "svg_path": "M 12.86 11.32 L 12.05 11.32 L 11.76 11.04 C 12.77 9.87, 13.38 8.35, 13.38 6.69 C 13.38 2.99, 10.38 0.00, 6.69 0.00 C 2.99 0.00, 0.00 2.99, 0.00 6.69 C 0.00 10.38, 2.99 13.38, 6.69 13.38 C 8.35 13.38, 9.87 12.77, 11.04 11.76 L 11.32 12.05 L 11.32 12.86 L 16.47 18.00 L 18.00 16.47 L 12.86 11.32 Z M 6.69 11.32 C 4.13 11.32, 2.06 9.25, 2.06 6.69 C 2.06 4.13, 4.13 2.06, 6.69 2.06 C 9.25 2.06, 11.32 4.13, 11.32 6.69 C 11.32 9.25, 9.25 11.32, 6.69 11.32 Z"
+    },
+    {
+      "ref": 15,
+      "name": "Search Icon",
+      "width": 15.0,
+      "height": 15.0,
+      "svg_path": "M 10.72 9.43 L 10.04 9.43 L 9.80 9.20 C 10.64 8.22, 11.15 6.96, 11.15 5.57 C 11.15 2.50, 8.65 0.00, 5.57 0.00 C 2.50 0.00, 0.00 2.50, 0.00 5.57 C 0.00 8.65, 2.50 11.15, 5.57 11.15 C 6.96 11.15, 8.22 10.64, 9.20 9.80 L 9.43 10.04 L 9.43 10.72 L 13.72 15.00 L 15.00 13.72 L 10.72 9.43 Z M 5.57 9.43 C 3.44 9.43, 1.72 7.71, 1.72 5.57 C 1.72 3.44, 3.44 1.72, 5.57 1.72 C 7.71 1.72, 9.43 3.44, 9.43 5.57 C 9.43 7.71, 7.71 9.43, 5.57 9.43 Z"
+    }
+  ],
+  "screens": [
+    {
+      "id": 899,
+      "slug": "01_login",
+      "name": "WhatsApp Web — Login",
+      "x": 0,
+      "y": 0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#FCF5EB",
+      "golden_png": "docs/golden/01_login.png"
+    },
+    {
+      "id": 1228,
+      "slug": "02_chat_filter_grup",
+      "name": "WhatsApp Web — Chat (Filter Grup)",
+      "x": 1520.0,
+      "y": 0.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/02_chat_filter_grup.png"
+    },
+    {
+      "id": 963,
+      "slug": "03_chat_grup_demo",
+      "name": "WhatsApp Web — Chat (Grup Demo Komunitas)",
+      "x": 3040.0,
+      "y": 0.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/03_chat_grup_demo.png"
+    },
+    {
+      "id": 634,
+      "slug": "04_info_grup",
+      "name": "WhatsApp Web — Info Grup (Grup Demo Komunitas)",
+      "x": 4560.0,
+      "y": 0.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/04_info_grup.png"
+    },
+    {
+      "id": 1493,
+      "slug": "05_loading_sinkronisasi",
+      "name": "WhatsApp Web — Loading (Sinkronisasi)",
+      "x": 6080.0,
+      "y": 0.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/05_loading_sinkronisasi.png"
+    },
+    {
+      "id": 1504,
+      "slug": "06_komunitas",
+      "name": "WhatsApp Web — Komunitas (Grup Demo Komunitas)",
+      "x": 7600.0,
+      "y": 0.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/06_komunitas.png"
+    },
+    {
+      "id": 1843,
+      "slug": "07_diarsipkan",
+      "name": "WhatsApp Web — Diarsipkan (KELAS DEMO 12)",
+      "x": 0.0,
+      "y": 1020.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/07_diarsipkan.png"
+    },
+    {
+      "id": 1845,
+      "slug": "08_status_daftar",
+      "name": "WhatsApp Web — Status (Daftar Status)",
+      "x": 1520.0,
+      "y": 1020.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/08_status_daftar.png"
+    },
+    {
+      "id": 1846,
+      "slug": "09_status_viewer",
+      "name": "WhatsApp Web — Status Viewer (malik マリク)",
+      "x": 3040.0,
+      "y": 1020.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#0B0C0C",
+      "golden_png": "docs/golden/09_status_viewer.png"
+    },
+    {
+      "id": 1847,
+      "slug": "10_cari_pesan",
+      "name": "WhatsApp Web — Cari Pesan (Grup Demo Komunitas)",
+      "x": 4560.0,
+      "y": 1020.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/10_cari_pesan.png"
+    },
+    {
+      "id": 2112,
+      "slug": "11_cari_pesan_kalender",
+      "name": "WhatsApp Web — Cari Pesan (Kalender Desember 2026)",
+      "x": 6080.0,
+      "y": 1020.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/11_cari_pesan_kalender.png"
+    },
+    {
+      "id": 2377,
+      "slug": "12_menu_opsi_chat",
+      "name": "WhatsApp Web — Menu Opsi Chat (Grup Demo Komunitas)",
+      "x": 7600.0,
+      "y": 1020.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/12_menu_opsi_chat.png"
+    },
+    {
+      "id": 2642,
+      "slug": "13_filter_daftar_label",
+      "name": "WhatsApp Web — Filter Daftar & Label (Grup Demo Komunitas)",
+      "x": 9120.0,
+      "y": 1020.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/13_filter_daftar_label.png"
+    },
+    {
+      "id": 3275,
+      "slug": "14_media_hub_media",
+      "name": "WhatsApp Web — Media Hub (Media)",
+      "x": 0.0,
+      "y": 2040.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/14_media_hub_media.png"
+    },
+    {
+      "id": 3482,
+      "slug": "15_media_hub_dokumen",
+      "name": "WhatsApp Web — Media Hub (Dokumen)",
+      "x": 1520.0,
+      "y": 2040.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/15_media_hub_dokumen.png"
+    },
+    {
+      "id": 3689,
+      "slug": "16_media_hub_tautan",
+      "name": "WhatsApp Web — Media Hub (Tautan)",
+      "x": 3040.0,
+      "y": 2040.0,
+      "width": 1440.0,
+      "height": 900.0,
+      "background": "#161717",
+      "golden_png": "docs/golden/16_media_hub_tautan.png"
+    }
+  ]
+}

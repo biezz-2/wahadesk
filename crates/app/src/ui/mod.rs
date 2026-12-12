@@ -1,9 +1,13 @@
+pub mod chat_list;
+pub mod conversation;
+pub mod helpers;
 pub mod login_loading;
 pub mod media_hub;
 pub mod media_viewer;
 pub mod nav_rail;
 pub mod overlays;
 pub mod right_drawer;
+pub mod settings_view;
 pub mod status_view;
 
 use eframe::egui;

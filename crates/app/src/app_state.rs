@@ -1,0 +1,1430 @@
+use chrono::{Local, TimeZone};
+use eframe::egui;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use crate::demo::{build_demo_snapshot, DemoConfig, DemoScreenPreset, DemoStore, DEMO_QR_RAW};
+use crate::theme::{self, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_SURFACE, BORDER_SUBTLE, SIDEBAR_W};
+use crate::ui::helpers::build_qr_texture;
+use crate::ui::{
+    CalendarPickerState, ChatFilter, MediaHubTab, NavTab, RightDrawerMode, SettingsSection,
+    StatusItem,
+};
+use crate::voice::VoiceRecorder;
+use crate::worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
+use wahadesk_core::{
+    Account, Chat, ConnectionKind, ConnectionTestResult, Message, MessageDirection, SecurityEvent,
+    WahaInstance,
+};
+use wahadesk_storage::DEFAULT_RETENTION_DAYS;
+use wahadesk_waha_client::{SendOutcome, WsAuthMode};
+
+pub(crate) enum AppRuntime {
+    Live(WorkerHandle),
+    Demo(DemoStore),
+}
+
+pub(crate) struct WahaDeskApp {
+    pub(crate) runtime: AppRuntime,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) nav_tab: NavTab,
+    pub(crate) settings_section: SettingsSection,
+    pub(crate) settings_search: String,
+
+    pub(crate) instances: Vec<WahaInstance>,
+    pub(crate) accounts: Vec<Account>,
+    pub(crate) ws_states: HashMap<String, WsConnectionState>,
+    pub(crate) ws_auth_mode: WsAuthMode,
+    pub(crate) selected_account_id: Option<String>,
+    pub(crate) chats: Vec<Chat>,
+    pub(crate) selected_chat_id: Option<String>,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) scroll_to_bottom_frames: u8,
+    pub(crate) reply_target: Option<(String, String, String)>,
+
+    // Media textures & synced stickers in memory
+    pub(crate) media_textures: HashMap<String, egui::TextureHandle>,
+    pub(crate) media_requested: HashSet<String>,
+    pub(crate) avatar_textures: HashMap<String, egui::TextureHandle>,
+    pub(crate) avatar_requested: HashSet<String>,
+    pub(crate) stickers: Vec<(String, egui::TextureHandle)>,
+    pub(crate) show_sticker_drawer: bool,
+    pub(crate) auto_download_media: bool,
+    pub(crate) stay_logged_in: bool,
+    pub(crate) hide_notif_preview: bool,
+
+    // Voice recorder
+    pub(crate) voice_recorder: VoiceRecorder,
+
+    // Filters & search
+    pub(crate) chat_filter: ChatFilter,
+    pub(crate) show_new_chat: bool,
+    pub(crate) new_chat_phone: String,
+    pub(crate) search_query: String,
+    pub(crate) search_results: Vec<Message>,
+    pub(crate) composer_text: String,
+    pub(crate) sending_in_flight: bool,
+    pub(crate) ambiguous_send_warning: bool,
+
+    // Multi-account add form
+    pub(crate) new_account_name: String,
+
+    // In-memory visual QR code
+    pub(crate) qr_session: Option<String>,
+    pub(crate) qr_texture: Option<egui::TextureHandle>,
+
+    // Remote WAHA form inside Settings
+    pub(crate) form_name: String,
+    pub(crate) form_url: String,
+    pub(crate) form_kind: ConnectionKind,
+    pub(crate) form_api_key: String,
+    pub(crate) form_ca_path: String,
+    pub(crate) last_test_result: Option<ConnectionTestResult>,
+
+    // Settings & diagnostics
+    pub(crate) retention_days: i64,
+    pub(crate) media_dir_input: String,
+    pub(crate) security_events: Vec<SecurityEvent>,
+    pub(crate) confirm_wipe_all: bool,
+    pub(crate) banner_info: Option<String>,
+    pub(crate) banner_error: Option<String>,
+
+    // FigCraft 16-screen UI state
+    pub(crate) bootstrapping: bool,
+    pub(crate) explicit_qr_mode: bool,
+    pub(crate) right_drawer: RightDrawerMode,
+    pub(crate) drawer_search_query: String,
+    pub(crate) calendar: CalendarPickerState,
+    pub(crate) chat_options_open: bool,
+    pub(crate) chat_options_anchor: egui::Pos2,
+    pub(crate) label_filter_open: bool,
+    pub(crate) label_filter_anchor: egui::Pos2,
+    pub(crate) selected_label: Option<String>,
+    pub(crate) favorite_chats: HashSet<String>,
+    pub(crate) muted_chats: HashSet<String>,
+    pub(crate) chat_labels: HashMap<String, HashSet<String>>,
+    pub(crate) statuses: Vec<StatusItem>,
+    pub(crate) active_status_idx: Option<usize>,
+    pub(crate) status_reply_draft: String,
+    pub(crate) media_hub_open: bool,
+    pub(crate) media_hub_tab: MediaHubTab,
+    pub(crate) media_viewer: crate::ui::media_viewer::InAppMediaViewer,
+}
+
+impl WahaDeskApp {
+    pub(crate) fn new(ctx: egui::Context, db_path: PathBuf) -> Self {
+        let data_dir = db_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let worker = spawn_worker(ctx, db_path);
+        let _ = worker.cmd_tx.send(AppCommand::Bootstrap);
+
+        Self {
+            runtime: AppRuntime::Live(worker),
+            data_dir,
+            nav_tab: NavTab::Chats,
+            settings_section: SettingsSection::AccountsAndDevices,
+            settings_search: String::new(),
+            instances: Vec::new(),
+            accounts: Vec::new(),
+            ws_states: HashMap::new(),
+            ws_auth_mode: WsAuthMode::Header,
+            selected_account_id: None,
+            chats: Vec::new(),
+            selected_chat_id: None,
+            messages: Vec::new(),
+            scroll_to_bottom_frames: 0,
+            reply_target: None,
+            media_textures: HashMap::new(),
+            media_requested: HashSet::new(),
+            avatar_textures: HashMap::new(),
+            avatar_requested: HashSet::new(),
+            stickers: Vec::new(),
+            show_sticker_drawer: false,
+            auto_download_media: true,
+            stay_logged_in: true,
+            hide_notif_preview: false,
+            voice_recorder: VoiceRecorder::default(),
+            chat_filter: ChatFilter::All,
+            show_new_chat: false,
+            new_chat_phone: String::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            composer_text: String::new(),
+            sending_in_flight: false,
+            ambiguous_send_warning: false,
+            new_account_name: "akun-2".into(),
+            qr_session: None,
+            qr_texture: None,
+            form_name: "WAHA Remote".into(),
+            form_url: "https://waha.example.com".into(),
+            form_kind: ConnectionKind::Remote,
+            form_api_key: String::new(),
+            form_ca_path: String::new(),
+            last_test_result: None,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            media_dir_input: String::new(),
+            security_events: Vec::new(),
+            confirm_wipe_all: false,
+            banner_info: None,
+            banner_error: None,
+            bootstrapping: true,
+            explicit_qr_mode: false,
+            right_drawer: RightDrawerMode::None,
+            drawer_search_query: String::new(),
+            calendar: CalendarPickerState::default(),
+            chat_options_open: false,
+            chat_options_anchor: egui::pos2(0.0, 0.0),
+            label_filter_open: false,
+            label_filter_anchor: egui::pos2(0.0, 0.0),
+            selected_label: None,
+            favorite_chats: HashSet::new(),
+            muted_chats: HashSet::new(),
+            chat_labels: HashMap::new(),
+            statuses: Vec::new(),
+            active_status_idx: None,
+            status_reply_draft: String::new(),
+            media_hub_open: false,
+            media_hub_tab: MediaHubTab::Media,
+            media_viewer: crate::ui::media_viewer::InAppMediaViewer::default(),
+        }
+    }
+
+    pub(crate) fn new_demo(ctx: egui::Context, config: DemoConfig) -> Self {
+        let snap = build_demo_snapshot();
+        let preset = DemoScreenPreset::for_screen(config.screen);
+
+        let mut ws_states = HashMap::new();
+        for inst in &snap.instances {
+            ws_states.insert(inst.id.clone(), WsConnectionState::Connected);
+        }
+
+        let (qr_session, qr_texture) = if preset.explicit_qr_mode {
+            (
+                Some("default".to_string()),
+                build_qr_texture(&ctx, DEMO_QR_RAW),
+            )
+        } else {
+            (None, None)
+        };
+
+        Self {
+            runtime: AppRuntime::Demo(snap.store),
+            data_dir: PathBuf::from("."),
+            nav_tab: preset.nav_tab,
+            settings_section: SettingsSection::AccountsAndDevices,
+            settings_search: String::new(),
+            instances: snap.instances,
+            accounts: snap.accounts,
+            ws_states,
+            ws_auth_mode: WsAuthMode::Header,
+            selected_account_id: Some(snap.selected_account_id),
+            chats: snap.chats,
+            selected_chat_id: Some(snap.selected_chat_id),
+            messages: snap.messages,
+            scroll_to_bottom_frames: 2,
+            reply_target: None,
+            media_textures: HashMap::new(),
+            media_requested: HashSet::new(),
+            avatar_textures: HashMap::new(),
+            avatar_requested: HashSet::new(),
+            stickers: Vec::new(),
+            show_sticker_drawer: false,
+            auto_download_media: true,
+            stay_logged_in: true,
+            hide_notif_preview: false,
+            voice_recorder: VoiceRecorder::default(),
+            chat_filter: preset.chat_filter,
+            show_new_chat: false,
+            new_chat_phone: String::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            composer_text: String::new(),
+            sending_in_flight: false,
+            ambiguous_send_warning: false,
+            new_account_name: "akun-2".into(),
+            qr_session,
+            qr_texture,
+            form_name: "WAHA Remote".into(),
+            form_url: "https://waha.example.com".into(),
+            form_kind: ConnectionKind::Remote,
+            form_api_key: String::new(),
+            form_ca_path: String::new(),
+            last_test_result: None,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            media_dir_input: "(mode demo)".to_string(),
+            security_events: snap.security_events,
+            confirm_wipe_all: false,
+            banner_info: None,
+            banner_error: None,
+            bootstrapping: preset.bootstrapping,
+            explicit_qr_mode: preset.explicit_qr_mode,
+            right_drawer: preset.right_drawer,
+            drawer_search_query: String::new(),
+            calendar: preset.calendar,
+            chat_options_open: preset.chat_options_open,
+            chat_options_anchor: preset.chat_options_anchor,
+            label_filter_open: preset.label_filter_open,
+            label_filter_anchor: preset.label_filter_anchor,
+            selected_label: None,
+            favorite_chats: snap.favorite_chats,
+            muted_chats: snap.muted_chats,
+            chat_labels: snap.chat_labels,
+            statuses: snap.statuses,
+            active_status_idx: preset.active_status_idx,
+            status_reply_draft: String::new(),
+            media_hub_open: preset.media_hub_open,
+            media_hub_tab: preset.media_hub_tab,
+            media_viewer: crate::ui::media_viewer::InAppMediaViewer::default(),
+        }
+    }
+
+    pub(crate) fn send_cmd(&mut self, cmd: AppCommand) {
+        match &mut self.runtime {
+            AppRuntime::Live(worker) => {
+                let _ = worker.cmd_tx.send(cmd);
+            }
+            AppRuntime::Demo(store) => match cmd {
+                AppCommand::SelectChat { chat_id, .. } => {
+                    self.selected_chat_id = Some(chat_id.clone());
+                    self.messages = store.messages_for(&chat_id);
+                    self.scroll_to_bottom_frames = 2;
+                }
+                AppCommand::SendMessage {
+                    account_id,
+                    chat_id,
+                    text,
+                    reply_to,
+                } => {
+                    let msg = store.append_outbound(&account_id, &chat_id, &text, reply_to);
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        chat.last_message_ts = Some(msg.timestamp);
+                        chat.last_message_preview = Some(msg.body.clone());
+                    }
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        self.messages.push(msg);
+                        self.scroll_to_bottom_frames = 2;
+                    }
+                    self.composer_text.clear();
+                    self.sending_in_flight = false;
+                    self.ambiguous_send_warning = false;
+                }
+                AppCommand::ReactMessage {
+                    chat_id,
+                    message_id,
+                    emoji,
+                    ..
+                } => {
+                    store.react_message(&chat_id, &message_id, &emoji);
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        if let Some(m) = self
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.message_id == message_id)
+                        {
+                            m.reaction = Some(emoji);
+                        }
+                    }
+                }
+                AppCommand::SearchLocal { query, .. } => {
+                    self.search_results = store.search_messages(&query);
+                }
+                AppCommand::StartNewChat {
+                    account_id,
+                    phone_or_jid,
+                } => {
+                    let trimmed = phone_or_jid.trim();
+                    let cid = if trimmed.contains('@') {
+                        trimmed.to_string()
+                    } else {
+                        let digits: String =
+                            trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+                        format!("{digits}@s.whatsapp.net")
+                    };
+                    if !self.chats.iter().any(|c| c.chat_id == cid) {
+                        self.chats.insert(
+                            0,
+                            Chat {
+                                account_id,
+                                chat_id: cid.clone(),
+                                name: trimmed.to_string(),
+                                unread_count: 0,
+                                last_message_ts: Some(Local::now().timestamp()),
+                                last_message_preview: Some("Obrolan demo baru".to_string()),
+                                picture_ref: None,
+                                is_archived: false,
+                                is_pinned: false,
+                                is_channel: false,
+                            },
+                        );
+                    }
+                    self.selected_chat_id = Some(cid.clone());
+                    self.messages = store.messages_for(&cid);
+                }
+                AppCommand::FetchQr { session_name, .. } => {
+                    self.qr_session = Some(session_name);
+                    self.banner_info = Some("Kode QR sintetis dimuat (mode demo).".into());
+                }
+                AppCommand::FetchAvatar { .. }
+                | AppCommand::FetchMedia { .. }
+                | AppCommand::LoadStatuses { .. }
+                | AppCommand::LoadSecurityEvents
+                | AppCommand::LoadStickers { .. }
+                | AppCommand::SelectAccount { .. } => {}
+                _ => {
+                    self.banner_info = Some("Aksi dinonaktifkan di mode demo (offline).".into());
+                }
+            },
+        }
+    }
+
+    pub(crate) fn drain_events(&mut self, ctx: &egui::Context) {
+        let events: Vec<AppEvent> = match &mut self.runtime {
+            AppRuntime::Live(worker) => {
+                let mut batch = Vec::new();
+                while let Ok(ev) = worker.evt_rx.try_recv() {
+                    batch.push(ev);
+                }
+                batch
+            }
+            AppRuntime::Demo(_) => return,
+        };
+
+        for ev in events {
+            match ev {
+                AppEvent::LoadedState {
+                    instances,
+                    accounts,
+                    retention_days,
+                    media_dir,
+                    auto_select_account,
+                } => {
+                    self.bootstrapping = false;
+                    self.instances = instances;
+                    self.accounts = accounts;
+                    self.retention_days = retention_days;
+                    if self.media_dir_input.is_empty() {
+                        self.media_dir_input = media_dir;
+                    }
+                    if self.selected_account_id.is_none() || auto_select_account.is_some() {
+                        if let Some(acc) = auto_select_account {
+                            self.selected_account_id = Some(acc);
+                        }
+                    }
+                }
+                AppEvent::ConnectionTested(res) => {
+                    self.last_test_result = Some(res);
+                }
+                AppEvent::InstanceSaved(inst) => {
+                    self.form_api_key.clear();
+                    self.banner_error = None;
+                    self.banner_info = Some(format!(
+                        "Instance '{}' tersimpan. API key disimpan aman di OS Keyring.",
+                        inst.name
+                    ));
+                    self.send_cmd(AppCommand::RefreshSessions {
+                        instance_id: inst.id.clone(),
+                        include_stopped: true,
+                    });
+                    self.send_cmd(AppCommand::ConnectWebSocket {
+                        instance_id: inst.id,
+                        auth_mode: self.ws_auth_mode,
+                    });
+                }
+                AppEvent::SessionsRefreshed { accounts, .. } => {
+                    self.accounts = accounts;
+                    self.banner_error = None;
+                }
+                AppEvent::QrLoaded {
+                    session_name,
+                    qr_raw,
+                } => {
+                    let has_working = self.accounts.iter().any(|a| a.status == "WORKING");
+                    let target_is_working = self
+                        .accounts
+                        .iter()
+                        .any(|a| a.session_name == session_name && a.status == "WORKING");
+                    if !target_is_working && (!has_working || self.explicit_qr_mode) {
+                        self.qr_session = Some(session_name);
+                        self.qr_texture = build_qr_texture(ctx, &qr_raw);
+                        if self.explicit_qr_mode {
+                            self.nav_tab = NavTab::Chats;
+                        }
+                    }
+                }
+                AppEvent::QrCleared => {
+                    self.explicit_qr_mode = false;
+                    self.qr_session = None;
+                    self.qr_texture = None;
+                }
+                AppEvent::StatusesLoaded(list) => {
+                    let viewed_ids: HashSet<String> = self
+                        .statuses
+                        .iter()
+                        .filter(|st| st.viewed)
+                        .map(|st| st.id.clone())
+                        .collect();
+                    let today = Local::now().date_naive();
+                    let palette = [
+                        egui::Color32::from_rgb(0x2A, 0x39, 0x42),
+                        egui::Color32::from_rgb(0x3B, 0x4A, 0x54),
+                        egui::Color32::from_rgb(0x24, 0x4A, 0x3E),
+                        egui::Color32::from_rgb(0x4B, 0x3B, 0x5C),
+                        egui::Color32::from_rgb(0x33, 0x41, 0x55),
+                        egui::Color32::from_rgb(0x4D, 0x3D, 0x2A),
+                    ];
+                    let acc_id_opt = self.selected_account_id.clone();
+                    let mut cmds: Vec<AppCommand> = Vec::new();
+                    self.statuses = list
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, rs)| {
+                            if let Some(ref acc_id) = acc_id_opt {
+                                if !rs.sender_jid.is_empty()
+                                    && !self.avatar_textures.contains_key(&rs.sender_jid)
+                                    && self.avatar_requested.insert(rs.sender_jid.clone())
+                                {
+                                    cmds.push(AppCommand::FetchAvatar {
+                                        account_id: acc_id.clone(),
+                                        chat_id: rs.sender_jid.clone(),
+                                    });
+                                }
+                                if matches!(rs.msg_type.as_str(), "image" | "video" | "gif")
+                                    && !self.media_textures.contains_key(&rs.id)
+                                    && self.media_requested.insert(rs.id.clone())
+                                {
+                                    cmds.push(AppCommand::FetchMedia {
+                                        account_id: acc_id.clone(),
+                                        message_id: rs.id.clone(),
+                                        open_after: false,
+                                        thumb_only: true,
+                                    });
+                                }
+                            }
+                            let ts_label = Local
+                                .timestamp_opt(rs.timestamp, 0)
+                                .single()
+                                .map(|dt| {
+                                    if dt.date_naive() == today {
+                                        format!("Hari ini pukul {}", dt.format("%H.%M"))
+                                    } else {
+                                        format!("{}", dt.format("%d/%m/%Y %H.%M"))
+                                    }
+                                })
+                                .unwrap_or_else(|| "Baru saja".to_string());
+                            let name = if rs.sender_name.is_empty() {
+                                rs.sender_jid
+                                    .split('@')
+                                    .next()
+                                    .unwrap_or("Kontak")
+                                    .to_string()
+                            } else {
+                                rs.sender_name
+                            };
+                            StatusItem {
+                                viewed: viewed_ids.contains(&rs.id),
+                                id: rs.id,
+                                sender_jid: rs.sender_jid,
+                                name,
+                                timestamp_label: ts_label,
+                                caption: rs.body,
+                                msg_type: rs.msg_type,
+                                media_path: if rs.media_path.is_empty() {
+                                    None
+                                } else {
+                                    Some(rs.media_path)
+                                },
+                                accent: palette[i % palette.len()],
+                            }
+                        })
+                        .collect();
+                    for cmd in cmds {
+                        self.send_cmd(cmd);
+                    }
+                }
+                AppEvent::ChatsLoaded {
+                    account_id, chats, ..
+                } => {
+                    if self.selected_account_id.is_none()
+                        || self.selected_account_id.as_deref() == Some(account_id.as_str())
+                    {
+                        self.selected_account_id = Some(account_id);
+                        self.chats = chats;
+                    }
+                }
+                AppEvent::MessagesLoaded {
+                    account_id,
+                    chat_id,
+                    messages,
+                    ..
+                } => {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                        self.selected_chat_id = Some(chat_id);
+                        self.messages = messages;
+                        self.scroll_to_bottom_frames = 4;
+                        if self.auto_download_media {
+                            self.request_missing_media(&account_id);
+                        }
+                    }
+                }
+                AppEvent::IncomingMessage {
+                    account_id,
+                    chat_id,
+                    message,
+                } => {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                        if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                            chat.last_message_ts = Some(message.timestamp);
+                            chat.last_message_preview = Some(message.body.clone());
+                            if self.selected_chat_id.as_deref() != Some(chat_id.as_str())
+                                && message.direction == MessageDirection::Inbound
+                            {
+                                chat.unread_count += 1;
+                            }
+                        } else {
+                            self.chats.insert(
+                                0,
+                                Chat {
+                                    account_id: account_id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    name: chat_id.clone(),
+                                    unread_count: 1,
+                                    last_message_ts: Some(message.timestamp),
+                                    last_message_preview: Some(message.body.clone()),
+                                    picture_ref: None,
+                                    is_archived: false,
+                                    is_pinned: false,
+                                    is_channel: chat_id.ends_with("@newsletter"),
+                                },
+                            );
+                        }
+                        self.chats.sort_by(|a, b| {
+                            b.last_message_ts
+                                .unwrap_or(0)
+                                .cmp(&a.last_message_ts.unwrap_or(0))
+                        });
+
+                        if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                            let is_media =
+                                message.msg_type == "image" || message.msg_type == "sticker";
+                            let mid = message.message_id.clone();
+                            if let Some(existing) = self
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.message_id == message.message_id)
+                            {
+                                *existing = message;
+                            } else {
+                                self.messages.push(message);
+                                self.scroll_to_bottom_frames = 4;
+                            }
+                            if is_media
+                                && self.auto_download_media
+                                && self.media_requested.insert(mid.clone())
+                            {
+                                self.send_cmd(AppCommand::FetchMedia {
+                                    account_id,
+                                    message_id: mid,
+                                    open_after: false,
+                                    thumb_only: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                AppEvent::MediaImageLoaded {
+                    message_id, image, ..
+                } => {
+                    let tex = ctx.load_texture(
+                        format!("media_{message_id}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.media_textures.insert(message_id, tex);
+                }
+                AppEvent::MediaFileReady {
+                    message_id,
+                    local_path,
+                } => {
+                    let mut caption = String::new();
+                    let mut title = String::from("Media");
+                    let mut is_video_hint = false;
+                    if let Some(m) = self
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message_id == message_id)
+                    {
+                        m.media_ref = Some(local_path.clone());
+                        caption = m.body.clone();
+                        title = m
+                            .sender_name
+                            .clone()
+                            .unwrap_or_else(|| "Media Obrolan".into());
+                        is_video_hint = matches!(m.msg_type.as_str(), "video" | "gif");
+                    } else if let Some(st) = self.statuses.iter().find(|s| s.id == message_id) {
+                        caption = st.caption.clone();
+                        title = format!("Status • {}", st.name);
+                        is_video_hint = matches!(st.msg_type.as_str(), "video" | "gif");
+                    }
+                    let path_buf = PathBuf::from(&local_path);
+                    let ext = path_buf
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if is_video_hint
+                        || matches!(
+                            ext.as_str(),
+                            "jpg"
+                                | "jpeg"
+                                | "png"
+                                | "webp"
+                                | "bmp"
+                                | "mp4"
+                                | "webm"
+                                | "mov"
+                                | "mkv"
+                                | "avi"
+                                | "gif"
+                        )
+                    {
+                        self.media_viewer
+                            .open_media(ctx, path_buf, title, caption, is_video_hint);
+                    } else {
+                        let _ = open::that(&local_path);
+                    }
+                }
+                AppEvent::AvatarLoaded { chat_id, image } => {
+                    let tex = ctx.load_texture(
+                        format!("avatar_{chat_id}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.avatar_textures.insert(chat_id, tex);
+                }
+                AppEvent::StickersLoaded(items) => {
+                    self.stickers = items
+                        .into_iter()
+                        .map(|(hash, img)| {
+                            let tex = ctx.load_texture(
+                                format!("stk_{hash}"),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            (hash, tex)
+                        })
+                        .collect();
+                }
+                AppEvent::SessionStatusUpdated { account_id, status } => {
+                    if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                        acc.status = status;
+                    }
+                }
+                AppEvent::WsStatusChanged { instance_id, state } => {
+                    self.ws_states.insert(instance_id, state);
+                }
+                AppEvent::SendResult { outcome, .. } => {
+                    self.sending_in_flight = false;
+                    match outcome {
+                        Ok(SendOutcome::Sent { .. }) => {
+                            self.composer_text.clear();
+                            self.ambiguous_send_warning = false;
+                            self.banner_error = None;
+                        }
+                        Ok(SendOutcome::AmbiguousTimeout) => {
+                            self.ambiguous_send_warning = true;
+                        }
+                        Ok(SendOutcome::ReadOnly403) => {
+                            if let Some(acc) = self.current_account_mut() {
+                                acc.read_only = true;
+                            }
+                            self.banner_info = Some(
+                                "Mode baca-saja (403): API key tidak memiliki scope 'send' (FR-022)."
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            self.banner_error = Some(e);
+                        }
+                    }
+                }
+                AppEvent::SearchResults(res) => {
+                    self.search_results = res;
+                }
+                AppEvent::AccountWiped {
+                    account_id,
+                    guidance,
+                } => {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                        self.selected_account_id = None;
+                        self.selected_chat_id = None;
+                        self.chats.clear();
+                        self.messages.clear();
+                    }
+                    self.banner_info = Some(guidance);
+                }
+                AppEvent::InstanceWiped {
+                    instance_id,
+                    guidance,
+                } => {
+                    self.ws_states.remove(&instance_id);
+                    self.selected_account_id = None;
+                    self.selected_chat_id = None;
+                    self.chats.clear();
+                    self.messages.clear();
+                    self.banner_info = Some(guidance);
+                    self.confirm_wipe_all = false;
+                }
+                AppEvent::SecurityEventsLoaded(evs) => {
+                    self.security_events = evs;
+                }
+                AppEvent::StatusNotice(msg) => {
+                    self.banner_info = Some(msg);
+                }
+                AppEvent::Error(err) => {
+                    self.banner_error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn request_missing_media(&mut self, account_id: &str) {
+        let mut requested_this_batch = 0usize;
+        let mut cmds: Vec<AppCommand> = Vec::new();
+        for m in self.messages.iter().rev() {
+            if requested_this_batch >= 12 {
+                break;
+            }
+            let is_video_or_gif = m.msg_type == "video"
+                || m.msg_type == "gif"
+                || m.body.starts_with("[Video]")
+                || m.body.starts_with("[GIF]");
+            let is_image_or_sticker = m.msg_type == "image"
+                || m.msg_type == "sticker"
+                || m.body.starts_with("[Foto]")
+                || m.body.starts_with("[Gambar]")
+                || m.body.starts_with("[Stiker]");
+            if (is_image_or_sticker || is_video_or_gif)
+                && !self.media_textures.contains_key(&m.message_id)
+                && self.media_requested.insert(m.message_id.clone())
+            {
+                requested_this_batch += 1;
+                cmds.push(AppCommand::FetchMedia {
+                    account_id: account_id.to_string(),
+                    message_id: m.message_id.clone(),
+                    open_after: false,
+                    thumb_only: is_video_or_gif,
+                });
+            }
+        }
+        for cmd in cmds {
+            self.send_cmd(cmd);
+        }
+    }
+
+    pub(crate) fn current_account(&self) -> Option<&Account> {
+        let id = self.selected_account_id.as_deref()?;
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    pub(crate) fn current_account_mut(&mut self) -> Option<&mut Account> {
+        let id = self.selected_account_id.clone()?;
+        self.accounts.iter_mut().find(|a| a.id == id)
+    }
+
+    pub(crate) fn current_chat(&self) -> Option<&Chat> {
+        let id = self.selected_chat_id.as_deref()?;
+        self.chats.iter().find(|c| c.chat_id == id)
+    }
+
+    pub(crate) fn trigger_send(&mut self) {
+        if self.sending_in_flight || self.composer_text.trim().is_empty() {
+            return;
+        }
+        let Some(account_id) = self.selected_account_id.clone() else {
+            return;
+        };
+        let Some(chat_id) = self.selected_chat_id.clone() else {
+            return;
+        };
+        self.sending_in_flight = true;
+        self.ambiguous_send_warning = false;
+        let reply_to = self.reply_target.take();
+        let text = self.composer_text.trim().to_string();
+        self.send_cmd(AppCommand::SendMessage {
+            account_id,
+            chat_id,
+            text,
+            reply_to,
+        });
+    }
+
+    fn render_status_tab(&mut self, ctx: &egui::Context) {
+        let my_name = self
+            .current_account()
+            .and_then(|a| a.display_name.clone())
+            .unwrap_or_else(|| "Anda".to_string());
+
+        egui::SidePanel::left("figcraft_status_sidebar")
+            .resizable(false)
+            .exact_width(SIDEBAR_W)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SURFACE)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [rect.right_top(), rect.right_bottom()],
+                    egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+                match crate::ui::status_view::render_status_sidebar(
+                    ui,
+                    &self.statuses,
+                    &self.avatar_textures,
+                    &my_name,
+                ) {
+                    crate::ui::status_view::StatusSidebarAction::OpenStatus(idx) => {
+                        self.active_status_idx = Some(idx);
+                        let mut fetch_cmd = None;
+                        if let (Some(acc_id), Some(st)) =
+                            (self.selected_account_id.clone(), self.statuses.get(idx))
+                        {
+                            if matches!(st.msg_type.as_str(), "image" | "video" | "gif")
+                                && !self.media_textures.contains_key(&st.id)
+                            {
+                                fetch_cmd = Some(AppCommand::FetchMedia {
+                                    account_id: acc_id,
+                                    message_id: st.id.clone(),
+                                    open_after: false,
+                                    thumb_only: false,
+                                });
+                            }
+                        }
+                        if let Some(cmd) = fetch_cmd {
+                            self.send_cmd(cmd);
+                        }
+                    }
+                    crate::ui::status_view::StatusSidebarAction::Refresh => {
+                        if let Some(acc_id) = self.selected_account_id.clone() {
+                            self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
+                        }
+                    }
+                    crate::ui::status_view::StatusSidebarAction::None => {}
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SURFACE)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                crate::ui::status_view::render_status_empty_panel(ui);
+            });
+    }
+
+    fn render_chats_view(&mut self, ctx: &egui::Context) {
+        let today = Local::now().date_naive();
+        self.render_chat_list_sidebar(ctx, today);
+        self.render_conversation_panel(ctx, today);
+    }
+}
+
+impl eframe::App for WahaDeskApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
+    }
+}
+
+impl WahaDeskApp {
+    pub(crate) fn render_ui(&mut self, ctx: &egui::Context) {
+        self.drain_events(ctx);
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_sticker_drawer = false;
+            self.confirm_wipe_all = false;
+        }
+
+        // Screen 2: WhatsApp Web — Loading (Sinkronisasi) during initial bootstrap
+        if self.bootstrapping {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_SURFACE)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    crate::ui::login_loading::render_loading_screen(
+                        ui,
+                        "Menyinkronkan sesi, kontak, dan pesan lokal Anda...",
+                    );
+                });
+            return;
+        }
+
+        // Screen 1: WhatsApp Web — Login (Light Mode) ONLY when no account is connected OR user explicitly opened QR pairing
+        let has_connected = self.accounts.iter().any(|a| a.status == "WORKING");
+        let qr_active = (!has_connected || self.explicit_qr_mode)
+            && (self.qr_texture.is_some() || self.qr_session.is_some())
+            && self.nav_tab != NavTab::Settings;
+        if qr_active {
+            let sess_title = self
+                .qr_session
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            let mut login_action = crate::ui::login_loading::LoginAction::None;
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::LOGIN_BG)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    login_action = crate::ui::login_loading::render_login_screen(
+                        ui,
+                        &sess_title,
+                        self.qr_texture.as_ref(),
+                        &mut self.stay_logged_in,
+                        has_connected,
+                    );
+                });
+            match login_action {
+                crate::ui::login_loading::LoginAction::RefreshQr => {
+                    if let Some(acc) = self.current_account().cloned() {
+                        self.send_cmd(AppCommand::FetchQr {
+                            instance_id: acc.instance_id,
+                            session_name: acc.session_name,
+                        });
+                    }
+                }
+                crate::ui::login_loading::LoginAction::OpenRemoteSettings => {
+                    self.nav_tab = NavTab::Settings;
+                    self.settings_section = SettingsSection::AccountsAndDevices;
+                }
+                crate::ui::login_loading::LoginAction::CancelToChats => {
+                    self.explicit_qr_mode = false;
+                    self.qr_texture = None;
+                    self.qr_session = None;
+                }
+                crate::ui::login_loading::LoginAction::None => {}
+            }
+            return;
+        }
+
+        if let Some(err) = self.banner_error.clone() {
+            egui::TopBottomPanel::top("error_banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(75, 25, 25))
+                        .inner_margin(6.0),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 160, 160),
+                            format!("Galat: {err}"),
+                        );
+                        if ui.small_button("Tutup").clicked() {
+                            self.banner_error = None;
+                        }
+                    });
+                });
+        }
+
+        if let Some(info) = self.banner_info.clone() {
+            egui::TopBottomPanel::top("info_banner")
+                .frame(egui::Frame::new().fill(ACTIVE_PILL_BG).inner_margin(6.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(ACTIVE_PILL_TEXT, info);
+                        if ui.small_button("Tutup").clicked() {
+                            self.banner_info = None;
+                        }
+                    });
+                });
+        }
+
+        // Col 1: Left Navigation Rail (64px, #1D1F1F)
+        let total_unread: u32 = self
+            .chats
+            .iter()
+            .filter(|c| !c.is_archived && c.unread_count > 0)
+            .count() as u32;
+        let unviewed_statuses = self.statuses.iter().filter(|s| !s.viewed).count();
+        let channels_count = self
+            .chats
+            .iter()
+            .filter(|c| c.is_channel || c.chat_id.ends_with("@newsletter"))
+            .count();
+        let archived_count = self.chats.iter().filter(|c| c.is_archived).count();
+        let account_initial = self
+            .current_account()
+            .and_then(|a| a.display_name.as_deref().or(Some(a.session_name.as_str())))
+            .and_then(|s| s.chars().next())
+            .unwrap_or('A')
+            .to_uppercase()
+            .to_string();
+
+        match crate::ui::nav_rail::render_nav_rail(
+            ctx,
+            self.nav_tab,
+            total_unread,
+            unviewed_statuses,
+            channels_count,
+            archived_count,
+            &account_initial,
+        ) {
+            crate::ui::nav_rail::NavRailAction::SelectTab(tab) => {
+                self.nav_tab = tab;
+                if tab == NavTab::Settings {
+                    self.right_drawer = RightDrawerMode::None;
+                    self.send_cmd(AppCommand::LoadSecurityEvents);
+                } else if tab == NavTab::Status {
+                    self.right_drawer = RightDrawerMode::None;
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
+                    }
+                }
+            }
+            crate::ui::nav_rail::NavRailAction::OpenMediaHub => {
+                self.media_hub_open = true;
+            }
+            crate::ui::nav_rail::NavRailAction::None => {}
+        }
+
+        // Col 4: Right Drawer (412px, #161717) — Info Grup (Screen 5) or Cari Pesan + Kalender (Screens 10 & 11)
+        if !matches!(self.nav_tab, NavTab::Settings | NavTab::Status)
+            && self.right_drawer != RightDrawerMode::None
+        {
+            let active_chat = self.current_chat().cloned();
+            match crate::ui::right_drawer::render_right_drawer(
+                ctx,
+                self.right_drawer,
+                active_chat.as_ref(),
+                &self.messages,
+                &self.media_textures,
+                &self.avatar_textures,
+                &mut self.drawer_search_query,
+                &mut self.calendar,
+            ) {
+                crate::ui::right_drawer::RightDrawerAction::Close => {
+                    self.right_drawer = RightDrawerMode::None;
+                }
+                crate::ui::right_drawer::RightDrawerAction::OpenMediaHub(tab) => {
+                    self.media_hub_tab = tab;
+                    self.media_hub_open = true;
+                }
+                crate::ui::right_drawer::RightDrawerAction::None => {}
+            }
+        }
+
+        // Col 2 (412px) + Col 3 (964px / 552px)
+        match self.nav_tab {
+            NavTab::Settings => self.render_settings_view(ctx),
+            NavTab::Status => self.render_status_tab(ctx),
+            NavTab::Chats | NavTab::Channels | NavTab::Communities | NavTab::Archived => {
+                self.render_chats_view(ctx);
+            }
+        }
+
+        // Screen 12: Menu Opsi Chat Popover (248x436, #232626)
+        let is_group_chat = self
+            .selected_chat_id
+            .as_deref()
+            .map(|id| id.ends_with("@g.us") || id.ends_with("@newsletter"))
+            .unwrap_or(false);
+        let is_fav_chat = self
+            .selected_chat_id
+            .as_deref()
+            .map(|id| self.favorite_chats.contains(id))
+            .unwrap_or(false);
+        match crate::ui::overlays::render_chat_options_popover(
+            ctx,
+            &mut self.chat_options_open,
+            self.chat_options_anchor,
+            is_group_chat,
+            is_fav_chat,
+        ) {
+            crate::ui::overlays::ChatMenuAction::OpenGroupInfo => {
+                self.right_drawer = RightDrawerMode::GroupInfo;
+            }
+            crate::ui::overlays::ChatMenuAction::OpenSearch => {
+                self.right_drawer = RightDrawerMode::SearchMessages;
+            }
+            crate::ui::overlays::ChatMenuAction::OpenMediaHub => {
+                self.media_hub_tab = MediaHubTab::Media;
+                self.media_hub_open = true;
+            }
+            crate::ui::overlays::ChatMenuAction::ToggleFavorite => {
+                if let Some(cid) = self.selected_chat_id.clone() {
+                    if !self.favorite_chats.remove(&cid) {
+                        self.favorite_chats.insert(cid);
+                    }
+                }
+            }
+            crate::ui::overlays::ChatMenuAction::CloseChat => {
+                self.selected_chat_id = None;
+                self.right_drawer = RightDrawerMode::None;
+            }
+            crate::ui::overlays::ChatMenuAction::Notify(msg) => {
+                if msg.contains("disenyapkan") {
+                    if let Some(cid) = self.selected_chat_id.clone() {
+                        if self.muted_chats.remove(&cid) {
+                            self.banner_info = Some("Notifikasi obrolan diaktifkan kembali".into());
+                        } else {
+                            self.muted_chats.insert(cid);
+                            self.banner_info = Some("Notifikasi obrolan disenyapkan".into());
+                        }
+                    }
+                } else if msg.contains("label") {
+                    if let Some(cid) = self.selected_chat_id.clone() {
+                        let lbl = self
+                            .selected_label
+                            .clone()
+                            .unwrap_or_else(|| "Penting".to_string());
+                        self.chat_labels.entry(cid).or_default().insert(lbl.clone());
+                        self.banner_info = Some(format!("Obrolan ditambahkan ke daftar '{lbl}'"));
+                    }
+                } else if msg.contains("Privasi") {
+                    self.nav_tab = NavTab::Settings;
+                    self.settings_section = SettingsSection::Privacy;
+                } else {
+                    self.banner_info = Some(msg);
+                }
+            }
+            crate::ui::overlays::ChatMenuAction::None => {}
+        }
+
+        // Screen 13: Filter Daftar & Label Dropdown (224x324, #232626)
+        if let Some(notice) = crate::ui::overlays::render_label_filter_dropdown(
+            ctx,
+            &mut self.label_filter_open,
+            self.label_filter_anchor,
+            &mut self.selected_label,
+        ) {
+            self.banner_info = Some(notice);
+        }
+
+        // Screen 9: Status Viewer Fullscreen Overlay (#0B0C0C)
+        match crate::ui::status_view::render_status_viewer_overlay(
+            ctx,
+            &mut self.statuses,
+            &mut self.active_status_idx,
+            &self.media_textures,
+            &mut self.status_reply_draft,
+        ) {
+            crate::ui::status_view::StatusViewerAction::OpenMedia { status_id } => {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::FetchMedia {
+                        account_id: acc_id,
+                        message_id: status_id,
+                        open_after: true,
+                        thumb_only: false,
+                    });
+                }
+            }
+            crate::ui::status_view::StatusViewerAction::SendReply {
+                sender_jid,
+                sender_name,
+                text,
+            } => {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    if !sender_jid.is_empty() {
+                        self.send_cmd(AppCommand::SendMessage {
+                            account_id: acc_id,
+                            chat_id: sender_jid,
+                            text,
+                            reply_to: None,
+                        });
+                        self.banner_info = Some(format!("Balasan status dikirim ke {sender_name}"));
+                    }
+                }
+            }
+            crate::ui::status_view::StatusViewerAction::None => {}
+        }
+
+        // Screens 14, 15, 16: Media Hub Modal (1152x812, radius 18px, scrim rgba(11,12,12,0.72))
+        let hub_chat_title = self
+            .current_chat()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Semua Obrolan".to_string());
+        match crate::ui::media_hub::render_media_hub_modal(
+            ctx,
+            &mut self.media_hub_open,
+            &mut self.media_hub_tab,
+            &hub_chat_title,
+            &self.messages,
+            &self.media_textures,
+        ) {
+            crate::ui::media_hub::MediaHubAction::OpenLocalFile(path) => {
+                let pb = PathBuf::from(&path);
+                let ext = pb
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    ext.as_str(),
+                    "jpg"
+                        | "jpeg"
+                        | "png"
+                        | "webp"
+                        | "bmp"
+                        | "mp4"
+                        | "webm"
+                        | "mov"
+                        | "mkv"
+                        | "avi"
+                        | "gif"
+                ) {
+                    let is_vid =
+                        matches!(ext.as_str(), "mp4" | "webm" | "mov" | "mkv" | "avi" | "gif");
+                    let name = pb
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Media")
+                        .to_string();
+                    self.media_viewer
+                        .open_media(ctx, pb, name, String::new(), is_vid);
+                } else {
+                    let _ = open::that(&path);
+                }
+            }
+            crate::ui::media_hub::MediaHubAction::OpenUrl(url) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            crate::ui::media_hub::MediaHubAction::None => {}
+        }
+
+        // In-App Photo Lightbox & Native Video Player (zero external media player popup)
+        self.media_viewer.render(ctx);
+
+        if self.confirm_wipe_all {
+            egui::Window::new("Konfirmasi Putuskan & Hapus Semua Data (FR-017)")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("Tindakan ini akan menghapus seluruh cache pesan lokal, media, sesi WhatsApp lokal, dan API key di OS Keyring.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Ya, Hapus Semua Data Lokal").clicked() {
+                            for inst in self.instances.clone() {
+                                self.send_cmd(AppCommand::WipeInstance {
+                                    instance_id: inst.id,
+                                });
+                            }
+                            self.confirm_wipe_all = false;
+                        }
+                        if ui.button("Batal").clicked() {
+                            self.confirm_wipe_all = false;
+                        }
+                    });
+                });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::DemoScreen;
+
+    #[test]
+    fn demo_app_initializes_and_handles_send_without_worker() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(
+            ctx,
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        assert!(!app.bootstrapping);
+        assert!(app.selected_chat_id.is_some());
+        let before = app.messages.len();
+
+        app.composer_text = "Tes kirim di mode demo".to_string();
+        app.trigger_send();
+
+        assert!(!app.sending_in_flight);
+        assert!(app.composer_text.is_empty());
+        assert_eq!(app.messages.len(), before + 1);
+        assert_eq!(
+            app.messages.last().map(|m| m.body.as_str()),
+            Some("Tes kirim di mode demo")
+        );
+    }
+
+    #[test]
+    fn demo_app_switches_screens_cleanly() {
+        let ctx = egui::Context::default();
+        let login_app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::Login,
+            },
+        );
+        assert!(login_app.explicit_qr_mode);
+        assert!(login_app.qr_texture.is_some());
+
+        let loading_app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::Loading,
+            },
+        );
+        assert!(loading_app.bootstrapping);
+
+        let hub_app = WahaDeskApp::new_demo(
+            ctx,
+            DemoConfig {
+                screen: DemoScreen::MediaHubDokumen,
+            },
+        );
+        assert!(hub_app.media_hub_open);
+        assert_eq!(hub_app.media_hub_tab, MediaHubTab::Documents);
+    }
+
+    #[test]
+    fn demo_all_screens_render_headless_without_panic() {
+        let screens = [
+            DemoScreen::Login,
+            DemoScreen::FilterGrup,
+            DemoScreen::Chat,
+            DemoScreen::InfoGrup,
+            DemoScreen::Loading,
+            DemoScreen::Komunitas,
+            DemoScreen::Diarsipkan,
+            DemoScreen::Status,
+            DemoScreen::StatusViewer,
+            DemoScreen::CariPesan,
+            DemoScreen::Kalender,
+            DemoScreen::MenuOpsi,
+            DemoScreen::FilterLabel,
+            DemoScreen::MediaHubMedia,
+            DemoScreen::MediaHubDokumen,
+            DemoScreen::MediaHubTautan,
+            DemoScreen::Settings,
+        ];
+        for screen in screens {
+            let ctx = egui::Context::default();
+            crate::theme::apply_figcraft_dark_theme(&ctx);
+            let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig { screen });
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                app.render_ui(ctx);
+            });
+            assert!(
+                !output.shapes.is_empty(),
+                "Demo screen {screen:?} produced zero egui paint shapes"
+            );
+        }
+    }
+}
