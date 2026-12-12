@@ -18,11 +18,26 @@ use wahadesk_core::{
     MessageDirection, SecurityEvent, WahaInstance,
 };
 use wahadesk_storage::DEFAULT_RETENTION_DAYS;
-use wahadesk_waha_client::{SendOutcome, WsAuthMode};
+use wahadesk_waha_client::{
+    SendOutcome, StickerCountsDto, StickerDto, StickerPackDto, WsAuthMode,
+};
 
 pub(crate) enum AppRuntime {
     Live(WorkerHandle),
     Demo(DemoStore),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StickerTab {
+    Recent,
+    Favorite,
+    Packs,
+    All,
+}
+
+pub(crate) struct StickerEntry {
+    pub(crate) meta: StickerDto,
+    pub(crate) texture: Option<egui::TextureHandle>,
 }
 
 pub(crate) struct PendingSend {
@@ -62,7 +77,13 @@ pub(crate) struct WahaDeskApp {
     pub(crate) media_requested: HashSet<String>,
     pub(crate) avatar_textures: HashMap<String, egui::TextureHandle>,
     pub(crate) avatar_requested: HashSet<String>,
-    pub(crate) stickers: Vec<(String, egui::TextureHandle)>,
+    pub(crate) stickers: Vec<StickerEntry>,
+    pub(crate) sticker_packs: Vec<StickerPackDto>,
+    pub(crate) sticker_counts: StickerCountsDto,
+    pub(crate) sticker_tab: StickerTab,
+    pub(crate) sticker_status: Option<String>,
+    pub(crate) sticker_loading: bool,
+    pub(crate) sticker_visible: usize,
     pub(crate) show_sticker_drawer: bool,
     pub(crate) auto_download_media: bool,
     pub(crate) stay_logged_in: bool,
@@ -240,6 +261,12 @@ impl WahaDeskApp {
             avatar_textures: HashMap::new(),
             avatar_requested: HashSet::new(),
             stickers: Vec::new(),
+            sticker_packs: Vec::new(),
+            sticker_counts: StickerCountsDto::default(),
+            sticker_tab: StickerTab::Recent,
+            sticker_status: None,
+            sticker_loading: false,
+            sticker_visible: 96,
             show_sticker_drawer: false,
             auto_download_media: true,
             stay_logged_in: true,
@@ -369,6 +396,8 @@ impl WahaDeskApp {
             ws_states.insert(inst.id.clone(), WsConnectionState::Connected);
         }
 
+        let (demo_stickers, demo_packs, demo_counts) = build_demo_stickers(&ctx);
+
         let (qr_session, qr_texture) = if preset.explicit_qr_mode {
             (
                 Some("default".to_string()),
@@ -398,7 +427,16 @@ impl WahaDeskApp {
             media_requested: HashSet::new(),
             avatar_textures: HashMap::new(),
             avatar_requested: HashSet::new(),
-            stickers: Vec::new(),
+            stickers: demo_stickers,
+            sticker_packs: demo_packs,
+            sticker_counts: demo_counts,
+            sticker_tab: StickerTab::Recent,
+            sticker_status: Some(
+                "Mode demo: stiker sintetis (Terbaru/Favorit/Paket). Pack terpasang di HP tidak dapat didaftar protokol; hanya pack yang diketahui yang tampil."
+                    .to_string(),
+            ),
+            sticker_loading: false,
+            sticker_visible: 96,
             show_sticker_drawer: false,
             auto_download_media: true,
             stay_logged_in: true,
@@ -1230,11 +1268,39 @@ impl WahaDeskApp {
                 AppCommand::SaveCallRecord { record } => {
                     self.calls_ui.history.insert(0, record);
                 }
+                AppCommand::LoadStickers { .. } => {
+                    self.sticker_loading = false;
+                    self.sticker_status = Some(
+                        "Mode demo: stiker sintetis tersinkron lokal (tanpa jaringan).".into(),
+                    );
+                }
+                AppCommand::SendStickerByHash {
+                    account_id,
+                    chat_id,
+                    sha256,
+                    ..
+                } => {
+                    if let Some(entry) =
+                        self.stickers.iter_mut().find(|e| e.meta.sha256 == sha256)
+                    {
+                        entry.meta.is_recent = true;
+                        entry.meta.last_sent_ts = Local::now().timestamp();
+                    }
+                    let msg = store.append_outbound_sticker(&account_id, &chat_id, &sha256);
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                        chat.last_message_ts = Some(msg.timestamp);
+                        chat.last_message_preview = Some(msg.body.clone());
+                    }
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        self.messages.push(msg);
+                        self.scroll_to_bottom_frames = 2;
+                    }
+                    self.banner_info = Some("Stiker terkirim (mode demo, lokal).".into());
+                }
                 AppCommand::FetchAvatar { .. }
                 | AppCommand::FetchMedia { .. }
                 | AppCommand::LoadStatuses { .. }
                 | AppCommand::LoadSecurityEvents
-                | AppCommand::LoadStickers { .. }
                 | AppCommand::SelectAccount { .. }
                 | AppCommand::FetchGroupInfo { .. }
                 | AppCommand::LoadCommunities { .. }
@@ -1635,18 +1701,79 @@ impl WahaDeskApp {
                         crate::ui::avatar::load_circular_avatar_texture(ctx, &chat_id, &image);
                     self.avatar_textures.insert(chat_id, tex);
                 }
-                AppEvent::StickersLoaded(items) => {
-                    self.stickers = items
+                AppEvent::StickersLoaded {
+                    items,
+                    packs,
+                    counts,
+                    total,
+                    append,
+                    done,
+                    error,
+                } => {
+                    let entries: Vec<StickerEntry> = items
                         .into_iter()
-                        .map(|(hash, img)| {
-                            let tex = ctx.load_texture(
-                                format!("stk_{hash}"),
-                                img,
-                                egui::TextureOptions::LINEAR,
-                            );
-                            (hash, tex)
+                        .map(|loaded| {
+                            let texture = loaded.image.map(|img| {
+                                ctx.load_texture(
+                                    format!("stk_{}", loaded.meta.sha256),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                            StickerEntry { meta: loaded.meta, texture }
                         })
                         .collect();
+                    if append {
+                        for entry in entries {
+                            if let Some(existing) = self
+                                .stickers
+                                .iter_mut()
+                                .find(|e| e.meta.sha256 == entry.meta.sha256)
+                            {
+                                *existing = entry;
+                            } else {
+                                self.stickers.push(entry);
+                            }
+                        }
+                    } else {
+                        self.stickers = entries;
+                        if !packs.is_empty() || total == 0 {
+                            self.sticker_packs = packs;
+                        }
+                    }
+                    self.sticker_counts = counts;
+                    self.sticker_loading = !done;
+                    if let Some(note) = error {
+                        self.sticker_status = Some(note);
+                    } else if done {
+                        let failed =
+                            self.stickers.iter().filter(|e| e.texture.is_none()).count();
+                        self.sticker_status = Some(if total == 0 {
+                            "Belum ada stiker tersinkron untuk akun ini.".to_string()
+                        } else if failed > 0 {
+                            format!(
+                                "{total} stiker tersinkron, {failed} belum terunduh/terdekode (lihat placeholder; klik Segarkan untuk mencoba lagi)."
+                            )
+                        } else {
+                            format!("{total} stiker tersinkron.")
+                        });
+                    }
+                }
+                AppEvent::StickersFailed(message) => {
+                    self.sticker_loading = false;
+                    self.sticker_status = Some(message);
+                }
+                AppEvent::StickersSyncUpdated { account_id } => {
+                    if self.show_sticker_drawer
+                        && self.selected_account_id.as_deref() == Some(account_id.as_str())
+                    {
+                        self.sticker_loading = true;
+                        self.send_cmd(AppCommand::LoadStickers {
+                            account_id,
+                            refresh: false,
+                            retry_failed: false,
+                        });
+                    }
                 }
                 AppEvent::SessionStatusUpdated { account_id, status } => {
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
@@ -5107,5 +5234,99 @@ mod tests {
         );
         assert!(app.chat_is_read_only(&gid));
         assert!(!app.chat_is_read_only("628@s.whatsapp.net"));
+    }
+}
+
+
+/// Synthetic demo stickers (issue 5) across Terbaru/Favorit/Paket/Semua.
+fn build_demo_stickers(
+    ctx: &egui::Context,
+) -> (Vec<StickerEntry>, Vec<StickerPackDto>, StickerCountsDto) {
+    let colors = [
+        egui::Color32::from_rgb(0x21, 0xC0, 0x63),
+        egui::Color32::from_rgb(0x53, 0xA6, 0xFD),
+        egui::Color32::from_rgb(0xF0, 0xB4, 0x29),
+        egui::Color32::from_rgb(0xE8, 0x5D, 0x75),
+        egui::Color32::from_rgb(0x9B, 0x7E, 0xDE),
+        egui::Color32::from_rgb(0x2E, 0xC4, 0xB6),
+        egui::Color32::from_rgb(0xFF, 0x8C, 0x42),
+        egui::Color32::from_rgb(0x6C, 0x8C, 0xBF),
+        egui::Color32::from_rgb(0xC0, 0x39, 0x2B),
+        egui::Color32::from_rgb(0x16, 0xA0, 0x85),
+        egui::Color32::from_rgb(0x8E, 0x44, 0xAD),
+        egui::Color32::from_rgb(0xD4, 0xAC, 0x0D),
+    ];
+    let mut entries = Vec::new();
+    let mut pack_shas = Vec::new();
+    for (i, color) in colors.iter().enumerate() {
+        let sha = format!("demo-sticker-{i:02}");
+        let in_pack = i >= 4;
+        if in_pack {
+            pack_shas.push(sha.clone());
+        }
+        let img = egui::ColorImage::new([96, 96], *color);
+        let texture = ctx.load_texture(format!("stk_{sha}"), img, egui::TextureOptions::LINEAR);
+        entries.push(StickerEntry {
+            meta: StickerDto {
+                sha256: sha,
+                local_path: String::new(),
+                mimetype: "image/webp".to_string(),
+                is_favorite: i % 3 == 0,
+                is_recent: i < 6,
+                last_sent_ts: 1_700_000_000 + i as i64,
+                source: "demo".to_string(),
+                pack_ids: if in_pack { vec!["demo-pack".to_string()] } else { Vec::new() },
+                is_animated: i == 1,
+                is_lottie: i == 2,
+                width: 512,
+                height: 512,
+                state: "ready".to_string(),
+                error: None,
+                updated_at: 1_700_000_000,
+            },
+            texture: Some(texture),
+        });
+    }
+    let packs = vec![StickerPackDto {
+        pack_id: "demo-pack".to_string(),
+        name: "Paket Demo".to_string(),
+        publisher: "WahaDesk Demo".to_string(),
+        description: "Paket sintetis untuk mode demo.".to_string(),
+        state: "ready".to_string(),
+        error: None,
+        sticker_count: pack_shas.len(),
+        ready_count: pack_shas.len(),
+        failed_count: 0,
+        sticker_sha256s: pack_shas,
+        updated_at: 1_700_000_000,
+    }];
+    let counts = StickerCountsDto {
+        total: entries.len(),
+        recent: entries.iter().filter(|e| e.meta.is_recent).count(),
+        favorite: entries.iter().filter(|e| e.meta.is_favorite).count(),
+        packs: packs.len(),
+        pack_items: packs[0].sticker_count,
+        failed: 0,
+        pending: 0,
+    };
+    (entries, packs, counts)
+}
+
+#[cfg(test)]
+mod sticker_drawer_tests {
+    use super::*;
+
+    #[test]
+    fn demo_stickers_cover_recent_favorite_and_pack_categories() {
+        let ctx = egui::Context::default();
+        let (entries, packs, counts) = build_demo_stickers(&ctx);
+        assert_eq!(counts.total, entries.len());
+        assert!(counts.recent > 0 && counts.favorite > 0);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(counts.pack_items, packs[0].sticker_count);
+        for sha in &packs[0].sticker_sha256s {
+            let entry = entries.iter().find(|e| &e.meta.sha256 == sha);
+            assert!(entry.is_some_and(|e| e.texture.is_some() && e.meta.is_ready()));
+        }
     }
 }

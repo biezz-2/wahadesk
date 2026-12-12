@@ -187,7 +187,10 @@ impl MessageDto {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// One sticker in the synced library (issue 5). `state` is
+/// "ready" | "pending" | "failed"; failed/pending stickers stay visible
+/// with an honest error instead of silently disappearing.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct StickerDto {
     pub sha256: String,
     #[serde(rename = "localPath", default)]
@@ -196,6 +199,112 @@ pub struct StickerDto {
     pub mimetype: String,
     #[serde(rename = "isFavorite", default)]
     pub is_favorite: bool,
+    #[serde(rename = "isRecent", default)]
+    pub is_recent: bool,
+    #[serde(rename = "lastSentTs", default)]
+    pub last_sent_ts: i64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(rename = "packIds", default)]
+    pub pack_ids: Vec<String>,
+    #[serde(rename = "isAnimated", default)]
+    pub is_animated: bool,
+    #[serde(rename = "isLottie", default)]
+    pub is_lottie: bool,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default = "default_sticker_state")]
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: i64,
+}
+
+fn default_sticker_state() -> String {
+    "ready".to_string()
+}
+
+impl StickerDto {
+    pub fn is_ready(&self) -> bool {
+        self.state == "ready"
+    }
+}
+
+/// A sticker pack known to this device. WhatsApp/whatsmeow has no API to
+/// enumerate every pack installed on the phone, so this list only holds
+/// packs revealed by a chat message or otherwise discovered.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct StickerPackDto {
+    #[serde(rename = "packId", default)]
+    pub pack_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(rename = "stickerCount", default)]
+    pub sticker_count: usize,
+    #[serde(rename = "readyCount", default)]
+    pub ready_count: usize,
+    #[serde(rename = "failedCount", default)]
+    pub failed_count: usize,
+    #[serde(rename = "stickerSha256s", default)]
+    pub sticker_sha256s: Vec<String>,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct StickerCountsDto {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub recent: usize,
+    #[serde(default)]
+    pub favorite: usize,
+    #[serde(default)]
+    pub packs: usize,
+    #[serde(rename = "packItems", default)]
+    pub pack_items: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub pending: usize,
+}
+
+/// One page of the sticker library; pagination is explicit, no silent cap.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct StickerPageDto {
+    #[serde(default)]
+    pub items: Vec<StickerDto>,
+    #[serde(default)]
+    pub packs: Vec<StickerPackDto>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(rename = "hasMore", default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub counts: StickerCountsDto,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct StickerRefreshDto {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub counts: StickerCountsDto,
 }
 
 #[derive(Debug, Clone, Serialize)]

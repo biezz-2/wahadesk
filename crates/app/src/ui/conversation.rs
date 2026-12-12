@@ -809,7 +809,7 @@ impl WahaDeskApp {
                     self.selection_mode,
                     DUR_DRAWER,
                 );
-                let drawer_h = (220.0 * sticker_t)
+                let drawer_h = (284.0 * sticker_t)
                     .max(56.0 * emoji_t)
                     .max(186.0 * attach_t);
                 // Composer grows upward with multiline text (max ~5 rows).
@@ -1985,7 +1985,10 @@ impl WahaDeskApp {
                     }
                 }
 
-                // Optional Sticker Drawer above composer bar (slide+fade)
+                // Sticker Drawer (issue 5): Terbaru / Favorit / Paket /
+                // Semua, honest counts, failed placeholders, lazy render.
+                // WhatsApp has no API to list every pack installed on
+                // the phone; only known packs show.
                 if sticker_t > 0.01 {
                     ui.add_space((1.0 - sticker_t) * 10.0);
                     egui::Frame::new()
@@ -1994,17 +1997,29 @@ impl WahaDeskApp {
                         .show(ui, |ui| {
                             ui.set_opacity(sticker_t);
                             ui.set_width(ui.available_width());
-                            ui.set_height(204.0 * sticker_t);
+                            ui.set_height(264.0 * sticker_t);
                             ui.horizontal(|ui| {
                                 ui.label(rich_semibold(
-                                    format!("Stiker Tersinkron ({})", self.stickers.len()),
+                                    format!(
+                                        "Stiker Tersinkron ({})",
+                                        self.sticker_counts.total.max(self.stickers.len())
+                                    ),
                                     13.0,
                                     TEXT_PRIMARY,
                                 ));
+                                if self.sticker_loading {
+                                    ui.spinner();
+                                }
                                 if ui.small_button("Segarkan Stiker").clicked() {
                                     if let Some(ref acc_id) = active_acc {
+                                        self.sticker_loading = true;
+                                        self.sticker_status = Some(
+                                            "Memulai sinkronisasi stiker di latar…".into(),
+                                        );
                                         self.send_cmd(AppCommand::LoadStickers {
                                             account_id: acc_id.clone(),
+                                            refresh: true,
+                                            retry_failed: true,
                                         });
                                     }
                                 }
@@ -2036,35 +2051,206 @@ impl WahaDeskApp {
                                     },
                                 );
                             });
-                            ui.add_space(6.0);
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                if self.stickers.is_empty() {
+                            ui.horizontal(|ui| {
+                                let tabs = [
+                                    (
+                                        crate::app_state::StickerTab::Recent,
+                                        format!("Terbaru ({})", self.sticker_counts.recent),
+                                    ),
+                                    (
+                                        crate::app_state::StickerTab::Favorite,
+                                        format!("Favorit ({})", self.sticker_counts.favorite),
+                                    ),
+                                    (
+                                        crate::app_state::StickerTab::Packs,
+                                        format!("Paket ({})", self.sticker_counts.packs),
+                                    ),
+                                    (
+                                        crate::app_state::StickerTab::All,
+                                        format!("Semua ({})", self.sticker_counts.total),
+                                    ),
+                                ];
+                                for (tab, label) in tabs {
+                                    if ui
+                                        .selectable_label(self.sticker_tab == tab, label)
+                                        .clicked()
+                                        && self.sticker_tab != tab
+                                    {
+                                        self.sticker_tab = tab;
+                                        self.sticker_visible = 96;
+                                    }
+                                }
+                                if self.sticker_counts.failed + self.sticker_counts.pending > 0 {
                                     ui.label(rich_regular(
-                                        "Belum ada stiker tersinkron. Kirim/terima stiker di WhatsApp atau klik '+ Impor Stiker'.",
-                                        12.5,
+                                        format!(
+                                            "{} belum terunduh",
+                                            self.sticker_counts.failed
+                                                + self.sticker_counts.pending
+                                        ),
+                                        11.5,
                                         TEXT_MUTED,
                                     ));
-                                } else {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (hash, tex) in self.stickers.clone() {
-                                            let btn = egui::ImageButton::new(
-                                                egui::Image::new(&tex)
-                                                    .fit_to_exact_size(egui::vec2(72.0, 72.0)),
-                                            );
-                                            if !chat_read_only && ui.add(btn).clicked() {
-                                                if let Some(ref acc_id) = active_acc {
-                                                    self.send_cmd(AppCommand::SendStickerByHash {
-                                                        account_id: acc_id.clone(),
-                                                        chat_id: chat_id.clone(),
-                                                        sha256: hash,
-                                                    });
-                                                    self.show_sticker_drawer = false;
-                                                }
-                                            }
-                                        }
-                                    });
                                 }
                             });
+                            if let Some(status) = self.sticker_status.clone() {
+                                ui.label(rich_regular(status, 11.5, TEXT_MUTED));
+                            }
+                            ui.add_space(4.0);
+                            let mut clicked_sticker: Option<(String, String)> = None;
+                            let mut show_more = false;
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                match self.sticker_tab {
+                                    crate::app_state::StickerTab::Packs => {
+                                        ui.label(rich_regular(
+                                            "Hanya paket yang pernah terungkap ke perangkat ini (mis. diterima di chat) yang dapat ditampilkan; WhatsApp tidak menyediakan daftar semua paket terpasang di HP.",
+                                            11.5,
+                                            TEXT_MUTED,
+                                        ));
+                                        if self.sticker_packs.is_empty() {
+                                            ui.label(rich_regular(
+                                                "Belum ada paket stiker yang diketahui. Paket muncul setelah diterima/dikirim di chat, lalu isi lengkapnya diunduh otomatis.",
+                                                12.5,
+                                                TEXT_MUTED,
+                                            ));
+                                        }
+                                        for pack in self.sticker_packs.clone() {
+                                            let title = if pack.name.is_empty() {
+                                                "Paket tanpa nama".to_string()
+                                            } else {
+                                                pack.name.clone()
+                                            };
+                                            ui.label(rich_semibold(
+                                                format!(
+                                                    "{} — {} stiker ({} siap{})",
+                                                    title,
+                                                    pack.sticker_count,
+                                                    pack.ready_count,
+                                                    if pack.failed_count > 0 {
+                                                        format!(", {} gagal", pack.failed_count)
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                ),
+                                                12.5,
+                                                TEXT_PRIMARY,
+                                            ));
+                                            if !pack.publisher.is_empty() {
+                                                ui.label(rich_regular(
+                                                    pack.publisher.clone(),
+                                                    11.0,
+                                                    TEXT_MUTED,
+                                                ));
+                                            }
+                                            if pack.state == "failed" || pack.state == "partial" {
+                                                ui.label(rich_regular(
+                                                    format!(
+                                                        "Status paket: {}{}",
+                                                        pack.state,
+                                                        pack.error
+                                                            .as_deref()
+                                                            .map(|e| format!(" — {e}"))
+                                                            .unwrap_or_default()
+                                                    ),
+                                                    11.0,
+                                                    TEXT_MUTED,
+                                                ));
+                                            }
+                                            let entries: Vec<&crate::app_state::StickerEntry> =
+                                                pack.sticker_sha256s
+                                                    .iter()
+                                                    .filter_map(|sha| {
+                                                        self.stickers
+                                                            .iter()
+                                                            .find(|e| &e.meta.sha256 == sha)
+                                                    })
+                                                    .collect();
+                                            if let Some(clicked) = sticker_entry_grid(
+                                                ui,
+                                                &entries,
+                                                self.sticker_visible,
+                                                chat_read_only,
+                                            ) {
+                                                clicked_sticker = Some(clicked);
+                                            }
+                                            if entries.len() > self.sticker_visible
+                                                && ui
+                                                    .small_button(format!(
+                                                        "Tampilkan lebih banyak ({} dari {})",
+                                                        self.sticker_visible,
+                                                        entries.len()
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                show_more = true;
+                                            }
+                                            ui.add_space(6.0);
+                                        }
+                                    }
+                                    tab => {
+                                        let entries: Vec<&crate::app_state::StickerEntry> = self
+                                            .stickers
+                                            .iter()
+                                            .filter(|e| match tab {
+                                                crate::app_state::StickerTab::Recent => {
+                                                    e.meta.is_recent
+                                                }
+                                                crate::app_state::StickerTab::Favorite => {
+                                                    e.meta.is_favorite
+                                                }
+                                                _ => true,
+                                            })
+                                            .collect();
+                                        if entries.is_empty() {
+                                            let empty = match tab {
+                                                crate::app_state::StickerTab::Recent => {
+                                                    "Belum ada stiker terbaru tersinkron dari HP."
+                                                }
+                                                crate::app_state::StickerTab::Favorite => {
+                                                    "Belum ada stiker favorit tersinkron dari HP."
+                                                }
+                                                _ => {
+                                                    "Belum ada stiker tersinkron. Klik Segarkan Stiker atau kirim/terima stiker di WhatsApp."
+                                                }
+                                            };
+                                            ui.label(rich_regular(empty, 12.5, TEXT_MUTED));
+                                        } else {
+                                            if let Some(clicked) = sticker_entry_grid(
+                                                ui,
+                                                &entries,
+                                                self.sticker_visible,
+                                                chat_read_only,
+                                            ) {
+                                                clicked_sticker = Some(clicked);
+                                            }
+                                            if entries.len() > self.sticker_visible
+                                                && ui
+                                                    .small_button(format!(
+                                                        "Tampilkan lebih banyak ({} dari {})",
+                                                        self.sticker_visible,
+                                                        entries.len()
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                show_more = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            if show_more {
+                                self.sticker_visible += 96;
+                            }
+                            if let Some((sha256, mimetype)) = clicked_sticker {
+                                if let Some(ref acc_id) = active_acc {
+                                    self.send_cmd(AppCommand::SendStickerByHash {
+                                        account_id: acc_id.clone(),
+                                        chat_id: chat_id.clone(),
+                                        sha256,
+                                        mimetype,
+                                    });
+                                    self.show_sticker_drawer = false;
+                                }
+                            }
                         });
                 }
 
@@ -2273,8 +2459,11 @@ impl WahaDeskApp {
                         }
                         if self.show_sticker_drawer {
                             if let Some(ref acc_id) = active_acc {
+                                self.sticker_loading = true;
                                 self.send_cmd(AppCommand::LoadStickers {
                                     account_id: acc_id.clone(),
+                                    refresh: false,
+                                    retry_failed: true,
                                 });
                             }
                         }
@@ -2338,4 +2527,63 @@ impl WahaDeskApp {
                 }
             });
     }
+}
+
+
+/// Renders up to `visible` sticker entries (lazy rendering). Ready
+/// stickers are image buttons; pending/failed are honest placeholders.
+/// Returns (sha256, mimetype) of the clicked ready sticker.
+fn sticker_entry_grid(
+    ui: &mut egui::Ui,
+    entries: &[&crate::app_state::StickerEntry],
+    visible: usize,
+    chat_read_only: bool,
+) -> Option<(String, String)> {
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        for entry in entries.iter().take(visible) {
+            ui.vertical(|ui| {
+                ui.set_width(76.0);
+                match &entry.texture {
+                    Some(tex) => {
+                        let btn = egui::ImageButton::new(
+                            egui::Image::new(tex).fit_to_exact_size(egui::vec2(72.0, 72.0)),
+                        );
+                        let resp = ui.add_enabled(!chat_read_only, btn);
+                        let resp = if entry.meta.is_lottie {
+                            resp.on_hover_text("Stiker Lottie (pratinjau frame)")
+                        } else if entry.meta.is_animated {
+                            resp.on_hover_text("Stiker animasi (pratinjau frame pertama)")
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
+                            clicked =
+                                Some((entry.meta.sha256.clone(), entry.meta.mimetype.clone()));
+                        }
+                    }
+                    None => {
+                        let label = if entry.meta.state == "failed" {
+                            "Gagal"
+                        } else {
+                            "Menunggu"
+                        };
+                        let resp = ui.add_enabled(
+                            false,
+                            egui::Button::new(label).min_size(egui::vec2(72.0, 72.0)),
+                        );
+                        if let Some(err) = &entry.meta.error {
+                            resp.on_hover_text(err.clone());
+                        }
+                    }
+                }
+                if entry.meta.is_lottie {
+                    ui.label(rich_regular("Lottie", 10.0, TEXT_MUTED));
+                } else if entry.meta.is_animated {
+                    ui.label(rich_regular("Animasi", 10.0, TEXT_MUTED));
+                }
+            });
+        }
+    });
+    clicked
 }

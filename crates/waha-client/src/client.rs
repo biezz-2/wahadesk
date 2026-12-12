@@ -1,6 +1,7 @@
 use crate::dto::{
     ChatOverviewDto, MessageDto, QrResponseDto, SendMediaRequest, SendTextRequest,
-    SendTextResponse, SessionSummaryDto, StatusDto, StickerDto,
+    SendTextResponse, SessionSummaryDto, StatusDto, StickerDto, StickerPageDto,
+    StickerRefreshDto,
 };
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -501,17 +502,102 @@ impl WahaClient {
         self.read_bounded_json(resp).await
     }
 
-    pub async fn list_stickers(&self, session: &str) -> Result<Vec<StickerDto>, WahaClientError> {
+    /// One page of the synced sticker library (issue 5).
+    pub async fn list_stickers_page(
+        &self,
+        session: &str,
+        limit: usize,
+        offset: usize,
+        category: Option<&str>,
+    ) -> Result<StickerPageDto, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
             .acquire()
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let url = self.build_url(&["api", session, "stickers"], &[])?;
+        let mut url = self.build_url(&["api", session, "stickers"], &[])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", &limit.to_string());
+            pairs.append_pair("offset", &offset.to_string());
+            if let Some(category) = category {
+                pairs.append_pair("category", category);
+            }
+        }
         let resp = self
             .http
             .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let value: serde_json::Value = self.read_bounded_json(resp).await?;
+        parse_sticker_page(value)
+    }
+
+    /// Every sticker in the library, following pagination. No silent cap.
+    pub async fn list_all_stickers(
+        &self,
+        session: &str,
+    ) -> Result<StickerPageDto, WahaClientError> {
+        const PAGE: usize = 200;
+        let mut merged = StickerPageDto::default();
+        let mut offset = 0usize;
+        loop {
+            let page = self.list_stickers_page(session, PAGE, offset, None).await?;
+            let received = page.items.len();
+            if offset == 0 {
+                merged.packs = page.packs.clone();
+                merged.counts = page.counts.clone();
+                merged.total = page.total;
+            }
+            merged.items.extend(page.items);
+            offset += received;
+            if !page.has_more || received == 0 {
+                break;
+            }
+            if merged.total > 0 && offset >= merged.total {
+                break;
+            }
+        }
+        merged.limit = merged.items.len();
+        merged.offset = 0;
+        merged.has_more = false;
+        if merged.total == 0 {
+            merged.total = merged.items.len();
+        }
+        if merged.counts.total == 0 {
+            merged.counts.total = merged.total;
+            merged.counts.recent = merged.items.iter().filter(|i| i.is_recent).count();
+            merged.counts.favorite = merged.items.iter().filter(|i| i.is_favorite).count();
+            merged.counts.packs = merged.packs.len();
+            merged.counts.failed = merged.items.iter().filter(|i| i.state == "failed").count();
+            merged.counts.pending = merged.items.iter().filter(|i| i.state == "pending").count();
+        }
+        Ok(merged)
+    }
+
+    pub async fn list_stickers(&self, session: &str) -> Result<Vec<StickerDto>, WahaClientError> {
+        Ok(self.list_all_stickers(session).await?.items)
+    }
+
+    /// Starts engine background sticker refresh; completion arrives as
+    /// the `stickers.updated` WebSocket event.
+    pub async fn refresh_stickers(
+        &self,
+        session: &str,
+    ) -> Result<StickerRefreshDto, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "stickers", "refresh"], &[])?;
+        let resp = self
+            .http
+            .post(url)
             .headers(self.auth_headers()?)
             .send()
             .await
@@ -520,6 +606,11 @@ impl WahaClient {
     }
 
     pub async fn download_sticker(&self, sha256: &str) -> Result<Vec<u8>, WahaClientError> {
+        if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(WahaClientError::Build(
+                "Hash stiker tidak valid (harus SHA-256 hex).".into(),
+            ));
+        }
         let _permit = self
             .limiter
             .acquire()
@@ -892,5 +983,74 @@ mod tests {
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("super-secret-waha-key-123"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+}
+
+
+fn parse_sticker_page(value: serde_json::Value) -> Result<StickerPageDto, WahaClientError> {
+    if value.is_array() {
+        let items: Vec<StickerDto> = serde_json::from_value(value)
+            .map_err(|e| WahaClientError::Build(format!("Respons stiker tidak valid: {e}")))?;
+        let total = items.len();
+        return Ok(StickerPageDto {
+            items,
+            packs: Vec::new(),
+            total,
+            limit: total,
+            offset: 0,
+            has_more: false,
+            counts: Default::default(),
+        });
+    }
+    serde_json::from_value(value)
+        .map_err(|e| WahaClientError::Build(format!("Respons stiker tidak valid: {e}")))
+}
+
+#[cfg(test)]
+mod sticker_client_tests {
+    use super::parse_sticker_page;
+
+    #[test]
+    fn parses_paginated_sticker_page_with_categories_and_packs() {
+        let value = serde_json::json!({
+            "items": [{
+                "sha256": "a".repeat(64), "localPath": "stickers/a.webp",
+                "mimetype": "image/webp", "isFavorite": true, "isRecent": true,
+                "lastSentTs": 123, "source": "history-favorite",
+                "packIds": ["pack-1"], "isAnimated": true, "state": "ready"
+            }, {
+                "sha256": "b".repeat(64), "mimetype": "image/webp",
+                "state": "failed", "error": "download gagal"
+            }],
+            "packs": [{
+                "packId": "pack-1", "name": "Paket Uji", "publisher": "Uji",
+                "state": "partial", "stickerCount": 2, "readyCount": 1,
+                "failedCount": 1, "stickerSha256s": ["a".repeat(64), "b".repeat(64)]
+            }],
+            "total": 130, "limit": 50, "offset": 0, "hasMore": true,
+            "counts": {"total": 130, "recent": 65, "favorite": 26, "packs": 1,
+                       "packItems": 2, "failed": 1, "pending": 0}
+        });
+        let page = parse_sticker_page(value).expect("page parses");
+        assert_eq!(page.total, 130);
+        assert!(page.has_more);
+        assert!(page.items[0].is_favorite && page.items[0].is_recent);
+        assert_eq!(page.items[0].pack_ids, vec!["pack-1".to_string()]);
+        assert_eq!(page.items[1].state, "failed");
+        assert_eq!(page.packs[0].sticker_count, 2);
+        assert_eq!(page.counts.favorite, 26);
+    }
+
+    #[test]
+    fn parses_legacy_bare_array_as_complete_page() {
+        let value = serde_json::json!([{
+            "sha256": "c".repeat(64), "localPath": "x.webp",
+            "mimetype": "image/webp", "isFavorite": true
+        }]);
+        let page = parse_sticker_page(value).expect("legacy array parses");
+        assert_eq!(page.total, 1);
+        assert!(!page.has_more);
+        assert_eq!(page.items[0].state, "ready");
+        assert!(!page.items[0].is_recent);
     }
 }

@@ -58,6 +58,12 @@ type Engine struct {
 
 	wsMu      sync.Mutex
 	wsClients map[*websocket.Conn]struct{}
+
+	// Sticker sync (issue 5). Nil in production; tests inject fakes.
+	stickerDownload   func(ctx context.Context, r *SessionRunner, msg whatsmeow.DownloadableMessage) ([]byte, error)
+	fetchStickerPack  func(ctx context.Context, r *SessionRunner, packID string) (*types.StickerPack, error)
+	stickerRefreshMu  sync.Mutex
+	stickerRefreshing map[string]bool
 }
 
 type wsEnvelope struct {
@@ -315,7 +321,8 @@ func initCacheSchema(db *sql.DB) error {
 	} {
 		_, _ = db.Exec(alter)
 	}
-	return nil
+	// Issue 5: sticker library/packs/pending tables + legacy migration.
+	return ensureStickerSchema(db)
 }
 
 func (e *Engine) sessionDBPath(sessionName string) string {
@@ -356,6 +363,10 @@ func (e *Engine) ensureSession(parentCtx context.Context, sessionName string) (*
 
 	sessCtx, cancel := context.WithCancel(parentCtx)
 	client := whatsmeow.NewClient(deviceStore, nil)
+	// Issue 5: without this, whatsmeow suppresses app-state events
+	// during initial full sync, so favoriteSticker mutations from the
+	// phone would never reach handleStickerAppState.
+	client.EmitAppStateEventsOnFullSync = true
 	runner := &SessionRunner{
 		name:   sessionName,
 		status: "STARTING",
@@ -533,19 +544,24 @@ func (e *Engine) resolveChatName(r *SessionRunner, chatID, fallback string) stri
 }
 
 type extractedMedia struct {
-	msgType       string
-	body          string
-	mime          string
-	filename      string
-	fileSize      int64
-	durationS     int64
-	protoB64      string
-	thumbB64      string
-	quotedID      string
-	quotedSender  string
-	quotedBody    string
-	isViewOnce    bool
-	ephemeralSecs int64
+	msgType         string
+	body            string
+	mime            string
+	filename        string
+	fileSize        int64
+	durationS       int64
+	protoB64        string
+	thumbB64        string
+	quotedID        string
+	quotedSender    string
+	quotedBody      string
+	isViewOnce      bool
+	ephemeralSecs   int64
+	sticker         *stickerMeta
+	stickerPackID   string
+	stickerPackName string
+	stickerPackPub  string
+	stickerPackDesc string
 }
 
 func extractContextQuote(ci *waE2E.ContextInfo) (string, string, string) {
@@ -638,13 +654,43 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			ephemeralSecs: ephemSecs,
 		}
 	}
+	if lottie := m.GetLottieStickerMessage(); lottie != nil && lottie.GetMessage() != nil {
+		inner := extractMessageAndMedia(lottie.GetMessage())
+		if inner.sticker != nil {
+			inner.sticker.IsLottie = true
+		}
+		return inner
+	}
 	if stk := m.GetStickerMessage(); stk != nil {
 		b, _ := proto.Marshal(stk)
+		meta := stickerMetaFromMessage(stk)
+		qid, qs, qb := extractContextQuote(stk.GetContextInfo())
 		return extractedMedia{
-			msgType:  "sticker",
-			body:     "[Stiker]",
-			mime:     stk.GetMimetype(),
+			msgType: "sticker", body: "[Stiker]", mime: stk.GetMimetype(),
 			protoB64: base64.StdEncoding.EncodeToString(b),
+			quotedID: qid, quotedSender: qs, quotedBody: qb,
+			ephemeralSecs: ephemSecs, sticker: &meta,
+		}
+	}
+	if pack := m.GetStickerPackMessage(); pack != nil {
+		b, _ := proto.Marshal(pack)
+		body := "[Paket stiker]"
+		if pack.GetName() != "" {
+			body = "[Paket stiker] " + pack.GetName()
+		}
+		if pack.GetCaption() != "" {
+			body = pack.GetCaption()
+		}
+		qid, qs, qb := extractContextQuote(pack.GetContextInfo())
+		return extractedMedia{
+			msgType: "sticker_pack", body: body, mime: "image/webp",
+			protoB64: base64.StdEncoding.EncodeToString(b),
+			quotedID: qid, quotedSender: qs, quotedBody: qb,
+			ephemeralSecs:   ephemSecs,
+			stickerPackID:   pack.GetStickerPackID(),
+			stickerPackName: pack.GetName(),
+			stickerPackPub:  pack.GetPublisher(),
+			stickerPackDesc: pack.GetPackDescription(),
 		}
 	}
 	if vid := m.GetVideoMessage(); vid != nil {
@@ -727,6 +773,8 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		e.setSessionStatus(r, "STOPPED")
 	case *events.Receipt:
 		e.handleReceiptEvent(r, evt)
+	case *events.AppState:
+		e.handleStickerAppState(r, evt)
 	case *events.Message:
 		em := extractMessageAndMedia(evt.Message)
 		if em.isViewOnce || em.body == "" {
@@ -751,8 +799,25 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		}
 		e.saveMessage(r.name, msgID, chatID, name, fromJID, toJID, evt.Info.IsFromMe, em, ts, -1, -1, -1, isChan)
 
-		if em.msgType == "sticker" && em.protoB64 != "" {
-			go e.downloadAndStoreMedia(r, msgID, em.msgType, em.mime, em.protoB64, true)
+		if em.sticker != nil {
+			meta := *em.sticker
+			if evt.Info.IsFromMe && meta.LastSentTS == 0 {
+				meta.LastSentTS = ts
+			}
+			go func() {
+				result := e.ingestStickers(context.Background(), r, []stickerIngest{{
+					Meta: meta, Recent: evt.Info.IsFromMe, Source: "message",
+				}})
+				if meta.SHA256 != "" {
+					if lp := e.stickerLocalPath(meta.SHA256); lp != "" {
+						_, _ = e.cacheDB.Exec(`UPDATE messages SET media_local_path = ? WHERE session_name = ? AND message_id = ?`, lp, r.name, msgID)
+					}
+				}
+				e.broadcastStickersUpdated(r, result, "message")
+			}()
+		}
+		if em.stickerPackID != "" {
+			e.discoverPackAsync(r, em.stickerPackID, em.stickerPackName, em.stickerPackPub, em.stickerPackDesc)
 		}
 
 		e.broadcast(wsEnvelope{
@@ -775,9 +840,8 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			return
 		}
 		syncedCount := 0
-		var stickersToSync []struct {
-			msgID, mime, protoB64 string
-		}
+		var stickerBatch []stickerIngest
+		discoveredPacks := make(map[string]extractedMedia)
 		// Ingest real WhatsApp Status V3 updates from HistorySync
 		for _, wm := range evt.Data.GetStatusV3Messages() {
 			if wm == nil {
@@ -802,6 +866,16 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			}
 			ts := int64(wm.GetMessageTimestamp())
 			e.saveMessage(r.name, msgID, "status@broadcast", "Status", fromJID, "status@broadcast", fromMe, em, ts, -1, 0, 0, 0)
+			if em.sticker != nil {
+				meta := *em.sticker
+				if fromMe && meta.LastSentTS == 0 {
+					meta.LastSentTS = ts
+				}
+				stickerBatch = append(stickerBatch, stickerIngest{Meta: meta, Recent: fromMe, Source: "message"})
+			}
+			if em.stickerPackID != "" {
+				discoveredPacks[em.stickerPackID] = em
+			}
 		}
 
 		for _, conv := range evt.Data.GetConversations() {
@@ -855,10 +929,15 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 					partJID = chatID
 				}
 				e.saveMessage(r.name, msgID, chatID, name, partJID, chatID, fromMe, em, ts, unread, archived, pinned, isChan)
-				if em.msgType == "sticker" && em.protoB64 != "" && len(stickersToSync) < 40 {
-					stickersToSync = append(stickersToSync, struct {
-						msgID, mime, protoB64 string
-					}{msgID, em.mime, em.protoB64})
+				if em.sticker != nil {
+					meta := *em.sticker
+					if fromMe && meta.LastSentTS == 0 {
+						meta.LastSentTS = ts
+					}
+					stickerBatch = append(stickerBatch, stickerIngest{Meta: meta, Recent: fromMe, Source: "message"})
+				}
+				if em.stickerPackID != "" {
+					discoveredPacks[em.stickerPackID] = em
 				}
 				syncedCount++
 			}
@@ -878,12 +957,18 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			}
 		}
 
-		if len(stickersToSync) > 0 {
+		e.ingestHistoryStickers(r, evt.Data.GetRecentStickers(), evt.Data.GetFavoriteStickers())
+		if len(stickerBatch) > 0 {
+			batch := stickerBatch
 			go func() {
-				for _, s := range stickersToSync {
-					e.downloadAndStoreMedia(r, s.msgID, "sticker", s.mime, s.protoB64, true)
-				}
+				result := e.ingestStickers(context.Background(), r, batch)
+				log.Printf("[%s] sticker message harvest: total=%d ready=%d failed=%d",
+					r.name, result.Total, result.Ready, result.Failed)
+				e.broadcastStickersUpdated(r, result, "history-messages")
 			}()
+		}
+		for _, em := range discoveredPacks {
+			e.discoverPackAsync(r, em.stickerPackID, em.stickerPackName, em.stickerPackPub, em.stickerPackDesc)
 		}
 
 		e.broadcast(wsEnvelope{
@@ -1083,9 +1168,13 @@ func (e *Engine) downloadAndStoreMedia(r *SessionRunner, msgID, msgType, mime, p
 	if isStickerLib || msgType == "sticker" {
 		_, _ = e.cacheDB.Exec(`
 			INSERT INTO stickers (sha256, session_name, local_path, mimetype, is_favorite, updated_at)
-			VALUES (?, ?, ?, ?, 1, ?)
-			ON CONFLICT(sha256) DO UPDATE SET updated_at = excluded.updated_at
+			VALUES (?, ?, ?, ?, 0, ?)
+			ON CONFLICT(sha256) DO UPDATE SET local_path = excluded.local_path, updated_at = excluded.updated_at
 		`, hashHex, r.name, localPath, mime, time.Now().Unix())
+		e.applyLibraryRelation(r.name, stickerIngest{
+			Meta: stickerMeta{SHA256: hashHex}, Source: "message",
+		})
+		_, _ = e.cacheDB.Exec(`DELETE FROM sticker_pending WHERE session_name = ? AND sha256 = ?`, r.name, hashHex)
 	}
 
 	return localPath, data, nil
@@ -1211,8 +1300,8 @@ func (e *Engine) handleSessionActions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleServeSticker(w http.ResponseWriter, r *http.Request) {
-	hash := strings.TrimPrefix(r.URL.Path, "/api/stickers/")
-	if len(hash) != 64 {
+	hash := strings.ToLower(strings.TrimPrefix(r.URL.Path, "/api/stickers/"))
+	if len(hash) != 64 || decodeStickerIndexHash(hash) != hash {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid sticker hash"})
 		return
 	}
@@ -1361,29 +1450,10 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		_, _ = w.Write(imgBytes)
 
 	case sub == "stickers":
-		rows, err := e.cacheDB.Query(`
-			SELECT sha256, local_path, mimetype, is_favorite
-			FROM stickers ORDER BY updated_at DESC LIMIT 60
-		`)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		defer rows.Close()
-		out := make([]map[string]any, 0)
-		for rows.Next() {
-			var hash, lp, mime string
-			var fav int
-			if rows.Scan(&hash, &lp, &mime, &fav) == nil {
-				out = append(out, map[string]any{
-					"sha256":     hash,
-					"localPath":  lp,
-					"mimetype":   mime,
-					"isFavorite": fav != 0,
-				})
-			}
-		}
-		writeJSON(w, http.StatusOK, out)
+		e.handleListStickers(w, r, sr)
+
+	case sub == "stickers/refresh":
+		e.handleRefreshStickers(w, r, sr)
 
 	case strings.HasPrefix(sub, "media/"):
 		msgID := strings.TrimPrefix(sub, "media/")
@@ -1707,17 +1777,33 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	case "sticker":
 		msgType = "sticker"
 		body = "[Stiker]"
-		waMsg = &waE2E.Message{
-			StickerMessage: &waE2E.StickerMessage{
-				URL:           proto.String(uploaded.URL),
-				DirectPath:    proto.String(uploaded.DirectPath),
-				MediaKey:      uploaded.MediaKey,
-				Mimetype:      proto.String("image/webp"),
-				FileEncSHA256: uploaded.FileEncSHA256,
-				FileSHA256:    uploaded.FileSHA256,
-				FileLength:    proto.Uint64(uint64(len(rawBytes))),
-			},
+		stickerMime := mime
+		if stickerMime != "image/webp" && stickerMime != "image/png" {
+			stickerMime = "image/webp"
 		}
+		mime = stickerMime
+		stkMsg := &waE2E.StickerMessage{
+			URL: proto.String(uploaded.URL), DirectPath: proto.String(uploaded.DirectPath),
+			MediaKey: uploaded.MediaKey, Mimetype: proto.String(stickerMime),
+			FileEncSHA256: uploaded.FileEncSHA256, FileSHA256: uploaded.FileSHA256,
+			FileLength:    proto.Uint64(uint64(len(rawBytes))),
+			StickerSentTS: proto.Int64(time.Now().Unix()),
+		}
+		sum := sha256.Sum256(rawBytes)
+		var animated, lottie, width, height int
+		if err := e.cacheDB.QueryRow(
+			`SELECT is_animated, is_lottie, width, height FROM stickers WHERE sha256 = ?`,
+			hex.EncodeToString(sum[:])).Scan(&animated, &lottie, &width, &height); err == nil {
+			stkMsg.IsAnimated = proto.Bool(animated != 0)
+			stkMsg.IsLottie = proto.Bool(lottie != 0)
+			if width > 0 {
+				stkMsg.Width = proto.Uint32(uint32(width))
+			}
+			if height > 0 {
+				stkMsg.Height = proto.Uint32(uint32(height))
+			}
+		}
+		waMsg = &waE2E.Message{StickerMessage: stkMsg}
 	case "voice", "audio":
 		msgType = "audio"
 		body = "[Voice Note]"
@@ -1785,9 +1871,11 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	if msgType == "sticker" {
 		_, _ = e.cacheDB.Exec(`
 			INSERT INTO stickers (sha256, session_name, local_path, mimetype, is_favorite, updated_at)
-			VALUES (?, ?, ?, ?, 1, ?)
-			ON CONFLICT(sha256) DO UPDATE SET updated_at = excluded.updated_at
+			VALUES (?, ?, ?, ?, 0, ?)
+			ON CONFLICT(sha256) DO UPDATE SET local_path = excluded.local_path, updated_at = excluded.updated_at
 		`, hashHex, sr.name, localPath, mime, time.Now().Unix())
+		e.markStickerSent(sr.name, hashHex, resp.Timestamp.Unix())
+		e.broadcastStickersUpdated(sr, stickerSyncResult{Total: 1, Ready: 1}, "sent")
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID, "mediaRef": localPath})

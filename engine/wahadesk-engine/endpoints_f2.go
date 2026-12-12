@@ -91,16 +91,18 @@ func (e *Engine) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{
-		"appstate_sync":    true,
-		"labels_sync":      false,
-		"group_info":       true,
-		"communities":      true,
-		"status_post":      true,
-		"receipts_ack":     true,
-		"calls_audio_1to1": false,
-		"calls_video_1to1": false,
-		"calls_group":      false,
-		"remote_waha":      false,
+		"appstate_sync":           true,
+		"labels_sync":             false,
+		"group_info":              true,
+		"communities":             true,
+		"status_post":             true,
+		"receipts_ack":            true,
+		"calls_audio_1to1":        false,
+		"calls_video_1to1":        false,
+		"calls_group":             false,
+		"remote_waha":             false,
+		"sticker_sync":            true,
+		"sticker_installed_packs": false,
 	})
 }
 

@@ -377,6 +377,34 @@ impl DemoStore {
         msg
     }
 
+    /// Demo sticker send (issue 5): local outbound sticker message.
+    pub(crate) fn append_outbound_sticker(
+        &mut self,
+        account_id: &str,
+        chat_id: &str,
+        sha256: &str,
+    ) -> Message {
+        self.next_msg_seq += 1;
+        let msg = Message {
+            account_id: account_id.to_string(),
+            message_id: format!("demo-sticker-out-{}", self.next_msg_seq),
+            chat_id: chat_id.to_string(),
+            direction: MessageDirection::Outbound,
+            msg_type: "sticker".to_string(),
+            body: "[Stiker]".to_string(),
+            media_ref: Some(sha256.to_string()),
+            ack: 2,
+            timestamp: Local::now().timestamp(),
+            sender_name: Some("Anda".to_string()),
+            ..Default::default()
+        };
+        self.messages_by_chat
+            .entry(chat_id.to_string())
+            .or_default()
+            .push(msg.clone());
+        msg
+    }
+
     pub(crate) fn react_message(&mut self, chat_id: &str, message_id: &str, emoji: &str) {
         if let Some(list) = self.messages_by_chat.get_mut(chat_id) {
             if let Some(m) = list.iter_mut().find(|m| m.message_id == message_id) {

@@ -16,8 +16,26 @@ use wahadesk_core::{
 use wahadesk_storage::{Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
     spawn_ws_listener, DownloadedMedia, KeyringStore, MessageDto, SendOutcome, StatusDto,
-    WahaClient, WsAuthMode, WsClientEvent, WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
+    StickerCountsDto, StickerDto, StickerPackDto, WahaClient, WsAuthMode, WsClientEvent,
+    WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
 };
+
+/// One sticker ready for the drawer; image is None for pending/failed
+/// stickers, which stay visible as placeholders with meta.error.
+pub struct LoadedSticker {
+    pub meta: StickerDto,
+    pub image: Option<egui::ColorImage>,
+}
+
+impl std::fmt::Debug for LoadedSticker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedSticker")
+            .field("sha256", &self.meta.sha256)
+            .field("state", &self.meta.state)
+            .field("has_image", &self.image.is_some())
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsConnectionState {
@@ -104,6 +122,7 @@ pub enum AppCommand {
         account_id: String,
         chat_id: String,
         sha256: String,
+        mimetype: String,
     },
     SendVoiceBytes {
         account_id: String,
@@ -123,6 +142,8 @@ pub enum AppCommand {
     },
     LoadStickers {
         account_id: String,
+        refresh: bool,
+        retry_failed: bool,
     },
     LoadStatuses {
         account_id: String,
@@ -361,7 +382,19 @@ pub enum AppEvent {
         chat_id: String,
         image: egui::ColorImage,
     },
-    StickersLoaded(Vec<(String, egui::ColorImage)>),
+    StickersLoaded {
+        items: Vec<LoadedSticker>,
+        packs: Vec<StickerPackDto>,
+        counts: StickerCountsDto,
+        total: usize,
+        append: bool,
+        done: bool,
+        error: Option<String>,
+    },
+    StickersFailed(String),
+    StickersSyncUpdated {
+        account_id: String,
+    },
     SessionStatusUpdated {
         account_id: String,
         status: String,
@@ -676,6 +709,10 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 handle_waha_ws_event(&storage, &inst_id, env, active_pair, &emit)
                                     .await;
 
+                                if ev_kind == "stickers.updated" {
+                                    let acc_id = format!("{inst_id}:{session_name}");
+                                    emit(AppEvent::StickersSyncUpdated { account_id: acc_id });
+                                }
                                 if ev_kind == "session.status" || ev_kind == "history.synced" {
                                     match new_status.as_deref() {
                                         Some("SCAN_QR_CODE") => {
@@ -1643,6 +1680,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 account_id,
                                 chat_id,
                                 sha256,
+                                mimetype,
                             } => {
                                 if let Err(e) = rate_limiter.check_and_record(&account_id) {
                                     emit(AppEvent::Error(e.to_string()));
@@ -1673,14 +1711,24 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 {
                                     {
                                         match client.download_sticker(&sha256).await {
-                                            Ok(bytes) => {
+                                            Ok(bytes) if !bytes.is_empty() => {
+                                                let mime = if mimetype == "image/png" {
+                                                    "image/png"
+                                                } else {
+                                                    "image/webp"
+                                                };
+                                                let filename = if mime == "image/png" {
+                                                    "sticker.png"
+                                                } else {
+                                                    "sticker.webp"
+                                                };
                                                 match client
                                                     .send_media(
                                                         &acc.session_name,
                                                         &chat_id,
                                                         "sticker",
-                                                        "sticker.webp",
-                                                        "image/webp",
+                                                        filename,
+                                                        mime,
                                                         &bytes,
                                                         "",
                                                     )
@@ -1725,6 +1773,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     Err(e) => emit(AppEvent::Error(format!("Gagal kirim stiker: {e}"))),
                                                 }
                                             }
+                                            Ok(_) => emit(AppEvent::Error(
+                                                "Gagal kirim stiker: file stiker kosong di cache.".into(),
+                                            )),
                                             Err(e) => emit(AppEvent::Error(format!("Gagal muat stiker: {e}"))),
                                         }
                                     }
@@ -2018,28 +2069,40 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     }
                                 }
                             }
-                            AppCommand::LoadStickers { account_id } => {
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
-                                    {
-                                        if let Ok(list) = client.list_stickers(&acc.session_name).await {
-                                            let mut decoded = Vec::new();
-                                            for item in list.into_iter().take(40) {
-                                                if let Ok(bytes) = client.download_sticker(&item.sha256).await {
-                                                    if let Some(img) = decode_color_image(&bytes) {
-                                                        decoded.push((item.sha256, img));
-                                                    }
-                                                }
-                                            }
-                                            emit(AppEvent::StickersLoaded(decoded));
-                                        }
+                            AppCommand::LoadStickers {
+                                account_id,
+                                refresh,
+                                retry_failed,
+                            } => {
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::StickersFailed(
+                                        "Akun tidak ditemukan; stiker tidak dapat dimuat.".into(),
+                                    ));
+                                    continue;
+                                };
+                                match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(client) => {
+                                        let evt_tx_bg = evt_tx.clone();
+                                        let ctx_bg = ctx.clone();
+                                        let sess = acc.session_name.clone();
+                                        tokio::spawn(async move {
+                                            run_load_stickers(
+                                                client, sess, refresh, retry_failed, evt_tx_bg,
+                                            )
+                                            .await;
+                                            ctx_bg.request_repaint();
+                                        });
                                     }
+                                    Err(e) => emit(AppEvent::StickersFailed(format!(
+                                        "Klien engine tidak tersedia; stiker tidak dapat dimuat ({e})."
+                                    ))),
                                 }
                             }
                             AppCommand::SearchLocal { account_id, query } => {
@@ -2798,6 +2861,121 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
     });
 
     WorkerHandle { cmd_tx, evt_rx }
+}
+
+/// Loads the whole sticker library progressively: every engine page,
+/// then parallel download/decode batches. No 40 cap, no silent failure.
+async fn run_load_stickers(
+    client: WahaClient,
+    session: String,
+    refresh: bool,
+    retry_failed: bool,
+    evt_tx: std_mpsc::Sender<AppEvent>,
+) {
+    let mut note: Option<String> = None;
+    if refresh {
+        match client.refresh_stickers(&session).await {
+            Ok(report) => {
+                note = Some(format!(
+                    "Sinkronisasi stiker berjalan di latar ({}); menampilkan cache saat ini, drawer diperbarui otomatis saat selesai.",
+                    report.status
+                ));
+            }
+            Err(e) => {
+                note = Some(format!(
+                    "Gagal memulai sinkronisasi stiker: {e}. Menampilkan cache yang ada."
+                ));
+            }
+        }
+    }
+    let page = match client.list_all_stickers(&session).await {
+        Ok(page) => page,
+        Err(e) => {
+            let _ = evt_tx.send(AppEvent::StickersFailed(format!(
+                "Gagal memuat daftar stiker: {e}"
+            )));
+            return;
+        }
+    };
+    if !refresh && retry_failed && (page.counts.failed > 0 || page.counts.pending > 0) {
+        if client.refresh_stickers(&session).await.is_ok() {
+            note = Some(format!(
+                "{} stiker belum terunduh; percobaan ulang berjalan di latar.",
+                page.counts.failed + page.counts.pending
+            ));
+        }
+    }
+    let total = page.items.len();
+    let counts = page.counts.clone();
+    let packs = page.packs.clone();
+    if total == 0 {
+        let _ = evt_tx.send(AppEvent::StickersLoaded {
+            items: Vec::new(), packs, counts, total: 0,
+            append: false, done: true, error: note,
+        });
+        return;
+    }
+    const BATCH: usize = 48;
+    const PARALLEL: usize = 8;
+    let chunks: Vec<Vec<StickerDto>> =
+        page.items.chunks(BATCH).map(|chunk| chunk.to_vec()).collect();
+    let chunk_count = chunks.len();
+    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+        let mut loaded: Vec<LoadedSticker> = Vec::with_capacity(chunk.len());
+        let mut pending: Vec<StickerDto> = Vec::new();
+        for meta in chunk {
+            if meta.is_ready() {
+                pending.push(meta);
+            } else {
+                loaded.push(LoadedSticker { meta, image: None });
+            }
+        }
+        let mut results: Vec<(usize, LoadedSticker)> = Vec::new();
+        let mut iter = pending.into_iter().enumerate().peekable();
+        while iter.peek().is_some() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, meta) in iter.by_ref().take(PARALLEL) {
+                let client = client.clone();
+                join_set.spawn(async move {
+                    let mut meta = meta;
+                    let image = match client.download_sticker(&meta.sha256).await {
+                        Ok(bytes) => match decode_color_image(&bytes) {
+                            Some(img) => Some(img),
+                            None => {
+                                meta.state = "failed".to_string();
+                                meta.error =
+                                    Some("File stiker tidak dapat didekode sebagai gambar.".into());
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            meta.state = "failed".to_string();
+                            meta.error =
+                                Some(format!("Gagal mengunduh stiker dari cache engine: {e}"));
+                            None
+                        }
+                    };
+                    (idx, LoadedSticker { meta, image })
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(pair) = joined {
+                    results.push(pair);
+                }
+            }
+        }
+        results.sort_by_key(|(idx, _)| *idx);
+        loaded.extend(results.into_iter().map(|(_, item)| item));
+        let _ = evt_tx.send(AppEvent::StickersLoaded {
+            items: loaded,
+            packs: if chunk_idx == 0 { packs.clone() } else { Vec::new() },
+            counts: counts.clone(),
+            total,
+            append: chunk_idx > 0,
+            done: chunk_idx + 1 == chunk_count,
+            error: if chunk_idx == 0 { note.clone() } else { None },
+        });
+    }
 }
 
 fn decode_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
