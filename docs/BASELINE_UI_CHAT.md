@@ -144,3 +144,18 @@ terpotong.
   `HarnessApp` (tick harness setelah render; `app_state.rs` tidak diubah
   untuk harness).
 - `scripts/extract_figcraft_spec.py`, `scripts/visual_diff.py`.
+
+## Hasil pengukuran 2026-12-12 (branch feat/ui-chat-parity)
+
+Screenshot demo release 1440×900 (hidden viewport + scheduled task
+interaktif, karena sesi SSH non-interaktif tidak merender GUI), dibandingkan
+ke golden FigCraft terkoreksi dengan `scripts/visual_diff.py`:
+
+| Layar | Keseluruhan | Rail | Sidebar | Header | Kanvas | Composer |
+|---|---|---|---|---|---|---|
+| 02 filter grup | 96,25% | 98,12% | 93,54% | 97,20% | 97,17% | 98,69% |
+| 03 Grup Demo Komunitas | 96,13% | 98,12% | 93,00% | 97,20% | 97,22% | 98,69% |
+| 12 menu opsi | 94,47% | 98,12% | 92,85% | 96,61% | 94,60% | 96,84% |
+
+Selisih terbesar di sidebar: data demo (waktu/preview/avatar inisial) belum
+identik 1:1 dengan golden dan ada chip "Daftar" ekstra WahaDesk.
