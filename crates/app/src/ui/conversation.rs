@@ -5,11 +5,12 @@ use wahadesk_core::MessageDirection;
 use crate::app_state::WahaDeskApp;
 use crate::theme::{
     font_regular, font_semibold, rgba_const, rich_medium, rich_regular, rich_semibold,
-    ACCENT_DANGER, ACCENT_GREEN, BG_DATE_PILL_ALT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_QUOTE_IN,
-    BG_SURFACE, BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_DANGER, ACCENT_GREEN, BG_DATE_PILL_ALT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_POPOVER,
+    BG_QUOTE_IN, BG_SURFACE, BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::anim::{
-    anim_bool, entrance, fade, DUR_DRAWER, DUR_HOVER, DUR_MESSAGE, DUR_POPOVER, DUR_TRAY,
+    anim_bool, anim_bool_asym, anim_hover, entrance, exit_alpha, fade, menu_pos, reduced_motion,
+    DUR_DRAWER, DUR_MENU, DUR_MENU_EXIT, DUR_MESSAGE, DUR_POPOVER, DUR_TRAY, DUR_TRAY_EXIT,
 };
 use crate::ui::avatar::draw_circle_avatar;
 use crate::ui::composer::{
@@ -258,11 +259,70 @@ fn cached_text_measure(
     measured
 }
 
+/// State menu konteks pesan custom (pengganti `context_menu` bawaan
+/// egui yang tidak bisa dianimasikan). Disimpan di data sementara egui
+/// agar tidak mengubah struct aplikasi; satu menu untuk seluruh panel.
+#[derive(Clone)]
+struct MessageMenuState {
+    chat_id: String,
+    msg_id: String,
+    /// Rect chevron, atau rect titik di posisi klik kanan.
+    anchor: egui::Rect,
+    /// Chevron: tepi kanan menu sejajar anchor. Klik kanan: tepi kiri
+    /// menu di titik klik.
+    align_right: bool,
+    opened_at: f64,
+    closing_since: Option<f64>,
+    menu_rect: Option<egui::Rect>,
+}
+
+fn message_menu_id() -> egui::Id {
+    egui::Id::new("wahadesk_message_context_menu")
+}
+
+fn load_message_menu(ctx: &egui::Context) -> Option<MessageMenuState> {
+    ctx.data_mut(|d| d.get_temp::<MessageMenuState>(message_menu_id()))
+}
+
+fn store_message_menu(ctx: &egui::Context, state: Option<MessageMenuState>) {
+    ctx.data_mut(|d| match state {
+        Some(st) => {
+            d.insert_temp(message_menu_id(), st);
+        }
+        None => {
+            d.remove::<MessageMenuState>(message_menu_id());
+        }
+    });
+}
+
+/// Mulai animasi keluar menu pesan bila sedang terbuka (dipakai Esc
+/// global / ganti tab dari app_state agar menu tidak tertinggal).
+pub(crate) fn message_menu_open(ctx: &egui::Context) -> bool {
+    load_message_menu(ctx).is_some_and(|st| st.closing_since.is_none())
+}
+
+pub(crate) fn close_message_menu(ctx: &egui::Context) {
+    if let Some(mut st) = load_message_menu(ctx) {
+        if st.closing_since.is_none() {
+            st.closing_since = Some(ctx.input(|i| i.time));
+            store_message_menu(ctx, Some(st));
+        }
+    }
+}
+
 /// WhatsApp-style context-menu row (full width, left-aligned label).
-fn menu_row(ui: &mut egui::Ui, label: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(216.0, 34.0), egui::Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, BG_HOVER_SUBTLE);
+/// Tinggi/baris tetap selama animasi menu agar target klik stabil;
+/// hanya alpha + hover (masuk 90/keluar 150 ms) yang bergerak.
+fn menu_row(ui: &mut egui::Ui, label: &str, alpha: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(224.0, 34.0), egui::Sense::click());
+    let hover_t = anim_hover(
+        ui.ctx(),
+        resp.id.with("wahadesk_msg_menu_row_hover"),
+        resp.hovered(),
+    );
+    if hover_t > 0.01 {
+        ui.painter()
+            .rect_filled(rect, 6.0, fade(BG_HOVER_SUBTLE, hover_t * alpha));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     ui.painter().text(
@@ -270,7 +330,7 @@ fn menu_row(ui: &mut egui::Ui, label: &str) -> bool {
         egui::Align2::LEFT_CENTER,
         label,
         font_regular(14.0),
-        TEXT_PRIMARY,
+        fade(TEXT_PRIMARY, alpha),
     );
     resp.clicked()
 }
@@ -777,23 +837,26 @@ impl WahaDeskApp {
                     self.show_attach_menu = false;
                     self.show_emoji_picker = false;
                 }
-                let sticker_t = anim_bool(
+                let sticker_t = anim_bool_asym(
                     ctx,
                     sticker_drawer_anim_id(),
                     self.show_sticker_drawer,
                     DUR_TRAY,
+                    DUR_TRAY_EXIT,
                 );
-                let emoji_t = anim_bool(
+                let emoji_t = anim_bool_asym(
                     ctx,
                     emoji_drawer_anim_id(),
                     self.show_emoji_picker,
                     DUR_TRAY,
+                    DUR_TRAY_EXIT,
                 );
-                let attach_t = anim_bool(
+                let attach_t = anim_bool_asym(
                     ctx,
                     attach_drawer_anim_id(),
                     self.show_attach_menu,
                     DUR_TRAY,
+                    DUR_TRAY_EXIT,
                 );
                 let selection_t = anim_bool(
                     ctx,
@@ -826,6 +889,27 @@ impl WahaDeskApp {
                 let mut deferred_enter_select: Option<String> = None;
                 let mut deferred_star: Option<(String, bool)> = None;
                 let mut deferred_cmds: Vec<AppCommand> = Vec::new();
+
+                // Menu konteks pesan: ganti chat / popover lain terbuka /
+                // mode pilih / Esc / scroll menutupnya (animasi keluar
+                // 100 ms dirender di baris pesan pemiliknya).
+                if let Some(mut st) = load_message_menu(ctx) {
+                    if st.chat_id != chat_id {
+                        store_message_menu(ctx, None);
+                    } else if st.closing_since.is_none()
+                        && now_secs > st.opened_at
+                        && (self.chat_options_open
+                            || self.sidebar_menu_open
+                            || self.profile_popover_open
+                            || self.label_filter_open
+                            || self.selection_mode
+                            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                            || ctx.input(|i| i.smooth_scroll_delta.y.abs() > 0.5))
+                    {
+                        st.closing_since = Some(now_secs);
+                        store_message_menu(ctx, Some(st));
+                    }
+                }
 
                 let unread_banner_idx =
                     compute_unread_banner_index(&self.messages, self.chat_initial_unread);
@@ -1672,8 +1756,9 @@ impl WahaDeskApp {
 
                                                 let bubble_rect = frame_resp.rect;
 
-                                                // Hover chevron (fade, DUR_HOVER) opening
-                                                // the message menu, like WhatsApp.
+                                                // Hover chevron (masuk 90/keluar 150 ms)
+                                                // membuka menu pesan custom dari rect
+                                                // chevron, seperti WhatsApp.
                                                 if !self.selection_mode {
                                                     let chev_rect = egui::Rect::from_min_size(
                                                         egui::pos2(
@@ -1691,7 +1776,7 @@ impl WahaDeskApp {
                                                         )),
                                                         egui::Sense::click(),
                                                     );
-                                                    let hover_t = anim_bool(
+                                                    let hover_t = anim_hover(
                                                         ctx,
                                                         egui::Id::new((
                                                             "bubble_hover",
@@ -1700,7 +1785,6 @@ impl WahaDeskApp {
                                                         )),
                                                         frame_resp.hovered()
                                                             || chev_resp.hovered(),
-                                                        DUR_HOVER,
                                                     );
                                                     if hover_t > 0.01 {
                                                         ui.painter().circle_filled(
@@ -1722,13 +1806,98 @@ impl WahaDeskApp {
                                                         .on_hover_text("Menu pesan")
                                                         .clicked()
                                                     {
-                                                        ctx.memory_mut(|m| {
-                                                            m.open_popup(
-                                                                frame_resp
-                                                                    .id
-                                                                    .with("context_menu"),
-                                                            )
-                                                        });
+                                                        // Toggle: chevron yang sama
+                                                        // menutup, chevron lain
+                                                        // memindahkan menu.
+                                                        match load_message_menu(ctx) {
+                                                            Some(mut st)
+                                                                if st.chat_id == chat_id
+                                                                    && st.msg_id
+                                                                        == msg.message_id
+                                                                    && st.closing_since
+                                                                        .is_none() =>
+                                                            {
+                                                                st.closing_since =
+                                                                    Some(now_secs);
+                                                                store_message_menu(
+                                                                    ctx,
+                                                                    Some(st),
+                                                                );
+                                                            }
+                                                            _ => {
+                                                                self.chat_options_open =
+                                                                    false;
+                                                                self.sidebar_menu_open =
+                                                                    false;
+                                                                self.profile_popover_open =
+                                                                    false;
+                                                                self.label_filter_open = false;
+                                                                store_message_menu(
+                                                                    ctx,
+                                                                    Some(MessageMenuState {
+                                                                        chat_id: chat_id
+                                                                            .clone(),
+                                                                        msg_id: msg
+                                                                            .message_id
+                                                                            .clone(),
+                                                                        anchor: chev_rect,
+                                                                        align_right: true,
+                                                                        opened_at: now_secs,
+                                                                        closing_since: None,
+                                                                        menu_rect: None,
+                                                                    }),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    // Klik kanan pada bubble membuka
+                                                    // menu yang sama dari titik klik
+                                                    // (kecuali klik di dalam menu
+                                                    // yang sedang terbuka).
+                                                    let secondary = ctx.input(|i| {
+                                                        i.pointer.button_clicked(
+                                                            egui::PointerButton::Secondary,
+                                                        )
+                                                    });
+                                                    if secondary {
+                                                        if let Some(pos) = ctx
+                                                            .input(|i| i.pointer.interact_pos())
+                                                        {
+                                                            let in_menu = load_message_menu(ctx)
+                                                                .and_then(|st| st.menu_rect)
+                                                                .is_some_and(|r| {
+                                                                    r.contains(pos)
+                                                                });
+                                                            if bubble_rect.contains(pos)
+                                                                && !in_menu
+                                                            {
+                                                                self.chat_options_open =
+                                                                    false;
+                                                                self.sidebar_menu_open =
+                                                                    false;
+                                                                self.profile_popover_open =
+                                                                    false;
+                                                                self.label_filter_open = false;
+                                                                store_message_menu(
+                                                                    ctx,
+                                                                    Some(MessageMenuState {
+                                                                        chat_id: chat_id
+                                                                            .clone(),
+                                                                        msg_id: msg
+                                                                            .message_id
+                                                                            .clone(),
+                                                                        anchor: egui::Rect::from_min_size(
+                                                                            pos,
+                                                                            egui::Vec2::ZERO,
+                                                                        ),
+                                                                        align_right: false,
+                                                                        opened_at: now_secs,
+                                                                        closing_since: None,
+                                                                        menu_rect: None,
+                                                                    }),
+                                                                );
+                                                            }
+                                                        }
                                                     }
                                                 }
 
@@ -1769,159 +1938,365 @@ impl WahaDeskApp {
                                                     );
                                                 }
 
-                                                // Context menu: reaction row + actions,
-                                                // WhatsApp popover styling within egui's
-                                                // built-in context_menu (no fade/scale
-                                                // animation available there).
-                                                frame_resp.context_menu(|ui| {
-                                                    ui.set_min_width(228.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                                        for emoji in
-                                                            ["👍", "❤️", "😂", "😮", "😢", "🙏"]
-                                                        {
-                                                            let (er, eresp) = ui
-                                                                .allocate_exact_size(
-                                                                    egui::vec2(34.0, 34.0),
-                                                                    egui::Sense::click(),
-                                                                );
-                                                            if eresp.hovered() {
-                                                                ui.painter().circle_filled(
-                                                                    er.center(),
-                                                                    16.0,
-                                                                    BG_HOVER_SUBTLE,
-                                                                );
-                                                                ui.ctx().set_cursor_icon(
-                                                                    egui::CursorIcon::PointingHand,
-                                                                );
-                                                            }
-                                                            ui.painter().text(
-                                                                er.center(),
-                                                                egui::Align2::CENTER_CENTER,
-                                                                emoji,
-                                                                font_regular(19.0),
-                                                                TEXT_PRIMARY,
-                                                            );
-                                                            if eresp
-                                                                .on_hover_text("Beri reaksi")
-                                                                .clicked()
-                                                            {
-                                                                if let Some(ref acc_id) =
-                                                                    active_acc
-                                                                {
-                                                                    deferred_cmds.push(
-                                                                        AppCommand::ReactMessage {
-                                                                            account_id: acc_id
-                                                                                .clone(),
-                                                                            chat_id: chat_id
-                                                                                .clone(),
-                                                                            message_id: msg
-                                                                                .message_id
-                                                                                .clone(),
-                                                                            sender_jid: msg
-                                                                                .sender_jid
-                                                                                .clone(),
-                                                                            emoji: emoji
-                                                                                .to_string(),
-                                                                        },
-                                                                    );
-                                                                }
-                                                                ui.close_menu();
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.separator();
-                                                    if menu_row(ui, "Balas") {
-                                                        deferred_reply = Some((
-                                                            msg.message_id.clone(),
-                                                            msg.sender_jid
-                                                                .clone()
-                                                                .unwrap_or_else(|| {
-                                                                    sender_display.clone()
-                                                                }),
-                                                            text.clone(),
-                                                        ));
-                                                        ui.close_menu();
-                                                    }
-                                                    if menu_row(
-                                                        ui,
-                                                        if msg.is_starred {
-                                                            "Lepas bintang"
-                                                        } else {
-                                                            "Bintangi"
-                                                        },
-                                                    ) {
-                                                        if let Some(ref acc_id) = active_acc {
-                                                            deferred_cmds.push(
-                                                                AppCommand::StarMessage {
-                                                                    account_id: acc_id.clone(),
-                                                                    chat_id: chat_id.clone(),
-                                                                    message_id: msg
-                                                                        .message_id
-                                                                        .clone(),
-                                                                    starred: !msg.is_starred,
-                                                                },
-                                                            );
-                                                            deferred_star = Some((
-                                                                msg.message_id.clone(),
-                                                                !msg.is_starred,
-                                                            ));
-                                                        }
-                                                        ui.close_menu();
-                                                    }
-                                                    if menu_row(ui, "Pilih pesan") {
-                                                        deferred_enter_select =
-                                                            Some(msg.message_id.clone());
-                                                        ui.close_menu();
-                                                    }
-                                                    if menu_row(ui, "Salin") {
-                                                        ctx.copy_text(text.clone());
-                                                        deferred_banner = Some(
-                                                            "Teks pesan disalin ke clipboard."
-                                                                .into(),
-                                                        );
-                                                        ui.close_menu();
-                                                    }
-                                                    if msg.msg_type != "text"
-                                                        && menu_row(ui, "Unduh / Buka Media")
+                                                // Menu konteks custom: baris reaksi + aksi
+                                                // yang sama persis seperti sebelumnya, kini
+                                                // Area Foreground dari titik asal dengan
+                                                // masuk 150 ms (fade + skala semu
+                                                // 0.94->1 + geser <=4 px dari anchor) dan
+                                                // keluar 100 ms. Rect baris final sejak
+                                                // frame pertama agar target klik stabil.
+                                                if let Some(mut st) = load_message_menu(ctx) {
+                                                    if st.chat_id == chat_id
+                                                        && st.msg_id == msg.message_id
                                                     {
-                                                        let fname = msg
-                                                            .file_name
-                                                            .as_deref()
-                                                            .unwrap_or(msg.body.as_str());
-                                                        if msg.msg_type == "document"
-                                                            && is_dangerous_executable_ext(fname)
-                                                        {
-                                                            deferred_danger_file =
-                                                                Some(fname.to_string());
-                                                        } else if let Some(ref acc_id) =
-                                                            active_acc
-                                                        {
-                                                            deferred_cmds.push(
-                                                                AppCommand::FetchMedia {
-                                                                    account_id: acc_id.clone(),
-                                                                    message_id: msg
-                                                                        .message_id
-                                                                        .clone(),
-                                                                    open_after: true,
-                                                                    thumb_only: false,
+                                                        let closing = st.closing_since;
+                                                        let alpha = match closing {
+                                                            Some(since) => exit_alpha(
+                                                                since,
+                                                                now_secs,
+                                                                if reduced_motion() {
+                                                                    0.0
+                                                                } else {
+                                                                    DUR_MENU_EXIT
+                                                                },
+                                                            ),
+                                                            None => {
+                                                                entrance(ctx, st.opened_at, DUR_MENU)
+                                                            }
+                                                        };
+                                                        if alpha <= 0.0 {
+                                                            store_message_menu(ctx, None);
+                                                        } else {
+                                                            if closing.is_some() {
+                                                                ctx.request_repaint();
+                                                            }
+                                                            let scale = 0.94 + 0.06 * alpha;
+                                                            let row_count = 5.0
+                                                                + if msg.msg_type != "text" {
+                                                                    1.0
+                                                                } else {
+                                                                    0.0
+                                                                };
+                                                            let menu_size = egui::vec2(
+                                                                240.0,
+                                                                8.0 + 34.0 + 9.0
+                                                                    + row_count * 34.0
+                                                                    + 8.0,
+                                                            );
+                                                            let (pos, _flip_x, flip_y) = menu_pos(
+                                                                st.anchor,
+                                                                menu_size,
+                                                                ctx.screen_rect(),
+                                                                st.align_right,
+                                                            );
+                                                            // Geser dari anchor: mulai 4 px
+                                                            // lebih dekat titik asal.
+                                                            let shift = egui::vec2(
+                                                                (st.anchor.center().x
+                                                                    - (pos.x + menu_size.x / 2.0))
+                                                                    .signum()
+                                                                    * 4.0
+                                                                    * (1.0 - alpha),
+                                                                if flip_y {
+                                                                    4.0 * (1.0 - alpha)
+                                                                } else {
+                                                                    -4.0 * (1.0 - alpha)
                                                                 },
                                                             );
+                                                            let menu_rect = egui::Rect::from_min_size(
+                                                                pos,
+                                                                menu_size,
+                                                            );
+                                                            st.menu_rect = Some(menu_rect);
+                                                            let mut close_now = false;
+                                                            egui::Area::new(egui::Id::new(
+                                                                "wahadesk_message_menu_area",
+                                                            ))
+                                                            .order(egui::Order::Foreground)
+                                                            .fixed_pos(pos + shift)
+                                                            .show(ctx, |ui| {
+                                                                // Latar diskalakan semu
+                                                                // (inset) menuju titik
+                                                                // asal; isi di rect final.
+                                                                let bg = egui::Rect::from_min_size(
+                                                                    egui::pos2(0.0, 0.0),
+                                                                    menu_size,
+                                                                )
+                                                                .shrink2(egui::vec2(
+                                                                    (1.0 - scale)
+                                                                        * menu_size.x
+                                                                        / 2.0,
+                                                                    (1.0 - scale)
+                                                                        * menu_size.y
+                                                                        / 2.0,
+                                                                ));
+                                                                let bg = bg.translate(ui.min_rect().min.to_vec2());
+                                                                ui.painter().rect_filled(
+                                                                    bg.translate(egui::vec2(0.0, 6.0)),
+                                                                    12.0,
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        0,
+                                                                        0,
+                                                                        0,
+                                                                        (110.0 * alpha) as u8,
+                                                                    ),
+                                                                );
+                                                                ui.painter().rect_filled(
+                                                                    bg,
+                                                                    12.0,
+                                                                    fade(BG_POPOVER, alpha),
+                                                                );
+                                                                ui.painter().rect_stroke(
+                                                                    bg,
+                                                                    12.0,
+                                                                    egui::Stroke::new(
+                                                                        1.0_f32,
+                                                                        fade(BORDER_SUBTLE, alpha),
+                                                                    ),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                egui::Frame::new()
+                                                                    .inner_margin(
+                                                                        egui::Margin::symmetric(8, 8),
+                                                                    )
+                                                                    .show(ui, |ui| {
+                                                                        ui.set_width(224.0);
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing =
+                                                                            egui::Vec2::ZERO;
+                                                                        if closing.is_some() {
+                                                                            ui.disable();
+                                                                        }
+                                                                        ui.horizontal(|ui| {
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .x = 0.0;
+                                                                            for emoji in [
+                                                                                "👍", "❤️", "😂",
+                                                                                "😮", "😢", "🙏",
+                                                                            ] {
+                                                                                let (er, eresp) = ui
+                                                                                    .allocate_exact_size(
+                                                                                        egui::vec2(
+                                                                                            37.0, 34.0,
+                                                                                        ),
+                                                                                        egui::Sense::click(),
+                                                                                    );
+                                                                                if eresp.hovered() {
+                                                                                    ui.painter()
+                                                                                        .circle_filled(
+                                                                                            er.center(),
+                                                                                            16.0,
+                                                                                            fade(
+                                                                                                BG_HOVER_SUBTLE,
+                                                                                                alpha,
+                                                                                            ),
+                                                                                        );
+                                                                                    ui.ctx()
+                                                                                        .set_cursor_icon(
+                                                                                            egui::CursorIcon::PointingHand,
+                                                                                        );
+                                                                                }
+                                                                                ui.painter().text(
+                                                                                    er.center(),
+                                                                                    egui::Align2::CENTER_CENTER,
+                                                                                    emoji,
+                                                                                    font_regular(19.0),
+                                                                                    fade(
+                                                                                        TEXT_PRIMARY,
+                                                                                        alpha,
+                                                                                    ),
+                                                                                );
+                                                                                if eresp
+                                                                                    .on_hover_text(
+                                                                                        "Beri reaksi",
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    if let Some(
+                                                                                        ref acc_id,
+                                                                                    ) = active_acc
+                                                                                    {
+                                                                                        deferred_cmds.push(
+                                                                                            AppCommand::ReactMessage {
+                                                                                                account_id: acc_id.clone(),
+                                                                                                chat_id: chat_id.clone(),
+                                                                                                message_id: msg.message_id.clone(),
+                                                                                                sender_jid: msg.sender_jid.clone(),
+                                                                                                emoji: emoji.to_string(),
+                                                                                            },
+                                                                                        );
+                                                                                    }
+                                                                                    close_now = true;
+                                                                                }
+                                                                            }
+                                                                        });
+                                                                        ui.add_space(4.0);
+                                                                        let (div, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                egui::vec2(224.0, 1.0),
+                                                                                egui::Sense::hover(),
+                                                                            );
+                                                                        ui.painter().rect_filled(
+                                                                            div,
+                                                                            0.0,
+                                                                            fade(
+                                                                                BORDER_SUBTLE,
+                                                                                alpha,
+                                                                            ),
+                                                                        );
+                                                                        ui.add_space(4.0);
+                                                                        if menu_row(ui, "Balas", alpha) {
+                                                                            deferred_reply = Some((
+                                                                                msg.message_id
+                                                                                    .clone(),
+                                                                                msg.sender_jid
+                                                                                    .clone()
+                                                                                    .unwrap_or_else(
+                                                                                        || {
+                                                                                            sender_display
+                                                                                                .clone()
+                                                                                        },
+                                                                                    ),
+                                                                                text.clone(),
+                                                                            ));
+                                                                            close_now = true;
+                                                                        }
+                                                                        if menu_row(
+                                                                            ui,
+                                                                            if msg.is_starred {
+                                                                                "Lepas bintang"
+                                                                            } else {
+                                                                                "Bintangi"
+                                                                            },
+                                                                            alpha,
+                                                                        ) {
+                                                                            if let Some(ref acc_id) =
+                                                                                active_acc
+                                                                            {
+                                                                                deferred_cmds.push(
+                                                                                    AppCommand::StarMessage {
+                                                                                        account_id: acc_id
+                                                                                            .clone(),
+                                                                                        chat_id: chat_id
+                                                                                            .clone(),
+                                                                                        message_id: msg
+                                                                                            .message_id
+                                                                                            .clone(),
+                                                                                        starred: !msg
+                                                                                            .is_starred,
+                                                                                    },
+                                                                                );
+                                                                                deferred_star = Some((
+                                                                                    msg.message_id
+                                                                                        .clone(),
+                                                                                    !msg.is_starred,
+                                                                                ));
+                                                                            }
+                                                                            close_now = true;
+                                                                        }
+                                                                        if menu_row(
+                                                                            ui,
+                                                                            "Pilih pesan",
+                                                                            alpha,
+                                                                        ) {
+                                                                            deferred_enter_select =
+                                                                                Some(
+                                                                                    msg.message_id
+                                                                                        .clone(),
+                                                                                );
+                                                                            close_now = true;
+                                                                        }
+                                                                        if menu_row(ui, "Salin", alpha) {
+                                                                            ctx.copy_text(
+                                                                                text.clone(),
+                                                                            );
+                                                                            deferred_banner = Some(
+                                                                                "Teks pesan disalin ke clipboard."
+                                                                                    .into(),
+                                                                            );
+                                                                            close_now = true;
+                                                                        }
+                                                                        if msg.msg_type != "text"
+                                                                            && menu_row(
+                                                                                ui,
+                                                                                "Unduh / Buka Media",
+                                                                                alpha,
+                                                                            )
+                                                                        {
+                                                                            let fname = msg
+                                                                                .file_name
+                                                                                .as_deref()
+                                                                                .unwrap_or(
+                                                                                    msg.body
+                                                                                        .as_str(),
+                                                                                );
+                                                                            if msg.msg_type
+                                                                                == "document"
+                                                                                && is_dangerous_executable_ext(fname)
+                                                                            {
+                                                                                deferred_danger_file =
+                                                                                    Some(
+                                                                                        fname
+                                                                                            .to_string(),
+                                                                                    );
+                                                                            } else if let Some(
+                                                                                ref acc_id,
+                                                                            ) = active_acc
+                                                                            {
+                                                                                deferred_cmds.push(
+                                                                                    AppCommand::FetchMedia {
+                                                                                        account_id: acc_id.clone(),
+                                                                                        message_id: msg.message_id.clone(),
+                                                                                        open_after: true,
+                                                                                        thumb_only: false,
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                            close_now = true;
+                                                                        }
+                                                                        if menu_row(
+                                                                            ui,
+                                                                            "Info pesan",
+                                                                            alpha,
+                                                                        ) {
+                                                                            deferred_banner =
+                                                                                Some(format!(
+                                                                                    "Pengirim: {sender_display} | Tipe: {} | Waktu: {}",
+                                                                                    msg.msg_type,
+                                                                                    format_short_time_with_today(
+                                                                                        msg.timestamp,
+                                                                                        today
+                                                                                    )
+                                                                                ));
+                                                                            close_now = true;
+                                                                        }
+                                                                    });
+                                                            });
+                                                            // Klik luar (bukan klik pembuka
+                                                            // pada frame yang sama) menutup.
+                                                            if closing.is_none()
+                                                                && now_secs > st.opened_at
+                                                                && ctx.input(|i| {
+                                                                    i.pointer.any_click()
+                                                                })
+                                                                && !menu_rect.contains(
+                                                                    ctx.input(|i| {
+                                                                        i.pointer
+                                                                            .interact_pos()
+                                                                            .unwrap_or_default()
+                                                                    }),
+                                                                )
+                                                            {
+                                                                close_now = true;
+                                                            }
+                                                            if close_now && st.closing_since.is_none() {
+                                                                st.closing_since = Some(now_secs);
+                                                            }
+                                                            store_message_menu(ctx, Some(st));
                                                         }
-                                                        ui.close_menu();
                                                     }
-                                                    if menu_row(ui, "Info pesan") {
-                                                        deferred_banner = Some(format!(
-                                                            "Pengirim: {sender_display} | Tipe: {} | Waktu: {}",
-                                                            msg.msg_type,
-                                                            format_short_time_with_today(
-                                                                msg.timestamp,
-                                                                today
-                                                            )
-                                                        ));
-                                                        ui.close_menu();
-                                                    }
-                                                });
+                                                }
                                             });
                                         });
                                     });

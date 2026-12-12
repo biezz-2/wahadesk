@@ -7,7 +7,9 @@ use crate::theme::{
     BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W, TEXT_BRIGHT,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::anim::{anim_bool, anim_value, fade, lerp_color, DUR_HOVER, DUR_POPOVER, DUR_TAB};
+use crate::ui::anim::{
+    anim_bool, anim_hover, fade, lerp_color, popover_alpha, DUR_POPOVER, DUR_POPOVER_EXIT, DUR_TAB,
+};
 use crate::ui::avatar::{paint_circle_avatar, paint_stacked_community_avatar};
 use crate::ui::helpers::{format_short_time_with_today, BG_HEADER};
 use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
@@ -84,11 +86,10 @@ impl WahaDeskApp {
                                         egui::vec2(36.0, 36.0),
                                         egui::Sense::click(),
                                     );
-                                    let fab_t = anim_bool(
+                                    let fab_t = anim_hover(
                                         ui.ctx(),
                                         fab_resp.id.with("wahadesk_new_chat_fab_hover"),
                                         fab_resp.hovered(),
-                                        DUR_HOVER,
                                     );
                                     ui.painter().circle_filled(
                                         fab_r.center(),
@@ -229,17 +230,15 @@ impl WahaDeskApp {
                 });
                 let search_focused =
                     search_id.is_some() && ctx.memory(|m| m.focused()) == search_id;
-                let focus_t = anim_bool(
+                let focus_t = anim_hover(
                     ctx,
                     egui::Id::new("wahadesk_sidebar_search_focus"),
                     search_focused,
-                    DUR_HOVER,
                 );
-                let clear_t = anim_bool(
+                let clear_t = anim_hover(
                     ctx,
                     egui::Id::new("wahadesk_sidebar_search_clear"),
                     !self.search_query.is_empty(),
-                    DUR_HOVER,
                 );
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 4))
@@ -306,11 +305,10 @@ impl WahaDeskApp {
                                         },
                                     );
                                     if clear_t > 0.01 {
-                                        let x_hover_t = anim_bool(
+                                        let x_hover_t = anim_hover(
                                             ui.ctx(),
                                             x_resp.id.with("wahadesk_search_x_hover"),
                                             x_resp.hovered(),
-                                            DUR_HOVER,
                                         );
                                         if x_hover_t > 0.01 {
                                             ui.painter().circle_filled(
@@ -511,11 +509,10 @@ impl WahaDeskApp {
                             egui::vec2(ui.available_width(), 46.0),
                             egui::Sense::click(),
                         );
-                        let ar_hover_t = anim_bool(
+                        let ar_hover_t = anim_hover(
                             ui.ctx(),
                             egui::Id::new("wahadesk_archived_row_hover"),
                             aresp.hovered(),
-                            DUR_HOVER,
                         );
                         if ar_hover_t > 0.01 {
                             ui.painter()
@@ -669,11 +666,10 @@ impl WahaDeskApp {
                                 egui::vec2(ui.available_width(), 68.0),
                                 egui::Sense::click(),
                             );
-                            let hover_t = anim_bool(
+                            let hover_t = anim_hover(
                                 ui.ctx(),
                                 egui::Id::new(("wahadesk_chat_row_hover", chat.chat_id.as_str())),
                                 row_resp.hovered(),
-                                DUR_HOVER,
                             );
                             // Seleksi tampil instan (tanpa fade masuk)
                             // agar highlight + hilangnya badge unread
@@ -1035,24 +1031,19 @@ impl WahaDeskApp {
                 }
             });
 
-        // F4-01: Sidebar More (⋮) Popover Menu — entrance fade+scale
-        // 0.96→1 selama DUR_POPOVER dari titik jangkar (tepi kanan tetap).
-        let menu_alpha = if self.sidebar_menu_open {
-            anim_bool(
-                ctx,
-                egui::Id::new("wahadesk_sidebar_menu_entrance"),
-                true,
-                DUR_POPOVER,
-            )
-        } else {
-            anim_value(
-                ctx,
-                egui::Id::new("wahadesk_sidebar_menu_entrance"),
-                0.0,
-                0.0,
-            )
-        };
-        if self.sidebar_menu_open {
+        // F4-01: Sidebar More Popover Menu — masuk fade+skala semu
+        // 0.96->1 selama DUR_POPOVER dari titik jangkar (tepi kanan
+        // tetap), keluar fade DUR_POPOVER_EXIT; selama fase keluar
+        // aksi klik diabaikan.
+        let menu_alpha = popover_alpha(
+            ctx,
+            "wahadesk_sidebar_menu_entrance",
+            self.sidebar_menu_open,
+            DUR_POPOVER,
+            DUR_POPOVER_EXIT,
+        );
+        if let Some(menu_alpha) = menu_alpha {
+            let menu_closing = !self.sidebar_menu_open;
             let menu_scale = 0.96 + 0.04 * menu_alpha;
             let mut close_menu = false;
             egui::Area::new(egui::Id::new("sidebar_more_menu"))
@@ -1079,14 +1070,13 @@ impl WahaDeskApp {
                             ];
                             for &(ic, lbl, code) in items {
                                 let (r, bresp) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 36.0 * menu_scale),
+                                    egui::vec2(ui.available_width(), 36.0),
                                     egui::Sense::click(),
                                 );
-                                let row_hover_t = anim_bool(
+                                let row_hover_t = anim_hover(
                                     ui.ctx(),
                                     bresp.id.with("wahadesk_sidebar_menu_row_hover"),
                                     bresp.hovered(),
-                                    DUR_HOVER,
                                 );
                                 if row_hover_t > 0.01 {
                                     ui.painter().rect_filled(
@@ -1133,7 +1123,7 @@ impl WahaDeskApp {
                                 } else {
                                     bresp
                                 };
-                                if bresp.clicked() {
+                                if bresp.clicked() && !menu_closing {
                                     match code {
                                         1 => self.show_new_chat = true,
                                         2 => {
@@ -1265,11 +1255,10 @@ fn filter_chip_rect(
         active,
         DUR_TAB,
     );
-    let hover_t = anim_bool(
+    let hover_t = anim_hover(
         ui.ctx(),
         egui::Id::new(("wahadesk_filter_chip_hover", salt)),
         resp.hovered(),
-        DUR_HOVER,
     );
     if hover_t > 0.01 && active_t < 0.99 {
         ui.painter().rect_filled(

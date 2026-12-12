@@ -1,5 +1,5 @@
 use crate::theme::*;
-use crate::ui::anim::{anim_bool, fade, lerp_color, DUR_HOVER, DUR_TAB};
+use crate::ui::anim::{anim_bool, anim_hover, fade, lerp_color, DUR_TAB};
 use crate::ui::avatar::paint_circle_avatar;
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::NavTab;
@@ -184,11 +184,10 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 let (av_rect, av_resp) =
                     ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                let av_t = anim_bool(
+                let av_t = anim_hover(
                     ui.ctx(),
                     av_resp.id.with("wahadesk_rail_profile_hover"),
                     av_resp.hovered() || params.profile_popover_open,
-                    DUR_HOVER,
                 );
                 if av_t > 0.01 {
                     ui.painter()
@@ -269,18 +268,17 @@ fn rail_icon_btn(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
     // Fase 4/5: latar aktif (putih 10%) crossfade antar item selama
-    // DUR_TAB, hover memudar selama DUR_HOVER, warna ikon ikut bertransisi.
+    // DUR_TAB, hover masuk 90/keluar 150 ms, warna ikon ikut bertransisi.
     let active_t = anim_bool(
         ui.ctx(),
         resp.id.with("wahadesk_rail_active"),
         active,
         DUR_TAB,
     );
-    let hover_t = anim_bool(
+    let hover_t = anim_hover(
         ui.ctx(),
         resp.id.with("wahadesk_rail_hover"),
         resp.hovered(),
-        DUR_HOVER,
     );
     if hover_t > 0.01 && active_t < 0.99 {
         ui.painter().circle_filled(

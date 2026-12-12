@@ -1,5 +1,5 @@
 use crate::theme::*;
-use crate::ui::anim::{anim_bool, anim_value, fade, DUR_HOVER, DUR_POPOVER};
+use crate::ui::anim::{anim_hover, fade, popover_alpha, DUR_POPOVER, DUR_POPOVER_EXIT};
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::{popover_outside_click_closes, popover_y};
 use eframe::egui;
@@ -45,21 +45,15 @@ pub const LABEL_COLOR_PALETTE: &[&str] = &[
     "#53A6FD", "#FFD279", "#21C063", "#00A884", "#FC9775", "#A791FF", "#53BDEB", "#FF72A1",
 ];
 
-/// Fase 5: progres entrance popover 0â†’1 selama `DUR_POPOVER`.
-///
-/// Mengembalikan `(alpha, skala)` dengan skala 0.96â†’1.0. egui tidak punya
-/// transform skala per-Area yang stabil, jadi skala diwujudkan dengan
-/// menskalakan lebar popover + tinggi baris dari titik jangkar (tepi kanan
-/// tetap menempel di anchor) dan alpha di-thread ke semua warna yang
-/// digambar manual. Saat tertutup state direset seketika (durasi 0) agar
-/// pembukaan berikutnya selalu menganimasi dari awal.
-fn popover_entrance(ctx: &egui::Context, id: &'static str, open: bool) -> (f32, f32) {
-    let t = if open {
-        anim_bool(ctx, egui::Id::new(id), true, DUR_POPOVER)
-    } else {
-        anim_value(ctx, egui::Id::new(id), 0.0, 0.0)
-    };
-    (t, 0.96 + 0.04 * t)
+/// Progres popover 0->1 masuk (`DUR_POPOVER` ease-out) dan 1->0 keluar
+/// (`DUR_POPOVER_EXIT` ease-in) lewat fase di data sementara egui
+/// (`popover_alpha`). Mengembalikan `None` bila tidak perlu dirender.
+/// Skala semu 0.96->1.0 mengikuti alpha; baris menu tetap di rect
+/// finalnya (lihat `menu_row`: tinggi tidak diskalakan lagi) agar
+/// target klik tidak bergeser selama animasi.
+fn popover_entrance(ctx: &egui::Context, id: &'static str, open: bool) -> Option<(f32, f32)> {
+    popover_alpha(ctx, id, open, DUR_POPOVER, DUR_POPOVER_EXIT)
+        .map(|alpha| (alpha, 0.96 + 0.04 * alpha))
 }
 
 pub fn parse_hex_color(hex: &str) -> egui::Color32 {
@@ -100,16 +94,18 @@ pub fn render_chat_options_popover(
     labels: &[ChatLabel],
     assigned_label_names: Option<&HashSet<String>>,
 ) -> ChatMenuAction {
-    if !*open {
+    // Fase keluar: tetap render fade-out 100 ms setelah `open` false,
+    // tetapi aksi klik diabaikan (lihat pengembalian di akhir).
+    let Some((alpha, scale)) = popover_entrance(ctx, "wahadesk_chat_options_entrance", *open)
+    else {
         sub.mute_open = false;
         sub.labels_open = false;
-        let _ = popover_entrance(ctx, "wahadesk_chat_options_entrance", false);
         return ChatMenuAction::None;
-    }
+    };
+    let closing = !*open;
 
     let mut action = ChatMenuAction::None;
     let mut close_menu = false;
-    let (alpha, scale) = popover_entrance(ctx, "wahadesk_chat_options_entrance", true);
     let pop_w = 248.0 * scale;
     // Estimasi tinggi untuk flip/clamp vertikal agar menu dari baris bawah
     // daftar tidak meluber keluar layar.
@@ -438,7 +434,11 @@ pub fn render_chat_options_popover(
             }
         });
 
-    action
+    if closing {
+        ChatMenuAction::None
+    } else {
+        action
+    }
 }
 
 pub enum LabelDropdownAction {
@@ -458,14 +458,14 @@ pub fn render_label_filter_dropdown(
     labels: &[ChatLabel],
     chat_labels: &HashMap<String, HashSet<String>>,
 ) -> LabelDropdownAction {
-    if !*open {
-        let _ = popover_entrance(ctx, "wahadesk_label_dropdown_entrance", false);
+    let Some((alpha, scale)) = popover_entrance(ctx, "wahadesk_label_dropdown_entrance", *open)
+    else {
         return LabelDropdownAction::None;
-    }
+    };
+    let closing = !*open;
 
     let mut action = LabelDropdownAction::None;
     let mut close_menu = false;
-    let (alpha, scale) = popover_entrance(ctx, "wahadesk_label_dropdown_entrance", true);
     let pop_w = 224.0 * scale;
     let est_h = (labels.len() as f32 + 2.0) * 38.0 + 24.0;
     let pop_y = popover_y(anchor.y, est_h, ctx.screen_rect().height()) - (1.0 - alpha) * 4.0;
@@ -512,14 +512,13 @@ pub fn render_label_filter_dropdown(
                         let dot_color = parse_hex_color(&lbl.color_hex);
 
                         let (r, row_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 38.0 * scale),
+                            egui::vec2(ui.available_width(), 38.0),
                             egui::Sense::click(),
                         );
-                        let hover_t = anim_bool(
+                        let hover_t = anim_hover(
                             ui.ctx(),
                             row_resp.id.with("wahadesk_label_row_hover"),
                             row_resp.hovered(),
-                            DUR_HOVER,
                         );
                         if is_sel {
                             ui.painter()
@@ -602,7 +601,11 @@ pub fn render_label_filter_dropdown(
             }
         });
 
-    action
+    if closing {
+        LabelDropdownAction::None
+    } else {
+        action
+    }
 }
 
 /// F6-08: Persistent "+ Daftar baru" modal (name + 8 colors).
@@ -688,15 +691,14 @@ fn menu_row(
     text_color: egui::Color32,
     has_submenu: bool,
     alpha: f32,
-    scale: f32,
+    _scale: f32,
 ) -> bool {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 38.0 * scale), egui::Sense::click());
-    let hover_t = anim_bool(
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 38.0), egui::Sense::click());
+    let hover_t = anim_hover(
         ui.ctx(),
         resp.id.with("wahadesk_menu_row_hover"),
         resp.hovered(),
-        DUR_HOVER,
     );
     if hover_t > 0.01 {
         ui.painter()
@@ -748,11 +750,10 @@ fn submenu_row(
 ) -> bool {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
-    let hover_t = anim_bool(
+    let hover_t = anim_hover(
         ui.ctx(),
         resp.id.with("wahadesk_submenu_row_hover"),
         resp.hovered(),
-        DUR_HOVER,
     );
     if hover_t > 0.01 {
         ui.painter()

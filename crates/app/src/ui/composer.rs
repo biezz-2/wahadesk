@@ -1,7 +1,9 @@
 use eframe::egui;
 
 use crate::theme::*;
-use crate::ui::anim::{anim_bool, fade, DUR_COMPOSER_ACTION, DUR_HOVER, DUR_TRAY};
+use crate::ui::anim::{
+    anim_bool, anim_bool_asym, anim_hover, fade, DUR_COMPOSER_ACTION, DUR_TRAY, DUR_TRAY_EXIT,
+};
 use crate::ui::helpers::truncate_preview;
 use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::message_bubble::measure_wrapped_text;
@@ -68,7 +70,7 @@ fn attach_row(ui: &mut egui::Ui, icon: Icon, label: &str, alpha: f32) -> bool {
 /// F4-16 & F4-17: Floating pill composer (52px pill r=26 #242626, footer
 /// margin 14, shadow blur 8 @0.20) with WhatsApp motion: emoji/attach
 /// drawers slide up + fade (DUR_TRAY), mic <-> send crossfades/scales
-/// (DUR_COMPOSER_ACTION), focus ring fades in (DUR_HOVER).
+/// (DUR_COMPOSER_ACTION), focus ring fades in/out (90/150 ms).
 #[allow(clippy::too_many_arguments)]
 pub fn render_composer_bar(
     ui: &mut egui::Ui,
@@ -102,8 +104,20 @@ pub fn render_composer_bar(
         *show_attach_menu = false;
     }
 
-    let emoji_t = anim_bool(&ctx, emoji_drawer_anim_id(), *show_emoji_picker, DUR_TRAY);
-    let attach_t = anim_bool(&ctx, attach_drawer_anim_id(), *show_attach_menu, DUR_TRAY);
+    let emoji_t = anim_bool_asym(
+        &ctx,
+        emoji_drawer_anim_id(),
+        *show_emoji_picker,
+        DUR_TRAY,
+        DUR_TRAY_EXIT,
+    );
+    let attach_t = anim_bool_asym(
+        &ctx,
+        attach_drawer_anim_id(),
+        *show_attach_menu,
+        DUR_TRAY,
+        DUR_TRAY_EXIT,
+    );
 
     // Quick Emoji Picker Tray above composer (slide-up + fade)
     if emoji_t > 0.01 {
@@ -506,12 +520,11 @@ pub fn render_composer_bar(
                     });
                 });
 
-            // Soft focus ring around the pill (fade in/out, DUR_HOVER)
-            let focus_t = anim_bool(
+            // Soft focus ring around the pill (fade masuk 90/keluar 150 ms)
+            let focus_t = anim_hover(
                 &ctx,
                 egui::Id::new("composer_focus_ring"),
                 input_focused,
-                DUR_HOVER,
             );
             if focus_t > 0.01 {
                 ui.painter().rect_stroke(

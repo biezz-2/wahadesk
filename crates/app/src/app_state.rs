@@ -3138,6 +3138,8 @@ impl WahaDeskApp {
                 self.assistant_ui.writing_help_open = false;
             } else if self.media_hub_open {
                 self.media_hub_open = false;
+            } else if crate::ui::conversation::message_menu_open(ctx) {
+                crate::ui::conversation::close_message_menu(ctx);
             } else if self.chat_options_open {
                 self.chat_options_open = false;
             } else if self.label_filter_open {
@@ -3489,11 +3491,12 @@ impl WahaDeskApp {
         }
         let drawer_open = !matches!(self.nav_tab, NavTab::Settings | NavTab::Status)
             && self.right_drawer != RightDrawerMode::None;
-        let drawer_t = crate::ui::anim::anim_bool(
+        let drawer_t = crate::ui::anim::anim_bool_asym(
             ctx,
             egui::Id::new("right_drawer_slide"),
             drawer_open,
             crate::ui::anim::DUR_DRAWER,
+            crate::ui::anim::DUR_DRAWER_EXIT,
         );
         if drawer_t > 0.01 {
             let drawer_mode = if drawer_open {
@@ -3596,8 +3599,11 @@ impl WahaDeskApp {
             }
         }
 
-        // WhatsApp-style tab crossfade: 160 ms fade over the content columns
-        // whenever the rail tab changes (rail itself stays solid).
+        // Transisi tab ala WhatsApp: crossfade 150 ms (DUR_TAB) di atas
+        // kolom konten saat tab rail berubah (rail tetap solid). Veil
+        // tidak pernah opak penuh dan bergeser 4 px, jadi konten baru
+        // langsung terlihat dan interaktif sejak frame pertama; veil
+        // hanya painter, tidak menangkap klik.
         {
             let now = ctx.input(|i| i.time);
             let tab_key = egui::Id::new("nav_tab_fade");
@@ -3618,7 +3624,8 @@ impl WahaDeskApp {
                     egui::pos2(screen.left() + crate::theme::NAV_RAIL_W, screen.top()),
                     screen.max,
                 );
-                let alpha = ((1.0 - t) * 255.0) as u8;
+                let alpha = ((1.0 - t) * 115.0) as u8;
+                let content = content.translate(egui::vec2((1.0 - t) * 4.0, 0.0));
                 ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::new("nav_tab_fade_overlay"),
@@ -3698,7 +3705,17 @@ impl WahaDeskApp {
         }
 
         // F3-07 & D1: Profile, Multi-Account & Connection Status Popover from Rail Avatar
-        if self.profile_popover_open {
+        // Masuk DUR_POPOVER, keluar DUR_POPOVER_EXIT (fade + geser 4 px);
+        // selama fase keluar aksi klik diabaikan.
+        let profile_alpha = crate::ui::anim::popover_alpha(
+            ctx,
+            "wahadesk_profile_popover_entrance",
+            self.profile_popover_open,
+            crate::ui::anim::DUR_POPOVER,
+            crate::ui::anim::DUR_POPOVER_EXIT,
+        );
+        if let Some(profile_alpha) = profile_alpha {
+            let profile_closing = !self.profile_popover_open;
             let mut close_pop = false;
             let mut switch_acc: Option<String> = None;
             let mut open_accounts = false;
@@ -3706,9 +3723,13 @@ impl WahaDeskApp {
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(
                     72.0,
-                    (self.profile_popover_anchor.y - 230.0).max(20.0),
+                    (self.profile_popover_anchor.y - 230.0).max(20.0) + (1.0 - profile_alpha) * 4.0,
                 ))
                 .show(ctx, |ui| {
+                    ui.set_opacity(profile_alpha);
+                    if profile_closing {
+                        ui.disable();
+                    }
                     let resp = egui::Frame::new()
                         .fill(theme::BG_POPOVER)
                         .corner_radius(egui::CornerRadius::same(12))
@@ -3803,7 +3824,7 @@ impl WahaDeskApp {
                         close_pop = true;
                     }
                 });
-            if let Some(aid) = switch_acc {
+            if let Some(aid) = switch_acc.filter(|_| !profile_closing) {
                 self.selected_account_id = Some(aid.clone());
                 self.selected_chat_id = None;
                 // Cache per chat_id tidak boleh bocor antar-akun.
@@ -3816,7 +3837,7 @@ impl WahaDeskApp {
                 // send_cmd SelectAccount memuat ulang label akun baru.
                 self.send_cmd(AppCommand::SelectAccount { account_id: aid });
             }
-            if open_accounts {
+            if open_accounts && !profile_closing {
                 self.nav_tab = NavTab::Settings;
                 self.settings_section = SettingsSection::AccountsAndDevices;
             }
