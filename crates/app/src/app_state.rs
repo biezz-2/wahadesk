@@ -165,6 +165,11 @@ pub(crate) struct WahaDeskApp {
     pub(crate) media_hub_ui: crate::ui::media_hub::MediaHubUiState,
     pub(crate) assistant_ui: crate::ui::assistant::AssistantUiState,
     pub(crate) calls_ui: crate::ui::calls::CallsUiState,
+    // F11-03: App-level Argon2id PIN lock screen
+    pub(crate) app_lock_enabled: bool,
+    pub(crate) app_locked: bool,
+    pub(crate) app_lock_pin_input: String,
+    pub(crate) app_lock_error: Option<String>,
 }
 
 impl WahaDeskApp {
@@ -291,6 +296,10 @@ impl WahaDeskApp {
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
             assistant_ui: crate::ui::assistant::AssistantUiState::default(),
             calls_ui: crate::ui::calls::CallsUiState::default(),
+            app_lock_enabled: false,
+            app_locked: false,
+            app_lock_pin_input: String::new(),
+            app_lock_error: None,
         }
     }
 
@@ -482,6 +491,10 @@ impl WahaDeskApp {
                 ];
                 ui_calls
             },
+            app_lock_enabled: false,
+            app_locked: false,
+            app_lock_pin_input: String::new(),
+            app_lock_error: None,
         }
     }
 
@@ -1441,6 +1454,12 @@ impl WahaDeskApp {
                     } else if key == "keep_archived" {
                         if let Some(v) = value {
                             self.keep_archived = v != "0" && v != "false";
+                        }
+                    } else if key == "app_lock_enabled" {
+                        let enabled = matches!(value.as_deref(), Some("1") | Some("true"));
+                        self.app_lock_enabled = enabled;
+                        if enabled && self.local_pin_hash.is_some() {
+                            self.app_locked = true;
                         }
                     }
                 }
@@ -2402,18 +2421,188 @@ impl eframe::App for WahaDeskApp {
 }
 
 impl WahaDeskApp {
+    pub(crate) fn try_unlock_app_with_pin(&mut self, pin: &str) -> bool {
+        let Some(ref hash) = self.local_pin_hash else {
+            self.app_locked = false;
+            return true;
+        };
+        if crate::pin_lock::verify_pin_argon2id(pin, hash) {
+            self.app_locked = false;
+            self.app_lock_pin_input.clear();
+            self.app_lock_error = None;
+            true
+        } else {
+            self.app_lock_error = Some("PIN salah. Coba lagi.".into());
+            false
+        }
+    }
+
+    /// F11-02: Cycles visible non-archived chats via Alt+Up / Alt+Down keyboard shortcut.
+    pub(crate) fn cycle_chat_selection(&mut self, delta: isize, window_focused: bool) {
+        let visible_ids: Vec<String> = self
+            .chats
+            .iter()
+            .filter(|c| !c.is_archived)
+            .map(|c| c.chat_id.clone())
+            .collect();
+        if visible_ids.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .selected_chat_id
+            .as_deref()
+            .and_then(|cur| visible_ids.iter().position(|id| id == cur))
+        {
+            Some(i) => (i as isize + delta).rem_euclid(visible_ids.len() as isize) as usize,
+            None => 0,
+        };
+        let next_id = visible_ids[next_idx].clone();
+        self.open_chat(next_id, window_focused);
+    }
+
+    /// F11-02: Global keyboard accessibility & shortcuts (Ctrl+F, Alt+Up/Down, Ctrl+L, Esc).
+    pub(crate) fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let (esc, ctrl_f, ctrl_l, alt_up, alt_down, window_focused) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::L),
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp),
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown),
+                i.focused,
+            )
+        });
+
+        if esc {
+            if self.pin_dialog.open {
+                self.pin_dialog.open = false;
+            } else if self.assistant_ui.writing_help_open {
+                self.assistant_ui.writing_help_open = false;
+            } else if self.media_hub_open {
+                self.media_hub_open = false;
+            } else if self.chat_options_open {
+                self.chat_options_open = false;
+            } else if self.label_filter_open {
+                self.label_filter_open = false;
+            } else if self.sidebar_menu_open {
+                self.sidebar_menu_open = false;
+            } else if self.profile_popover_open {
+                self.profile_popover_open = false;
+            } else if self.selection_mode {
+                self.selection_mode = false;
+                self.selected_message_ids.clear();
+            } else if self.right_drawer != RightDrawerMode::None {
+                self.right_drawer = RightDrawerMode::None;
+            } else {
+                self.show_sticker_drawer = false;
+                self.show_attach_menu = false;
+                self.show_emoji_picker = false;
+                self.confirm_wipe_all = false;
+                self.dangerous_file_warning = None;
+                self.ban_info_modal_open = false;
+            }
+        }
+
+        if ctrl_f && self.selected_chat_id.is_some() {
+            self.nav_tab = NavTab::Chats;
+            self.right_drawer = RightDrawerMode::SearchMessages;
+        }
+
+        if ctrl_l && self.local_pin_hash.is_some() {
+            self.app_lock_enabled = true;
+            self.app_locked = true;
+            self.app_lock_pin_input.clear();
+            self.app_lock_error = None;
+        }
+
+        if alt_up {
+            self.cycle_chat_selection(-1, window_focused);
+        } else if alt_down {
+            self.cycle_chat_selection(1, window_focused);
+        }
+    }
+
     pub(crate) fn render_ui(&mut self, ctx: &egui::Context) {
         self.drain_events(ctx);
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_sticker_drawer = false;
-            self.show_attach_menu = false;
-            self.show_emoji_picker = false;
-            self.sidebar_menu_open = false;
-            self.confirm_wipe_all = false;
-            self.dangerous_file_warning = None;
-            self.ban_info_modal_open = false;
+        // F11-03: Full-window Argon2id App Lock Screen — blocks ALL content until unlocked.
+        if self.app_locked && self.local_pin_hash.is_some() {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_SURFACE)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        egui::Frame::new()
+                            .fill(theme::BG_MEDIA_CARD)
+                            .corner_radius(egui::CornerRadius::same(16))
+                            .inner_margin(egui::Margin::same(28))
+                            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_DRAWER))
+                            .show(ui, |ui| {
+                                ui.set_width(360.0);
+                                ui.vertical_centered(|ui| {
+                                    crate::ui::icons::inline_icon(
+                                        ui,
+                                        crate::ui::icons::Icon::Lock,
+                                        32.0,
+                                        theme::ACCENT_GREEN,
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(theme::rich_bold(
+                                        "WahaDesk Terkunci",
+                                        20.0,
+                                        theme::TEXT_BRIGHT,
+                                    ));
+                                    ui.add_space(4.0);
+                                    ui.label(theme::rich_regular(
+                                        "Masukkan PIN Argon2id Anda untuk membuka aplikasi.",
+                                        13.0,
+                                        theme::TEXT_SECONDARY,
+                                    ));
+                                    ui.add_space(14.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.app_lock_pin_input)
+                                            .password(true)
+                                            .hint_text("Masukkan PIN (4–8 digit)")
+                                            .desired_width(240.0),
+                                    );
+                                    let submitted = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if let Some(ref err) = self.app_lock_error {
+                                        ui.add_space(6.0);
+                                        ui.label(theme::rich_regular(
+                                            err,
+                                            12.0,
+                                            theme::ACCENT_DANGER,
+                                        ));
+                                    }
+                                    ui.add_space(14.0);
+                                    let unlock_clicked = ui
+                                        .add(
+                                            egui::Button::new(theme::rich_semibold(
+                                                "Buka Kunci",
+                                                13.5,
+                                                egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
+                                            ))
+                                            .fill(theme::ACCENT_GREEN)
+                                            .corner_radius(egui::CornerRadius::same(18))
+                                            .min_size(egui::vec2(160.0, 38.0)),
+                                        )
+                                        .clicked();
+                                    if submitted || unlock_clicked {
+                                        let pin = self.app_lock_pin_input.clone();
+                                        self.try_unlock_app_with_pin(&pin);
+                                    }
+                                });
+                            });
+                    });
+                });
+            return;
         }
+
+        self.handle_global_shortcuts(ctx);
 
         if self.show_design_sheet {
             egui::CentralPanel::default()
@@ -3890,5 +4079,103 @@ mod tests {
         assert_eq!(app.calls_ui.history.len(), prev_len + 1);
         assert!(!app.calls_ui.machine.audio.capture_open);
         assert!(!app.calls_ui.machine.video.camera_open);
+    }
+
+    #[test]
+    fn f11_02_keyboard_shortcuts_ctrl_f_alt_arrows_and_esc() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        let mut app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        let initial_chat = app.selected_chat_id.clone();
+        assert!(initial_chat.is_some());
+
+        // Alt+Down switches to next visible chat; Alt+Up returns
+        app.cycle_chat_selection(1, true);
+        let next_chat = app.selected_chat_id.clone();
+        assert_ne!(next_chat, initial_chat);
+        app.cycle_chat_selection(-1, true);
+        assert_eq!(app.selected_chat_id, initial_chat);
+
+        // Ctrl+F opens SearchMessages right drawer; Esc closes it cleanly
+        let ctrl_f_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            events: vec![egui::Event::Key {
+                key: egui::Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(ctrl_f_input, |ctx| app.render_ui(ctx));
+        assert_eq!(app.right_drawer, RightDrawerMode::SearchMessages);
+
+        let esc_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input, |ctx| app.render_ui(ctx));
+        assert_eq!(app.right_drawer, RightDrawerMode::None);
+    }
+
+    #[test]
+    fn f11_03_app_lock_blocks_ui_until_argon2id_pin_verified() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        let mut app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        app.local_pin_hash = Some(crate::pin_lock::hash_pin_argon2id("9042").unwrap());
+        app.app_lock_enabled = true;
+        app.app_locked = true;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out_locked = ctx.run(raw, |ctx| app.render_ui(ctx));
+        assert!(!out_locked.shapes.is_empty());
+
+        // Wrong PIN keeps app locked
+        assert!(!app.try_unlock_app_with_pin("0000"));
+        assert!(app.app_locked);
+        assert!(app.app_lock_error.is_some());
+
+        // Correct Argon2id PIN unlocks cleanly
+        assert!(app.try_unlock_app_with_pin("9042"));
+        assert!(!app.app_locked);
+        assert!(app.app_lock_error.is_none());
     }
 }

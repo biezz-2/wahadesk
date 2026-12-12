@@ -377,7 +377,38 @@ pub fn render_login_screen(
                                 });
                             });
 
-                        ui.add_space(24.0);
+                        ui.add_space(20.0);
+
+                        // F11-05 & Lampiran A: Explicit unofficial-client onboarding disclaimer
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(0xFF, 0xF8, 0xE7))
+                            .corner_radius(egui::CornerRadius::same(14))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(0xD9, 0x77, 0x06),
+                            ))
+                            .inner_margin(egui::Margin::symmetric(20, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 40.0);
+                                ui.vertical(|ui| {
+                                    ui.label(rich_semibold(
+                                        "Pemberitahuan Klien Tidak Resmi (F11-05)",
+                                        13.0,
+                                        LOGIN_TEXT,
+                                    ));
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(rich_regular(
+                                            "WahaDesk adalah klien desktop WhatsApp tidak resmi dan tidak berafiliasi dengan WhatsApp/Meta. Menautkan akun ke klien tidak resmi memiliki risiko pembatasan sesuai Ketentuan Layanan WhatsApp. Chat dengan status Restricted Chat tetap tertahan di ponsel utama. Asisten AI dan Panggilan mati secara default; lihat docs/ASSISTANT_PRIVACY.md sebelum mengaktifkannya.",
+                                            12.0,
+                                            LOGIN_SUBTEXT,
+                                        ))
+                                        .wrap(),
+                                    );
+                                });
+                            });
+
+                        ui.add_space(16.0);
 
                         // F3-04: 2-line Footer with Lock icon
                         ui.label(rich_regular(
