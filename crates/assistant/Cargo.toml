@@ -14,5 +14,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+uuid.workspace = true
 wahadesk-core = { path = "../core" }
+wahadesk-storage = { path = "../storage" }
 wahadesk-waha-client = { path = "../waha-client" }

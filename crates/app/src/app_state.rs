@@ -163,6 +163,7 @@ pub(crate) struct WahaDeskApp {
     pub(crate) confirm_leave_group_id: Option<String>,
     pub(crate) chat_theme_idx: usize,
     pub(crate) media_hub_ui: crate::ui::media_hub::MediaHubUiState,
+    pub(crate) assistant_ui: crate::ui::assistant::AssistantUiState,
 }
 
 impl WahaDeskApp {
@@ -287,6 +288,7 @@ impl WahaDeskApp {
             confirm_leave_group_id: None,
             chat_theme_idx: 0,
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
+            assistant_ui: crate::ui::assistant::AssistantUiState::default(),
         }
     }
 
@@ -444,6 +446,7 @@ impl WahaDeskApp {
             confirm_leave_group_id: None,
             chat_theme_idx: 0,
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
+            assistant_ui: crate::ui::assistant::AssistantUiState::default(),
         }
     }
 
@@ -891,6 +894,22 @@ impl WahaDeskApp {
                         self.media_hub_items = items;
                     }
                 }
+                AppCommand::SaveAssistantProvider { .. } => {
+                    self.banner_info = Some("Penyedia Asisten tersimpan (mode demo).".into());
+                }
+                AppCommand::TestAssistantProvider { config, .. } => {
+                    let url = config
+                        .resolved_endpoint_url()
+                        .unwrap_or_else(|e| e.to_string());
+                    self.assistant_ui.provider_test_status = Some(format!(
+                        "Mode demo: konfigurasi valid menuju {url} (model: {}).",
+                        config.model
+                    ));
+                }
+                AppCommand::SetAssistantToolPolicy { .. }
+                | AppCommand::LoadAssistantAudit { .. }
+                | AppCommand::ClearAssistantAudit { .. }
+                | AppCommand::ClearAssistantHistory { .. } => {}
                 AppCommand::FetchAvatar { .. }
                 | AppCommand::FetchMedia { .. }
                 | AppCommand::LoadStatuses { .. }
@@ -1379,6 +1398,12 @@ impl WahaDeskApp {
                         }
                     }
                 }
+                AppEvent::AssistantProviderTested(msg) => {
+                    self.assistant_ui.provider_test_status = Some(msg);
+                }
+                AppEvent::AssistantAuditLoaded(rows) => {
+                    self.assistant_ui.audit_log = rows;
+                }
                 AppEvent::StatusNotice(msg) => {
                     self.banner_info = Some(msg);
                 }
@@ -1835,6 +1860,261 @@ impl WahaDeskApp {
         }
     }
 
+    pub(crate) fn handle_assistant_settings_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: crate::ui::assistant::settings::AssistantSettingsAction,
+    ) {
+        use crate::ui::assistant::settings::AssistantSettingsAction;
+        match action {
+            AssistantSettingsAction::ToggleAssistantEnabled(on) => {
+                self.feature_flags.assistant = on;
+                self.assistant_ui.policy.assistant_enabled = on;
+                if on {
+                    self.assistant_ui.policy.kill_switch_active = false;
+                }
+                self.banner_info = Some(if on {
+                    "Asisten AI diaktifkan (alat baca aktif; semua alat tulis tetap Mati).".into()
+                } else {
+                    "Asisten AI dinonaktifkan.".into()
+                });
+            }
+            AssistantSettingsAction::SaveProviderConfig => {
+                let key_opt = if self.assistant_ui.provider_api_key_draft.trim().is_empty() {
+                    None
+                } else {
+                    Some(std::mem::take(
+                        &mut self.assistant_ui.provider_api_key_draft,
+                    ))
+                };
+                self.assistant_ui.provider_cfg.consented_at = Some(Local::now().timestamp());
+                self.send_cmd(AppCommand::SaveAssistantProvider {
+                    config: self.assistant_ui.provider_cfg.clone(),
+                    api_key_opt: key_opt,
+                });
+            }
+            AssistantSettingsAction::TestProviderConnection => {
+                let key_opt = if self.assistant_ui.provider_api_key_draft.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.assistant_ui.provider_api_key_draft.clone())
+                };
+                self.assistant_ui.provider_test_status =
+                    Some("Menguji autentikasi, streaming, dan tool calling...".into());
+                self.send_cmd(AppCommand::TestAssistantProvider {
+                    config: self.assistant_ui.provider_cfg.clone(),
+                    api_key_opt: key_opt,
+                });
+            }
+            AssistantSettingsAction::SetToolMode { tool_name, mode } => {
+                self.assistant_ui.policy.set_tool_mode(&tool_name, mode);
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::SetAssistantToolPolicy {
+                        account_id: acc_id,
+                        tool_name,
+                        mode: mode.as_str().to_string(),
+                    });
+                }
+            }
+            AssistantSettingsAction::ToggleMcpServer(on) => {
+                self.feature_flags.assistant_mcp_server = on;
+                if on {
+                    let cfg = wahadesk_assistant_mcp::LocalMcpServerConfig::generate_random(18770);
+                    let preview: String = cfg.bearer_token.chars().take(8).collect();
+                    self.assistant_ui.mcp_running_addr = Some(format!("127.0.0.1:{}", cfg.port));
+                    self.assistant_ui.mcp_token_preview = Some(format!("{preview}…"));
+                    self.banner_info = Some(
+                        "Server MCP lokal dikonfigurasi (127.0.0.1 saja, token acak + konfirmasi UI)."
+                            .into(),
+                    );
+                } else {
+                    self.assistant_ui.mcp_running_addr = None;
+                    self.assistant_ui.mcp_token_preview = None;
+                    self.banner_info = Some("Server MCP lokal dimatikan.".into());
+                }
+            }
+            AssistantSettingsAction::ExportAuditLog => {
+                let exported: String = self
+                    .assistant_ui
+                    .audit_log
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "{} | {} | {} | {} | {}",
+                            a.created_at, a.tool_name, a.decision, a.outcome, a.args_summary
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ctx.copy_text(exported);
+                self.banner_info = Some("Log audit lokal disalin ke clipboard.".into());
+            }
+            AssistantSettingsAction::ClearAuditLog => {
+                self.assistant_ui.audit_log.clear();
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::ClearAssistantAudit { account_id: acc_id });
+                }
+            }
+            AssistantSettingsAction::DisableAndClearHistory => {
+                self.feature_flags.assistant = false;
+                self.feature_flags.assistant_mcp_server = false;
+                self.assistant_ui.policy.trigger_kill_switch();
+                self.assistant_ui.sessions = vec![crate::ui::assistant::UiAssistantSession {
+                    id: "sess-1".into(),
+                    title: "Sesi Baru".into(),
+                    messages: Vec::new(),
+                }];
+                self.assistant_ui.active_session_idx = 0;
+                self.assistant_ui.pending_approvals.clear();
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::ClearAssistantHistory { account_id: acc_id });
+                }
+                self.banner_info =
+                    Some("Asisten AI dimatikan dan seluruh riwayatnya telah dihapus.".into());
+            }
+            AssistantSettingsAction::None => {}
+        }
+    }
+
+    fn render_assistant_tab(&mut self, ctx: &egui::Context) {
+        let now_secs = ctx.input(|i| i.time);
+        let focused = ctx.input(|i| i.focused);
+        match crate::ui::assistant::panel::render_assistant_view(ctx, &mut self.assistant_ui) {
+            crate::ui::assistant::panel::AssistantPanelAction::SendPrompt(prompt) => {
+                if let Some(sess) = self
+                    .assistant_ui
+                    .sessions
+                    .get_mut(self.assistant_ui.active_session_idx)
+                {
+                    if sess.messages.is_empty() {
+                        sess.title = crate::ui::helpers::truncate_preview(&prompt, 26);
+                    }
+                    sess.messages
+                        .push(crate::ui::assistant::UiAssistantMessage {
+                            is_user: true,
+                            text: prompt.clone(),
+                            tool_cards: Vec::new(),
+                        });
+                    // Local responsive summary/citation preview using active chats/messages (never touches locked chats!)
+                    let mut unread_lines = Vec::new();
+                    for c in self
+                        .chats
+                        .iter()
+                        .filter(|c| !c.is_locked && !c.is_archived && c.unread_count > 0)
+                        .take(5)
+                    {
+                        unread_lines.push(format!(
+                            "- {} ({} belum dibaca): {}",
+                            c.name,
+                            c.unread_count,
+                            c.last_message_preview.as_deref().unwrap_or("")
+                        ));
+                    }
+                    let citation_hint = self
+                        .messages
+                        .last()
+                        .map(|m| format!("\n\nSumber: [msg:{}:{}]", m.chat_id, m.message_id))
+                        .unwrap_or_default();
+                    let reply = if unread_lines.is_empty() {
+                        format!(
+                            "Permintaan diterima ({}). Tidak ditemukan pesan belum dibaca dalam cakupan.{citation_hint}",
+                            self.assistant_ui.provider_cfg.model
+                        )
+                    } else {
+                        format!(
+                            "Ikhtisar obrolan belum dibaca (tidak menandai terbaca, chat terkunci dikecualikan):\n{}{citation_hint}",
+                            unread_lines.join("\n")
+                        )
+                    };
+                    self.assistant_ui.policy.mark_tainted(true);
+                    sess.messages
+                        .push(crate::ui::assistant::UiAssistantMessage {
+                            is_user: false,
+                            text: reply,
+                            tool_cards: vec![crate::ui::assistant::UiAssistantToolCard {
+                                tool_name: "get_unread".into(),
+                                summary:
+                                    "Dibaca tanpa menandai terbaca (chat terkunci dikecualikan)"
+                                        .into(),
+                                is_error: false,
+                            }],
+                        });
+                }
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::CancelStream => {
+                self.assistant_ui.streaming_in_flight = false;
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::NewSession => {
+                let idx = self.assistant_ui.sessions.len() + 1;
+                self.assistant_ui
+                    .sessions
+                    .push(crate::ui::assistant::UiAssistantSession {
+                        id: format!("sess-{idx}"),
+                        title: format!("Sesi #{idx}"),
+                        messages: Vec::new(),
+                    });
+                self.assistant_ui.active_session_idx = self.assistant_ui.sessions.len() - 1;
+                self.assistant_ui.policy.session_tainted = false;
+                self.assistant_ui.policy.session_read_chat_content = false;
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::SelectSession(i) => {
+                self.assistant_ui.active_session_idx = i;
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::ApproveTool { id, edited_body } => {
+                if let Some(pos) = self
+                    .assistant_ui
+                    .pending_approvals
+                    .iter()
+                    .position(|r| r.id == id)
+                {
+                    let req = self.assistant_ui.pending_approvals.remove(pos);
+                    let final_body = edited_body.unwrap_or(req.full_body);
+                    if req.tool_name == "send_message" {
+                        if let Some(acc_id) = self.selected_account_id.clone() {
+                            self.send_cmd(AppCommand::SendMessage {
+                                account_id: acc_id,
+                                chat_id: req.chat_id,
+                                text: final_body,
+                                reply_to: None,
+                            });
+                            self.banner_info =
+                                Some("Pesan yang disetujui manusia sedang dikirim.".into());
+                        }
+                    }
+                }
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::RejectTool { id } => {
+                self.assistant_ui.pending_approvals.retain(|r| r.id != id);
+                self.banner_info = Some("Tindakan asisten dibatalkan oleh pengguna.".into());
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::JumpToMessage {
+                chat_id,
+                message_id,
+            } => {
+                self.nav_tab = NavTab::Chats;
+                if self.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+                    self.open_chat(chat_id, focused);
+                }
+                self.scroll_to_message_id = Some(message_id.clone());
+                self.highlighted_message_id = Some((message_id, now_secs));
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::TriggerKillSwitch => {
+                self.feature_flags.assistant = false;
+                self.assistant_ui.policy.trigger_kill_switch();
+                self.assistant_ui.streaming_in_flight = false;
+                self.assistant_ui.pending_approvals.clear();
+                self.nav_tab = NavTab::Chats;
+                self.banner_info =
+                    Some("Kill Switch diaktifkan: Asisten dihentikan segera.".into());
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::OpenSettings => {
+                self.nav_tab = NavTab::Settings;
+                self.settings_section = SettingsSection::Assistant;
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::None => {}
+        }
+    }
+
     fn render_chats_view(&mut self, ctx: &egui::Context) {
         let today = Local::now().date_naive();
         let window_focused = ctx.input(|i| i.focused);
@@ -2197,12 +2477,36 @@ impl WahaDeskApp {
         match self.nav_tab {
             NavTab::Settings => self.render_settings_view(ctx),
             NavTab::Status => self.render_status_tab(ctx),
-            NavTab::Assistant | NavTab::Calls => {
+            NavTab::Assistant => self.render_assistant_tab(ctx),
+            NavTab::Calls => {
                 self.render_chats_view(ctx);
             }
             NavTab::Chats | NavTab::Channels | NavTab::Communities | NavTab::Archived => {
                 self.render_chats_view(ctx);
             }
+        }
+
+        // U6: Composer Writing Help modal (fills composer ONLY, NEVER auto-sends!)
+        match crate::ui::assistant::writing_help::render_writing_help_modal(
+            ctx,
+            &mut self.assistant_ui.writing_help_open,
+            &self.composer_text,
+            &self.assistant_ui.writing_help_result,
+        ) {
+            crate::ui::assistant::writing_help::WritingHelpAction::RunMode(mode) => {
+                self.assistant_ui.writing_help_result = Some(
+                    crate::ui::assistant::writing_help::apply_local_writing_help(
+                        &self.composer_text,
+                        mode,
+                    ),
+                );
+            }
+            crate::ui::assistant::writing_help::WritingHelpAction::InsertIntoComposer(txt) => {
+                self.composer_text = txt;
+                self.assistant_ui.writing_help_result = None;
+            }
+            crate::ui::assistant::writing_help::WritingHelpAction::Close
+            | crate::ui::assistant::writing_help::WritingHelpAction::None => {}
         }
 
         // F3-08: Assistant Activation Modal when clicked while assistant is disabled
@@ -2229,7 +2533,10 @@ impl WahaDeskApp {
                         if ui.button("Buka Setelan Asisten").clicked() {
                             self.assistant_activation_open = false;
                             self.nav_tab = NavTab::Settings;
-                            self.settings_section = SettingsSection::General;
+                            self.settings_section = SettingsSection::Assistant;
+                            if let Some(acc_id) = self.selected_account_id.clone() {
+                                self.send_cmd(AppCommand::LoadAssistantAudit { account_id: acc_id });
+                            }
                         }
                         if ui.button("Sembunyikan Ikon di Rail").clicked() {
                             self.show_assistant_rail_icon = false;
@@ -3230,5 +3537,70 @@ mod tests {
         // Close chat
         app.apply_chat_menu_action(ChatMenuAction::CloseChat);
         assert!(app.selected_chat_id.is_none());
+    }
+
+    #[test]
+    fn f9_assistant_ui_l18_l21_writing_help_and_approval_card_render_cleanly() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        crate::theme::apply_figcraft_dark_theme(&ctx);
+        let mut app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        // D2: Assistant MUST be disabled by default
+        assert!(!app.feature_flags.assistant);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        // Enable Assistant & render L18/L19/L20 settings subtabs
+        app.feature_flags.assistant = true;
+        app.assistant_ui.policy.assistant_enabled = true;
+        app.nav_tab = NavTab::Settings;
+        app.settings_section = SettingsSection::Assistant;
+        for st in [
+            crate::ui::assistant::AssistantSettingsSubtab::Provider,
+            crate::ui::assistant::AssistantSettingsSubtab::Tools,
+            crate::ui::assistant::AssistantSettingsSubtab::PrivacyAndAudit,
+        ] {
+            app.assistant_ui.subtab = st;
+            let out = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+            assert!(!out.shapes.is_empty());
+        }
+
+        // Render L21 Assistant panel with a pending F9-S03 Approval Card (with hidden char!)
+        app.nav_tab = NavTab::Assistant;
+        app.assistant_ui.policy.mark_tainted(true);
+        let appr = app.assistant_ui.policy.build_approval_request(
+            "appr-1",
+            "send_message",
+            "Joko Contoh",
+            "+62 800-0000-0006",
+            "628000000006@s.whatsapp.net",
+            "Halo\u{200B} Budi",
+            Some("Komunitas Demo".into()),
+            serde_json::json!({"chat_id":"628000000006@s.whatsapp.net","body":"Halo Budi"}),
+        );
+        assert!(appr.has_hidden_chars);
+        app.assistant_ui.pending_approvals.push(appr);
+        let out_l21 = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_l21.shapes.is_empty());
+
+        // U6 Writing Help rewrites draft locally and NEVER sends automatically
+        let before_msgs = app.messages.len();
+        let polished = crate::ui::assistant::writing_help::apply_local_writing_help(
+            "halo pak budi",
+            crate::ui::assistant::writing_help::WritingHelpMode::Polite,
+        );
+        assert!(polished.contains("Terima kasih"));
+        assert_eq!(app.messages.len(), before_msgs);
     }
 }

@@ -5,6 +5,7 @@ members = [
     "crates/storage",
     "crates/waha-client",
     "crates/assistant",
+    "crates/assistant-mcp",
     "crates/app",
 ]
 

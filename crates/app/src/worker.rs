@@ -215,6 +215,29 @@ pub enum AppCommand {
     LoadSetting {
         key: String,
     },
+    // F9 Assistant commands
+    SaveAssistantProvider {
+        config: wahadesk_assistant::ProviderConfig,
+        api_key_opt: Option<String>,
+    },
+    TestAssistantProvider {
+        config: wahadesk_assistant::ProviderConfig,
+        api_key_opt: Option<String>,
+    },
+    SetAssistantToolPolicy {
+        account_id: String,
+        tool_name: String,
+        mode: String,
+    },
+    LoadAssistantAudit {
+        account_id: String,
+    },
+    ClearAssistantAudit {
+        account_id: String,
+    },
+    ClearAssistantHistory {
+        account_id: String,
+    },
 }
 
 impl std::fmt::Debug for AppCommand {
@@ -363,6 +386,8 @@ pub enum AppEvent {
         key: String,
         value: Option<String>,
     },
+    AssistantProviderTested(String),
+    AssistantAuditLoaded(Vec<wahadesk_storage::AiAuditRecord>),
     StatusNotice(String),
     Error(String),
 }
@@ -2271,6 +2296,99 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                             AppCommand::LoadSetting { key } => {
                                 let value = storage.get_setting(&key).await.ok().flatten();
                                 emit(AppEvent::SettingLoaded { key, value });
+                            }
+                            AppCommand::SaveAssistantProvider {
+                                config,
+                                api_key_opt,
+                            } => {
+                                if let Some(key) = api_key_opt.filter(|s| !s.trim().is_empty()) {
+                                    if let Err(e) = wahadesk_assistant::store_provider_api_key(
+                                        &config.secret_ref,
+                                        key.trim(),
+                                    ) {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal menyimpan API key ke OS Keyring: {e}"
+                                        )));
+                                        continue;
+                                    }
+                                }
+                                let rec = wahadesk_storage::AiProviderRecord {
+                                    id: config.id.clone(),
+                                    name: config.name.clone(),
+                                    kind: config.kind.as_str().to_string(),
+                                    base_url: config.base_url.clone(),
+                                    model: config.model.clone(),
+                                    secret_ref: config.secret_ref.clone(),
+                                    supports_tools: true,
+                                    consented_at: Some(Utc::now().timestamp()),
+                                    created_at: Utc::now().timestamp(),
+                                };
+                                match storage.upsert_ai_provider(&rec).await {
+                                    Ok(()) => emit(AppEvent::StatusNotice(
+                                        "Penyedia Asisten AI tersimpan aman (API key di OS Keyring)."
+                                            .into(),
+                                    )),
+                                    Err(e) => emit(AppEvent::Error(e.to_string())),
+                                }
+                            }
+                            AppCommand::TestAssistantProvider {
+                                config,
+                                api_key_opt,
+                            } => {
+                                let secret = match api_key_opt.filter(|s| !s.trim().is_empty()) {
+                                    Some(raw) => wahadesk_assistant::ProviderSecret::new(raw),
+                                    None => wahadesk_assistant::load_provider_api_key(
+                                        &config.secret_ref,
+                                    )
+                                    .unwrap_or_default(),
+                                };
+                                match wahadesk_assistant::build_provider(config, secret) {
+                                    Ok(prov) => {
+                                        let evt_bg = evt_tx.clone();
+                                        let ctx_bg = ctx.clone();
+                                        tokio::spawn(async move {
+                                            let msg = match wahadesk_assistant::test_provider_connection(
+                                                prov.as_ref(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(rep) => format!("{} ({})", rep.message, rep.endpoint_url),
+                                                Err(e) => format!("Tes koneksi gagal: {e}"),
+                                            };
+                                            let _ = evt_bg.send(AppEvent::AssistantProviderTested(msg));
+                                            ctx_bg.request_repaint();
+                                        });
+                                    }
+                                    Err(e) => emit(AppEvent::AssistantProviderTested(format!(
+                                        "Konfigurasi tidak valid: {e}"
+                                    ))),
+                                }
+                            }
+                            AppCommand::SetAssistantToolPolicy {
+                                account_id,
+                                tool_name,
+                                mode,
+                            } => {
+                                let _ = storage
+                                    .upsert_tool_policy(&account_id, &tool_name, &mode)
+                                    .await;
+                            }
+                            AppCommand::LoadAssistantAudit { account_id } => {
+                                let rows = storage
+                                    .list_ai_audit(&account_id, 100)
+                                    .await
+                                    .unwrap_or_default();
+                                emit(AppEvent::AssistantAuditLoaded(rows));
+                            }
+                            AppCommand::ClearAssistantAudit { account_id } => {
+                                let _ = storage.clear_ai_audit(&account_id).await;
+                                emit(AppEvent::AssistantAuditLoaded(Vec::new()));
+                            }
+                            AppCommand::ClearAssistantHistory { account_id } => {
+                                let _ = storage.clear_assistant_history(&account_id).await;
+                                emit(AppEvent::StatusNotice(
+                                    "Riwayat percakapan asisten dihapus.".into(),
+                                ));
                             }
                         }
                     }

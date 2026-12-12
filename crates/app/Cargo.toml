@@ -23,6 +23,8 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true
+wahadesk-assistant = { path = "../assistant" }
+wahadesk-assistant-mcp = { path = "../assistant-mcp" }
 wahadesk-core = { path = "../core" }
 wahadesk-storage = { path = "../storage" }
 wahadesk-waha-client = { path = "../waha-client" }

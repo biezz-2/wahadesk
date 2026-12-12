@@ -72,6 +72,11 @@ impl WahaDeskApp {
                         "Retensi cache, rate limit, log keamanan",
                     ),
                     (
+                        SettingsSection::Assistant,
+                        "Asisten AI",
+                        "Penyedia OpenAI/Anthropic, alat, privasi & MCP",
+                    ),
+                    (
                         SettingsSection::Chats,
                         "Chats",
                         "Tema gelap & auto-download media",
@@ -425,6 +430,15 @@ impl WahaDeskApp {
                                 ));
                             }
                         }
+                    }
+                    SettingsSection::Assistant => {
+                        let act = crate::ui::assistant::settings::render_assistant_settings(
+                            ui,
+                            &mut self.assistant_ui,
+                            self.feature_flags.assistant,
+                            self.feature_flags.assistant_mcp_server,
+                        );
+                        self.handle_assistant_settings_action(ctx, act);
                     }
                     SettingsSection::Chats => {
                         ui.heading("Chats");
