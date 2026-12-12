@@ -1,8 +1,10 @@
 use eframe::egui;
 
 use crate::theme::*;
+use crate::ui::anim::{anim_bool, fade, DUR_COMPOSER_ACTION, DUR_HOVER, DUR_TRAY};
 use crate::ui::helpers::truncate_preview;
 use crate::ui::icons::{icon_button, paint_icon, Icon};
+use crate::ui::message_bubble::measure_wrapped_text;
 
 pub enum ComposerAction {
     None,
@@ -24,7 +26,49 @@ pub const QUICK_EMOJIS: &[&str] = &[
     "😀", "😂", "😊", "😍", "🙏", "👍", "🔥", "🎉", "❤️", "✅", "🤝", "📌", "💡", "😅", "🙌", "🚀",
 ];
 
-/// F4-16 & F4-17: Floating pill composer (`68px` footer, `52px` pill `r=26 #242626`, shadow blur 8 @0.20).
+/// Animation ids shared with `conversation.rs` (which reserves canvas space
+/// for the drawers, so it must read the same animation progress).
+pub fn emoji_drawer_anim_id() -> egui::Id {
+    egui::Id::new("composer_emoji_drawer")
+}
+pub fn attach_drawer_anim_id() -> egui::Id {
+    egui::Id::new("composer_attach_drawer")
+}
+pub fn sticker_drawer_anim_id() -> egui::Id {
+    egui::Id::new("composer_sticker_drawer")
+}
+
+/// One WhatsApp-style attach-menu row (icon + label, full-width hover).
+fn attach_row(ui: &mut egui::Ui, icon: Icon, label: &str, alpha: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(228.0, 40.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 8.0, fade(BG_HOVER_SUBTLE, alpha));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_icon(
+        ui,
+        icon,
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 22.0, rect.center().y),
+            egui::vec2(19.0, 19.0),
+        ),
+        fade(ICON_MUTED, alpha),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 44.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_regular(14.5),
+        fade(TEXT_PRIMARY, alpha),
+    );
+    resp.clicked()
+}
+
+/// F4-16 & F4-17: Floating pill composer (52px pill r=26 #242626, footer
+/// margin 14, shadow blur 8 @0.20) with WhatsApp motion: emoji/attach
+/// drawers slide up + fade (DUR_TRAY), mic <-> send crossfades/scales
+/// (DUR_COMPOSER_ACTION), focus ring fades in (DUR_HOVER).
 #[allow(clippy::too_many_arguments)]
 pub fn render_composer_bar(
     ui: &mut egui::Ui,
@@ -41,82 +85,117 @@ pub fn render_composer_bar(
     show_writing_help_btn: bool,
 ) -> ComposerAction {
     let mut action = ComposerAction::None;
+    let ctx = ui.ctx().clone();
 
-    // Quick Emoji Picker Tray above composer
-    if *show_emoji_picker {
+    // Esc closes any open drawer (C5-5).
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *show_emoji_picker = false;
+        *show_attach_menu = false;
+    }
+
+    let emoji_t = anim_bool(&ctx, emoji_drawer_anim_id(), *show_emoji_picker, DUR_TRAY);
+    let attach_t = anim_bool(&ctx, attach_drawer_anim_id(), *show_attach_menu, DUR_TRAY);
+
+    // Quick Emoji Picker Tray above composer (slide-up + fade)
+    if emoji_t > 0.01 {
+        ui.add_space((1.0 - emoji_t) * 10.0);
         egui::Frame::new()
-            .fill(BG_POPOVER)
-            .corner_radius(egui::CornerRadius::same(12))
-            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .inner_margin(egui::Margin::symmetric(14, 8))
+            .inner_margin(egui::Margin::symmetric(14, 0))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 32.0).max(200.0));
-                ui.horizontal_wrapped(|ui| {
-                    for &em in QUICK_EMOJIS {
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new(em).size(18.0)).frame(false))
-                            .clicked()
-                        {
-                            action = ComposerAction::InsertEmoji(em.to_string());
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Stiker").clicked() {
-                            *show_emoji_picker = false;
-                            action = ComposerAction::ToggleStickerDrawer;
-                        }
+                ui.set_opacity(emoji_t);
+                egui::Frame::new()
+                    .fill(BG_POPOVER)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            for &em in QUICK_EMOJIS {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new(em).size(18.0))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text("Sisipkan emoji")
+                                    .clicked()
+                                {
+                                    action = ComposerAction::InsertEmoji(em.to_string());
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Stiker").clicked() {
+                                        *show_emoji_picker = false;
+                                        action = ComposerAction::ToggleStickerDrawer;
+                                    }
+                                },
+                            );
+                        });
                     });
-                });
             });
-        ui.add_space(4.0);
+        ui.add_space(4.0 * emoji_t);
     }
 
-    // Attachment Popover Menu (+)
-    if *show_attach_menu {
+    // Attachment popover (+) as a WhatsApp-style vertical menu
+    if attach_t > 0.01 {
+        ui.add_space((1.0 - attach_t) * 10.0);
         egui::Frame::new()
-            .fill(BG_POPOVER)
-            .corner_radius(egui::CornerRadius::same(12))
-            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(14, 0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Foto / Video").clicked() {
-                        *show_attach_menu = false;
-                        action = ComposerAction::AttachMedia;
-                    }
-                    if ui.button("Dokumen").clicked() {
-                        *show_attach_menu = false;
-                        action = ComposerAction::AttachDocument;
-                    }
-                    if ui.button("Audio").clicked() {
-                        *show_attach_menu = false;
-                        action = ComposerAction::AttachAudio;
-                    }
-                    if ui.button("Stiker").clicked() {
-                        *show_attach_menu = false;
-                        action = ComposerAction::ToggleStickerDrawer;
-                    }
-                    if ui.small_button("Tutup").clicked() {
-                        *show_attach_menu = false;
-                    }
-                });
+                ui.set_opacity(attach_t);
+                egui::Frame::new()
+                    .fill(BG_POPOVER)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if attach_row(ui, Icon::Media, "Foto / Video", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::AttachMedia;
+                            }
+                            if attach_row(ui, Icon::Document, "Dokumen", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::AttachDocument;
+                            }
+                            if attach_row(ui, Icon::Volume, "Audio", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::AttachAudio;
+                            }
+                            if attach_row(ui, Icon::Emoji, "Stiker", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::ToggleStickerDrawer;
+                            }
+                        });
+                    });
             });
-        ui.add_space(4.0);
+        ui.add_space(4.0 * attach_t);
     }
 
-    // Outer 68px composer footer area
+    // Outer composer footer area (margin 14 left/right like WhatsApp)
     egui::Frame::new()
         .fill(BG_SURFACE)
-        .inner_margin(egui::Margin::symmetric(16, 8))
+        .inner_margin(egui::Margin::symmetric(14, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
             if let Some((_, rsender, rbody)) = reply_target {
+                let reply_t = anim_bool(
+                    &ctx,
+                    egui::Id::new("composer_reply_banner"),
+                    true,
+                    DUR_TRAY,
+                );
+                ui.add_space((1.0 - reply_t) * 6.0);
                 egui::Frame::new()
                     .fill(BG_ELEVATED)
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
+                        ui.set_opacity(reply_t);
                         ui.horizontal(|ui| {
                             ui.label(rich_medium(
                                 format!("Membalas {rsender}: {}", truncate_preview(rbody, 60)),
@@ -144,6 +223,15 @@ pub fn render_composer_bar(
                         });
                     });
                 ui.add_space(6.0);
+            } else {
+                // Keep the animation state primed so the next reply banner
+                // animates in instead of appearing instantly.
+                let _ = anim_bool(
+                    &ctx,
+                    egui::Id::new("composer_reply_banner"),
+                    false,
+                    DUR_TRAY,
+                );
             }
 
             if ambiguous_send_warning {
@@ -164,8 +252,9 @@ pub fn render_composer_bar(
                 return;
             }
 
-            // Floating 52px Pill (#242626, r=26, shadow blur 8 @0.20, pad 0/16, gap 14)
-            egui::Frame::new()
+            // Floating 52px Pill (#242626, r=26, shadow blur 8 @0.20)
+            let mut input_focused = false;
+            let pill = egui::Frame::new()
                 .fill(BG_INPUT)
                 .corner_radius(egui::CornerRadius::same(COMPOSER_PILL_RADIUS as u8))
                 .shadow(egui::epaint::Shadow {
@@ -174,14 +263,25 @@ pub fn render_composer_bar(
                     spread: 0,
                     color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 51),
                 })
-                .inner_margin(egui::Margin::symmetric(16, 8))
+                .inner_margin(egui::Margin::symmetric(8, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.set_min_height(COMPOSER_PILL_H - 16.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
                         if is_recording {
+                            // Pulsing record dot + elapsed (WhatsApp voice note bar)
+                            let now = ctx.input(|i| i.time);
+                            ctx.request_repaint();
+                            let pulse = 0.55 + 0.45 * ((now * 4.0).sin() as f32 * 0.5 + 0.5);
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(egui::vec2(22.0, 36.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                6.0,
+                                fade(ACCENT_DANGER, pulse),
+                            );
                             let mins = recording_elapsed_s / 60;
                             let secs = recording_elapsed_s % 60;
                             ui.label(rich_semibold(
@@ -210,7 +310,11 @@ pub fn render_composer_bar(
                                         action = ComposerAction::StopAndSendVoice;
                                     }
                                     ui.add_space(6.0);
-                                    if ui.button("Batal").clicked() {
+                                    if ui
+                                        .button("Batal")
+                                        .on_hover_text("Batalkan rekaman")
+                                        .clicked()
+                                    {
                                         action = ComposerAction::CancelVoiceRecord;
                                     }
                                 },
@@ -218,7 +322,7 @@ pub fn render_composer_bar(
                             return;
                         }
 
-                        // + Attach button
+                        // + Attach button (18px icon)
                         if icon_button(
                             ui,
                             Icon::Attach,
@@ -238,7 +342,7 @@ pub fn render_composer_bar(
                             *show_emoji_picker = false;
                         }
 
-                        // Emoji / Sticker button
+                        // Emoji / Sticker button (18px icon)
                         if icon_button(
                             ui,
                             Icon::Emoji,
@@ -259,7 +363,7 @@ pub fn render_composer_bar(
                             action = ComposerAction::ToggleEmojiPicker;
                         }
 
-                        // D6: Writing help ✨ button ONLY when assistant feature is enabled
+                        // D6: Writing help button ONLY when assistant feature is enabled
                         if show_writing_help_btn
                             && icon_button(
                                 ui,
@@ -275,21 +379,42 @@ pub fn render_composer_bar(
                             action = ComposerAction::OpenWritingHelp;
                         }
 
-                        // Multiline text input: Enter sends, Shift+Enter inserts newline (F4-16)
+                        // Multiline input: Enter sends, Shift+Enter newline.
+                        // Grows with measured wrapped rows up to ~5, then
+                        // the TextEdit scrolls internally.
                         let enter_without_shift = ui.input(|i| {
                             i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
                         });
-                        let right_reserve = 50.0;
+                        let right_reserve = 48.0;
                         let input_w = (ui.available_width() - right_reserve).max(120.0);
+                        let rows = if composer_text.is_empty() {
+                            1
+                        } else {
+                            composer_text
+                                .split('\n')
+                                .map(|line| {
+                                    measure_wrapped_text(
+                                        &ctx,
+                                        if line.is_empty() { " " } else { line },
+                                        font_regular(15.0),
+                                        input_w - 8.0,
+                                    )
+                                    .rows
+                                    .max(1)
+                                })
+                                .sum::<usize>()
+                                .clamp(1, 5)
+                        };
                         let edit = ui.add_enabled(
                             !sending_in_flight,
                             egui::TextEdit::multiline(composer_text)
                                 .frame(false)
-                                .desired_rows(1)
+                                .desired_rows(rows)
                                 .desired_width(input_w)
-                                .hint_text("Ketik pesan")
-                                .font(font_regular(14.0)),
+                                .hint_text(rich_regular("Ketik pesan", 15.0, TEXT_SECONDARY))
+                                .font(font_regular(15.0)),
                         );
+                        input_focused = edit.has_focus();
                         if edit.has_focus() && enter_without_shift && !composer_text.trim().is_empty()
                         {
                             // Remove trailing newline inserted by Enter before sending
@@ -301,44 +426,89 @@ pub fn render_composer_bar(
                             }
                         }
 
-                        // Right action: Send circle (#21C063) when text non-empty, Mic icon when empty
+                        // Right action: mic <-> green send crossfade/scale
+                        let has_text = !composer_text.trim().is_empty();
+                        let send_t = anim_bool(
+                            &ctx,
+                            egui::Id::new("composer_send_action"),
+                            has_text,
+                            DUR_COMPOSER_ACTION,
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !composer_text.trim().is_empty() {
-                                let (send_r, send_resp) = ui.allocate_exact_size(
-                                    egui::vec2(36.0, 36.0),
-                                    egui::Sense::click(),
+                            let (act_r, act_resp) =
+                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+                            // Mic (fades/scales out as text appears)
+                            if send_t < 0.99 {
+                                if act_resp.hovered() && !has_text {
+                                    ui.painter().circle_filled(
+                                        act_r.center(),
+                                        18.0,
+                                        fade(BG_HOVER_SUBTLE, 1.0 - send_t),
+                                    );
+                                }
+                                let mic_sz = 18.0 * (0.8 + 0.2 * (1.0 - send_t));
+                                paint_icon(
+                                    ui,
+                                    Icon::Mic,
+                                    egui::Rect::from_center_size(
+                                        act_r.center(),
+                                        egui::vec2(mic_sz, mic_sz),
+                                    ),
+                                    fade(ICON_MUTED, 1.0 - send_t),
                                 );
-                                ui.painter().circle_filled(send_r.center(), 18.0, ACCENT_GREEN);
+                            }
+                            // Send (green circle scales/fades in)
+                            if send_t > 0.01 {
+                                let radius = 18.0 * (0.55 + 0.45 * send_t);
+                                ui.painter().circle_filled(
+                                    act_r.center(),
+                                    radius,
+                                    fade(ACCENT_GREEN, send_t),
+                                );
+                                let icon_sz = 16.0 * (0.7 + 0.3 * send_t);
                                 paint_icon(
                                     ui,
                                     Icon::Send,
                                     egui::Rect::from_center_size(
-                                        send_r.center(),
-                                        egui::vec2(16.0, 16.0),
+                                        act_r.center(),
+                                        egui::vec2(icon_sz, icon_sz),
                                     ),
-                                    egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
+                                    fade(egui::Color32::from_rgb(0x0A, 0x0A, 0x0A), send_t),
                                 );
-                                if !sending_in_flight
-                                    && send_resp.on_hover_text("Kirim pesan (Enter)").clicked()
-                                {
-                                    action = ComposerAction::SendText;
+                            }
+                            let tip = if has_text {
+                                "Kirim pesan (Enter)"
+                            } else {
+                                "Rekam pesan suara (Voice Note)"
+                            };
+                            if act_resp.on_hover_text(tip).clicked() {
+                                if has_text {
+                                    if !sending_in_flight {
+                                        action = ComposerAction::SendText;
+                                    }
+                                } else {
+                                    action = ComposerAction::StartVoiceRecord;
                                 }
-                            } else if icon_button(
-                                ui,
-                                Icon::Mic,
-                                18.0,
-                                egui::vec2(36.0, 36.0),
-                                ICON_MUTED,
-                                BG_HOVER_SUBTLE,
-                                "Rekam pesan suara (Voice Note)",
-                            )
-                            .clicked()
-                            {
-                                action = ComposerAction::StartVoiceRecord;
                             }
                         });
                     });
                 });
+
+            // Soft focus ring around the pill (fade in/out, DUR_HOVER)
+            let focus_t = anim_bool(
+                &ctx,
+                egui::Id::new("composer_focus_ring"),
+                input_focused,
+                DUR_HOVER,
+            );
+            if focus_t > 0.01 {
+                ui.painter().rect_stroke(
+                    pill.response.rect,
+                    egui::CornerRadius::same(COMPOSER_PILL_RADIUS as u8),
+                    egui::Stroke::new(1.0_f32, fade(ACCENT_GREEN, 0.45 * focus_t)),
+                    egui::StrokeKind::Inside,
+                );
+            }
         });
 
     action

@@ -354,6 +354,14 @@ pub fn rich_bold(text: impl Into<String>, size: f32, color: Color32) -> RichText
     RichText::new(text).font(font_bold(size)).color(color)
 }
 
+/// Animation duration tokens (seconds), WhatsApp-like motion spec:
+/// ease-out, no bounce, 120-200 ms. See docs/DEVIATIONS.md DEV-09.
+pub const ANIM_FAST: f32 = 0.12;
+pub const ANIM_BASE: f32 = 0.16;
+pub const ANIM_SLOW: f32 = 0.20;
+pub const ANIM_POPOVER: f32 = 0.14;
+pub const ANIM_TRAY: f32 = 0.18;
+
 pub fn apply_figcraft_dark_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_SURFACE;
@@ -374,6 +382,18 @@ pub fn apply_figcraft_dark_theme(ctx: &egui::Context) {
         color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
     };
     ctx.set_visuals(visuals);
+    // WhatsApp-like thin floating scrollbars that do not shift layout.
+    ctx.style_mut(|style| {
+        style.spacing.scroll.bar_width = 6.0;
+        style.spacing.scroll.bar_inner_margin = 2.0;
+        style.spacing.scroll.bar_outer_margin = 2.0;
+        style.spacing.scroll.handle_min_length = 32.0;
+        style.spacing.scroll.floating = true;
+        style.spacing.scroll.floating_allocated_width = 0.0;
+        style.spacing.scroll.floating_width = 6.0;
+        // egui built-in widget animations (hover etc.) at WhatsApp pace.
+        style.animation_time = 0.12;
+    });
 }
 
 #[cfg(test)]

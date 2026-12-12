@@ -1,3 +1,4 @@
+pub mod anim;
 pub mod archived_view;
 pub mod assistant;
 pub mod avatar;

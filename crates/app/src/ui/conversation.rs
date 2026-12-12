@@ -4,24 +4,260 @@ use wahadesk_core::MessageDirection;
 
 use crate::app_state::WahaDeskApp;
 use crate::theme::{
-    rgba_const, rich_medium, rich_regular, rich_semibold, ACCENT_DANGER, ACCENT_GREEN,
-    BG_DATE_PILL_ALT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_QUOTE_IN, BG_SURFACE, BORDER_SUBTLE,
-    ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
+    font_regular, font_semibold, rgba_const, rich_medium, rich_regular, rich_semibold,
+    ACCENT_DANGER, ACCENT_GREEN, BG_DATE_PILL_ALT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_QUOTE_IN,
+    BG_SURFACE, BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use crate::ui::anim::{
+    anim_bool, entrance, fade, DUR_DRAWER, DUR_HOVER, DUR_MESSAGE, DUR_POPOVER, DUR_TRAY,
 };
 use crate::ui::avatar::draw_circle_avatar;
-use crate::ui::composer::{render_composer_bar, ComposerAction};
+use crate::ui::composer::{
+    attach_drawer_anim_id, emoji_drawer_anim_id, render_composer_bar, sticker_drawer_anim_id,
+    ComposerAction,
+};
 use crate::ui::helpers::{
     format_short_time_with_today, sender_name_color, truncate_preview, BG_BUBBLE_IN, BG_BUBBLE_OUT,
     BG_CHAT_CANVAS, BG_HEADER, BG_SIDEBAR, TEXT_MUTED,
 };
 use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
 use crate::ui::message_bubble::{
-    bubble_corner_radius, compute_unread_banner_index, format_date_pill,
-    is_dangerous_executable_ext, paint_ack_icon, render_document_card, render_rich_message_text,
-    should_group_messages,
+    bubble_content_width, bubble_corner_radius, compute_unread_banner_index, ellipsis_to_width,
+    format_date_pill, is_dangerous_executable_ext, measure_text_width, measure_wrapped_text,
+    meta_cluster_width, paint_meta_cluster, render_document_card, render_rich_message_text,
+    should_group_messages, truncate_to_max_rows, MetaPlacement, BUBBLE_MAX_W, BUBBLE_PAD_X,
+    META_ROW_H,
 };
 use crate::ui::{MediaHubTab, RightDrawerMode};
 use crate::worker::AppCommand;
+
+/// Original procedural doodle wallpaper on the chat canvas (C2-8).
+/// Set to `false` to disable; a user-facing toggle needs a settings field
+/// owned by the coordinator (app_state), so this constant is the switch
+/// until then.
+pub const SHOW_CHAT_WALLPAPER: bool = true;
+
+/// Paint a faint, original tile pattern (circles, stars, squiggles, dots)
+/// fixed to the canvas rect — it does not scroll with the messages.
+/// Only tiles intersecting `rect` are drawn; no cache/texture needed.
+fn paint_chat_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, BG_CHAT_CANVAS);
+    if !SHOW_CHAT_WALLPAPER {
+        return;
+    }
+    let tile = 184.0_f32;
+    let cols = (rect.width() / tile).ceil() as i32 + 1;
+    let rows = (rect.height() / tile).ceil() as i32 + 1;
+    // Very low alpha so text stays perfectly readable (WhatsApp-like).
+    let ink = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 11);
+    let ink_soft = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8);
+    let ink_green = egui::Color32::from_rgba_unmultiplied(0x21, 0xC0, 0x63, 9);
+    for ty in 0..rows {
+        for tx in 0..cols {
+            // Deterministic per-tile pseudo-random stream (LCG).
+            let mut seed = (tx as u32).wrapping_mul(0x9E37_79B1)
+                ^ (ty as u32).wrapping_mul(0x85EB_CA6B)
+                ^ 0x27D4_EB2F;
+            let mut rnd = move || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 16) & 0x7FFF) as f32 / 32767.0
+            };
+            let origin = egui::pos2(
+                rect.left() + tx as f32 * tile,
+                rect.top() + ty as f32 * tile,
+            );
+            for i in 0..6 {
+                let cx = origin.x + 18.0 + rnd() * (tile - 36.0);
+                let cy = origin.y + 18.0 + rnd() * (tile - 36.0);
+                let r = 5.0 + rnd() * 9.0;
+                let color = if i % 3 == 2 {
+                    ink_green
+                } else if i % 2 == 0 {
+                    ink
+                } else {
+                    ink_soft
+                };
+                let stroke = egui::Stroke::new(1.2_f32, color);
+                match (rnd() * 6.0) as u32 {
+                    0 => {
+                        painter.circle_stroke(egui::pos2(cx, cy), r, stroke);
+                    }
+                    1 => {
+                        // Four-point star / sparkle.
+                        painter
+                            .line_segment([egui::pos2(cx, cy - r), egui::pos2(cx, cy + r)], stroke);
+                        painter
+                            .line_segment([egui::pos2(cx - r, cy), egui::pos2(cx + r, cy)], stroke);
+                        painter.circle_filled(egui::pos2(cx, cy), 1.6, color);
+                    }
+                    2 => {
+                        // Squiggle.
+                        let pts: Vec<egui::Pos2> = (0..=8)
+                            .map(|k| {
+                                let t = k as f32 / 8.0;
+                                egui::pos2(
+                                    cx - r + t * 2.0 * r,
+                                    cy + (t * std::f32::consts::TAU).sin() * r * 0.35,
+                                )
+                            })
+                            .collect();
+                        painter.add(egui::Shape::line(pts, stroke));
+                    }
+                    3 => {
+                        painter.circle_filled(egui::pos2(cx, cy), 2.2, color);
+                        painter.circle_stroke(egui::pos2(cx + r, cy + r * 0.6), r * 0.45, stroke);
+                    }
+                    4 => {
+                        // Leaf-ish arc pair.
+                        painter.circle_stroke(egui::pos2(cx, cy), r * 0.8, stroke);
+                        painter.line_segment(
+                            [
+                                egui::pos2(cx - r * 0.55, cy + r * 0.55),
+                                egui::pos2(cx + r * 0.55, cy - r * 0.55),
+                            ],
+                            stroke,
+                        );
+                    }
+                    _ => {
+                        // Triangle outline.
+                        painter.add(egui::Shape::closed_line(
+                            vec![
+                                egui::pos2(cx, cy - r),
+                                egui::pos2(cx + r, cy + r * 0.8),
+                                egui::pos2(cx - r, cy + r * 0.8),
+                            ],
+                            stroke,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One-shot fade-in progress for an element id (pills, banners): the first
+/// frame it is rendered starts the entrance, later frames settle at 1.0.
+fn entrance_once(ctx: &egui::Context, id: egui::Id, dur: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let first = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with::<f64>(id, || now));
+    entrance(ctx, first, dur)
+}
+
+#[derive(Default, Clone)]
+struct SeenMessages {
+    chat_id: String,
+    opened_at: f64,
+    seen: std::collections::HashMap<String, f64>,
+}
+
+/// Entrance progress (0..1) per message. History/demo messages present when
+/// a chat is opened (or bulk-loaded right after) never animate; only a
+/// message that appears later near the end of the list fades/slides in
+/// (DUR_MESSAGE), like WhatsApp.
+fn message_entrance_progress(
+    ctx: &egui::Context,
+    chat_id: &str,
+    message_ids: &[String],
+    now: f64,
+) -> Vec<f32> {
+    let id = egui::Id::new("wahadesk_seen_messages");
+    let first_seen: Vec<f64> = ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_insert_with::<SeenMessages>(id, SeenMessages::default);
+        if state.chat_id != chat_id {
+            state.chat_id = chat_id.to_string();
+            state.opened_at = now;
+            state.seen = message_ids
+                .iter()
+                .map(|m| (m.clone(), now - DUR_MESSAGE as f64))
+                .collect();
+        } else {
+            let unseen: Vec<usize> = message_ids
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !state.seen.contains_key(m.as_str()))
+                .map(|(i, _)| i)
+                .collect();
+            // Bulk load / async history right after opening: no animation.
+            let bulk = now - state.opened_at < 0.4 || unseen.len() > 3;
+            for i in unseen {
+                let near_end = i + 3 >= message_ids.len();
+                let t0 = if bulk || !near_end {
+                    now - DUR_MESSAGE as f64
+                } else {
+                    now
+                };
+                state.seen.insert(message_ids[i].clone(), t0);
+            }
+            if state.seen.len() > message_ids.len() + 64 {
+                let keep: std::collections::HashSet<&String> = message_ids.iter().collect();
+                state.seen.retain(|k, _| keep.contains(k));
+            }
+        }
+        message_ids
+            .iter()
+            .map(|m| state.seen.get(m).copied().unwrap_or(now))
+            .collect()
+    });
+    first_seen
+        .iter()
+        .map(|t0| entrance(ctx, *t0, DUR_MESSAGE))
+        .collect()
+}
+
+/// Cached wrapped-text measurement per message (keyed by message id +
+/// wrap width + text hash), so scrolling a long conversation does not
+/// re-layout every message on every frame.
+fn cached_text_measure(
+    ctx: &egui::Context,
+    message_id: &str,
+    text: &str,
+    max_w: f32,
+) -> crate::ui::message_bubble::WrappedMeasure {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let hash = hasher.finish();
+    let key = (message_id.to_string(), max_w.round() as i32);
+    let cache_id = egui::Id::new("wahadesk_measure_cache");
+    type Cache =
+        std::collections::HashMap<(String, i32), (u64, crate::ui::message_bubble::WrappedMeasure)>;
+    if let Some(hit) = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<Cache>(cache_id, Cache::default)
+            .get(&key)
+            .copied()
+    }) {
+        if hit.0 == hash {
+            return hit.1;
+        }
+    }
+    let measured = measure_wrapped_text(ctx, text, font_regular(14.0), max_w);
+    ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_insert_with::<Cache>(cache_id, Cache::default);
+        if cache.len() > 10_000 {
+            cache.clear();
+        }
+        cache.insert(key, (hash, measured));
+    });
+    measured
+}
+
+/// WhatsApp-style context-menu row (full width, left-aligned label).
+fn menu_row(ui: &mut egui::Ui, label: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(216.0, 34.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, BG_HOVER_SUBTLE);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_regular(14.0),
+        TEXT_PRIMARY,
+    );
+    resp.clicked()
+}
 
 impl WahaDeskApp {
     pub(crate) fn render_conversation_panel(
@@ -157,6 +393,23 @@ impl WahaDeskApp {
                         ui.set_width(ui.available_width());
                         ui.set_min_height(40.0);
                         ui.horizontal(|ui| {
+                            // Title/subtitle ellipsize by measured pixel
+                            // width (avatar 40 + gap 12 + right actions).
+                            let title_max_w =
+                                (ui.available_width() - 40.0 - 12.0 - 196.0).max(110.0);
+                            let title_disp = ellipsis_to_width(
+                                ctx,
+                                &chat_title,
+                                font_semibold(16.0),
+                                title_max_w,
+                            );
+                            let is_typing = dynamic_subtitle.starts_with("mengetik");
+                            let subtitle_disp = ellipsis_to_width(
+                                ctx,
+                                &dynamic_subtitle,
+                                font_regular(12.0),
+                                title_max_w,
+                            );
                             let header_left = ui
                                 .horizontal(|ui| {
                                     draw_circle_avatar(
@@ -166,18 +419,68 @@ impl WahaDeskApp {
                                         self.avatar_textures.get(&chat_id),
                                         None,
                                     );
-                                    ui.add_space(10.0);
+                                    ui.add_space(12.0);
                                     ui.vertical(|ui| {
-                                        ui.label(rich_semibold(&chat_title, 16.0, TEXT_BRIGHT));
-                                        ui.label(rich_regular(
-                                            &dynamic_subtitle,
-                                            12.0,
-                                            TEXT_SECONDARY,
-                                        ));
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.set_max_width(title_max_w);
+                                        ui.add(
+                                            egui::Label::new(rich_semibold(
+                                                title_disp,
+                                                16.0,
+                                                TEXT_BRIGHT,
+                                            ))
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&chat_title);
+                                        if is_typing {
+                                            // Animated typing dots (green).
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 3.0;
+                                                ui.label(rich_regular(
+                                                    "mengetik",
+                                                    12.0,
+                                                    ACCENT_GREEN,
+                                                ));
+                                                let now = ctx.input(|i| i.time);
+                                                ctx.request_repaint();
+                                                for k in 0..3 {
+                                                    let phase =
+                                                        ((now * 2.4) - k as f64 * 0.35).sin() as f32;
+                                                    let a = 0.35 + 0.65 * (phase * 0.5 + 0.5);
+                                                    let (dr, _) = ui.allocate_exact_size(
+                                                        egui::vec2(5.0, 12.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        egui::pos2(
+                                                            dr.center().x,
+                                                            dr.center().y + 2.0,
+                                                        ),
+                                                        2.0,
+                                                        fade(ACCENT_GREEN, a),
+                                                    );
+                                                }
+                                            });
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(rich_regular(
+                                                    subtitle_disp,
+                                                    12.0,
+                                                    TEXT_SECONDARY,
+                                                ))
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&dynamic_subtitle);
+                                        }
                                     });
                                 })
                                 .response
-                                .interact(egui::Sense::click());
+                                .interact(egui::Sense::click())
+                                .on_hover_text(if is_group {
+                                    "Info grup"
+                                } else {
+                                    "Info kontak"
+                                });
                             if header_left.clicked() {
                                 self.right_drawer =
                                     if self.right_drawer == RightDrawerMode::GroupInfo {
@@ -196,7 +499,7 @@ impl WahaDeskApp {
                                     let more_btn = icon_button(
                                         ui,
                                         Icon::More,
-                                        18.0,
+                                        16.0,
                                         egui::vec2(34.0, 34.0),
                                         TEXT_BRIGHT,
                                         BG_HOVER_SUBTLE,
@@ -214,7 +517,7 @@ impl WahaDeskApp {
                                     if icon_button(
                                         ui,
                                         Icon::Search,
-                                        17.0,
+                                        16.0,
                                         egui::vec2(34.0, 34.0),
                                         if search_active {
                                             ACCENT_GREEN
@@ -248,7 +551,7 @@ impl WahaDeskApp {
                                             && icon_button(
                                                 ui,
                                                 Icon::VideoCall,
-                                                18.0,
+                                                20.0,
                                                 egui::vec2(34.0, 34.0),
                                                 TEXT_BRIGHT,
                                                 BG_HOVER_SUBTLE,
@@ -266,7 +569,7 @@ impl WahaDeskApp {
                                         if icon_button(
                                             ui,
                                             Icon::Phone,
-                                            17.0,
+                                            18.0,
                                             egui::vec2(34.0, 34.0),
                                             TEXT_BRIGHT,
                                             BG_HOVER_SUBTLE,
@@ -388,19 +691,47 @@ impl WahaDeskApp {
                 }
 
                 // Reserve space for optional Sticker/Emoji/Attach trays + Selection Bar / Composer
-                let drawer_h = if self.show_sticker_drawer {
-                    220.0
-                } else if self.show_emoji_picker || self.show_attach_menu {
-                    54.0
-                } else {
-                    0.0
-                };
+                // Drawer heights follow the same animation progress the
+                // composer/sticker drawer render with, so the canvas
+                // shrinks/grows smoothly instead of jumping.
+                let sticker_t = anim_bool(
+                    ctx,
+                    sticker_drawer_anim_id(),
+                    self.show_sticker_drawer,
+                    DUR_TRAY,
+                );
+                let emoji_t = anim_bool(
+                    ctx,
+                    emoji_drawer_anim_id(),
+                    self.show_emoji_picker,
+                    DUR_TRAY,
+                );
+                let attach_t = anim_bool(
+                    ctx,
+                    attach_drawer_anim_id(),
+                    self.show_attach_menu,
+                    DUR_TRAY,
+                );
+                let selection_t = anim_bool(
+                    ctx,
+                    egui::Id::new(("selection_bar", &chat_id)),
+                    self.selection_mode,
+                    DUR_DRAWER,
+                );
+                let drawer_h = (220.0 * sticker_t)
+                    .max(56.0 * emoji_t)
+                    .max(186.0 * attach_t);
+                // Composer grows upward with multiline text (max ~5 rows).
+                let composer_rows = (self.composer_text.matches('\n').count() + 1).clamp(1, 5);
                 let composer_h = if self.selection_mode {
                     68.0
-                } else if self.ambiguous_send_warning || self.reply_target.is_some() {
-                    108.0
                 } else {
-                    72.0
+                    72.0 + (composer_rows - 1) as f32 * 19.0
+                        + if self.ambiguous_send_warning || self.reply_target.is_some() {
+                            36.0
+                        } else {
+                            0.0
+                        }
                 };
                 let scroll_h = (ui.available_height() - composer_h - drawer_h).max(120.0);
 
@@ -422,6 +753,22 @@ impl WahaDeskApp {
                     self.highlighted_message_id = None;
                 }
                 let mut consume_scroll_target = false;
+                let entrance_progress = message_entrance_progress(
+                    ctx,
+                    &chat_id,
+                    &self
+                        .messages
+                        .iter()
+                        .map(|m| m.message_id.clone())
+                        .collect::<Vec<_>>(),
+                    now_secs,
+                );
+                // Doodle wallpaper fixed to the canvas (does not scroll).
+                let canvas_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), scroll_h),
+                );
+                paint_chat_wallpaper(ui, canvas_rect);
 
                 egui::ScrollArea::vertical()
                     .id_salt(("chat_msgs", &chat_id))
@@ -431,33 +778,53 @@ impl WahaDeskApp {
                     .show(ui, |ui| {
                         ui.add_space(14.0);
 
-                        // F4-07: E2EE informational pill at top of feed
-                        ui.horizontal(|ui| {
-                            let avail = ui.available_width();
-                            ui.add_space(((avail - 390.0) * 0.5).max(16.0));
-                            egui::Frame::new()
-                                .fill(BG_DATE_PILL_ALT)
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(12, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        inline_icon(
-                                            ui,
-                                            Icon::Lock,
-                                            12.0,
-                                            egui::Color32::from_rgb(0xFF, 0xD2, 0x79),
-                                        );
-                                        ui.label(rich_regular(
-                                            "Pesan dan panggilan terenkripsi secara end-to-end.",
-                                            11.5,
-                                            egui::Color32::from_rgb(0xFF, 0xD2, 0x79),
-                                        ));
+                        // F4-07: E2EE system pill (max 448, centered, measured)
+                        {
+                            let pill_t = entrance_once(
+                                ctx,
+                                egui::Id::new(("e2ee_pill", &chat_id)),
+                                DUR_POPOVER,
+                            );
+                            let e2ee_text =
+                                "Pesan dan panggilan terenkripsi secara end-to-end.";
+                            let text_w =
+                                measure_text_width(ctx, e2ee_text, font_regular(11.5));
+                            let pill_w = (text_w + 12.0 + 6.0 + 24.0)
+                                .min(448.0)
+                                .min((ui.available_width() - 32.0).max(200.0));
+                            ui.horizontal(|ui| {
+                                ui.set_opacity(pill_t);
+                                let avail = ui.available_width();
+                                ui.add_space(((avail - pill_w) * 0.5).max(16.0));
+                                egui::Frame::new()
+                                    .fill(BG_DATE_PILL_ALT)
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(12, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(pill_w - 24.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_icon(
+                                                ui,
+                                                Icon::Lock,
+                                                12.0,
+                                                egui::Color32::from_rgb(0xFF, 0xD2, 0x79),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(rich_regular(
+                                                    e2ee_text,
+                                                    11.5,
+                                                    egui::Color32::from_rgb(0xFF, 0xD2, 0x79),
+                                                ))
+                                                .wrap(),
+                                            );
+                                        });
                                     });
-                                });
-                        });
+                            });
+                        }
                         ui.add_space(12.0);
 
-                        let max_bubble_w = (ui.available_width() * 0.66).clamp(240.0, 620.0);
+                        let max_bubble_w = (ui.available_width() * 0.66).clamp(240.0, BUBBLE_MAX_W);
                         let is_multi_party = is_group || is_channel;
                         let mut last_date: Option<chrono::NaiveDate> = None;
 
@@ -474,15 +841,26 @@ impl WahaDeskApp {
                                 let pill_lbl = format_date_pill(msg.timestamp, today);
                                 if !pill_lbl.is_empty() {
                                     ui.add_space(6.0);
+                                    let pill_t = entrance_once(
+                                        ctx,
+                                        egui::Id::new(("date_pill", &chat_id, &pill_lbl)),
+                                        DUR_POPOVER,
+                                    );
+                                    let pill_w = measure_text_width(
+                                        ctx,
+                                        &pill_lbl,
+                                        crate::theme::font_medium(11.5),
+                                    ) + 24.0;
                                     ui.horizontal(|ui| {
+                                        ui.set_opacity(pill_t);
                                         let avail = ui.available_width();
-                                        let est_w = (pill_lbl.len() as f32 * 7.2) + 28.0;
-                                        ui.add_space(((avail - est_w) * 0.5).max(16.0));
+                                        ui.add_space(((avail - pill_w) * 0.5).max(16.0));
                                         egui::Frame::new()
                                             .fill(BG_DATE_PILL_ALT)
                                             .corner_radius(egui::CornerRadius::same(8))
-                                            .inner_margin(egui::Margin::symmetric(12, 5))
+                                            .inner_margin(egui::Margin::symmetric(12, 4))
                                             .show(ui, |ui| {
+                                                ui.set_min_height(16.0);
                                                 ui.label(rich_medium(
                                                     &pill_lbl,
                                                     11.5,
@@ -497,10 +875,16 @@ impl WahaDeskApp {
                             // F4-07: Unread messages divider banner
                             if unread_banner_idx == Some(msg_idx) && self.chat_initial_unread > 0 {
                                 ui.add_space(4.0);
+                                let banner_t = entrance_once(
+                                    ctx,
+                                    egui::Id::new(("unread_banner", &chat_id, msg_idx)),
+                                    DUR_POPOVER,
+                                );
                                 egui::Frame::new()
                                     .fill(rgba_const(255, 255, 255, 10))
                                     .inner_margin(egui::Margin::symmetric(16, 6))
                                     .show(ui, |ui| {
+                                        ui.set_opacity(banner_t);
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             let pill_txt = format!(
@@ -508,7 +892,11 @@ impl WahaDeskApp {
                                                 self.chat_initial_unread
                                             );
                                             let avail = ui.available_width();
-                                            let est_w = (pill_txt.len() as f32 * 7.2) + 34.0;
+                                            let est_w = measure_text_width(
+                                                ctx,
+                                                &pill_txt,
+                                                crate::theme::font_medium(12.0),
+                                            ) + 28.0;
                                             ui.add_space(((avail - est_w) * 0.5).max(8.0));
                                             egui::Frame::new()
                                                 .fill(BG_DATE_PILL_ALT)
@@ -536,8 +924,14 @@ impl WahaDeskApp {
                             let is_continuation = msg_idx > 0
                                 && unread_banner_idx != Some(msg_idx)
                                 && should_group_messages(&self.messages[msg_idx - 1], msg);
+                            let entrance_t =
+                                entrance_progress.get(msg_idx).copied().unwrap_or(1.0);
                             if msg_idx > 0 {
                                 ui.add_space(if is_continuation { 3.0 } else { 12.0 });
+                            }
+                            // New message slides up 8px while fading in.
+                            if entrance_t < 1.0 {
+                                ui.add_space((1.0 - entrance_t) * 8.0);
                             }
 
                             let is_out = msg.direction == MessageDirection::Outbound;
@@ -560,6 +954,9 @@ impl WahaDeskApp {
                                 .unwrap_or(&chat_title)
                                 .to_string();
 
+                            // Sender avatars are still fetched for the group
+                            // info drawer, but no longer drawn beside the
+                            // bubble (D1: WhatsApp Web has no side avatar).
                             if is_multi_party && !is_out {
                                 if let (Some(ref acc_id), Some(ref sjid)) =
                                     (&active_acc, &msg.sender_jid)
@@ -583,10 +980,133 @@ impl WahaDeskApp {
                                 egui::Color32::TRANSPARENT
                             };
 
+                            // Caption actually shown (media placeholders hidden).
+                            let has_tex = self.media_textures.contains_key(&msg.message_id);
+                            let clean_caption: String = if (msg.msg_type == "document"
+                                && msg.file_name.as_deref() == Some(msg.body.as_str()))
+                                || (has_tex
+                                    && (text == "[Foto]"
+                                        || text == "[Gambar]"
+                                        || text == "[Stiker]"))
+                            {
+                                String::new()
+                            } else if has_tex {
+                                text.strip_prefix("[Foto] ")
+                                    .or_else(|| text.strip_prefix("[Gambar] "))
+                                    .unwrap_or(&text)
+                                    .to_string()
+                            } else {
+                                text.clone()
+                            };
+
+                            let media_display_size =
+                                self.media_textures.get(&msg.message_id).map(|tex| {
+                                    let sz = tex.size_vec2();
+                                    let max_w = if msg.msg_type == "sticker" {
+                                        148.0_f32
+                                    } else {
+                                        320.0_f32
+                                    };
+                                    let max_h = if msg.msg_type == "sticker" {
+                                        148.0_f32
+                                    } else {
+                                        340.0_f32
+                                    };
+                                    let scale = (max_w / sz.x.max(1.0))
+                                        .min(max_h / sz.y.max(1.0))
+                                        .min(1.0);
+                                    sz * scale
+                                });
+
+                            // ---- Real galley measurement (C2-1) ----
+                            let max_content_w = (max_bubble_w - 2.0 * BUBBLE_PAD_X).max(120.0);
+                            let header_needed = is_multi_party && !is_out && !is_continuation;
+                            let phone_w = if header_needed {
+                                msg.sender_phone
+                                    .as_deref()
+                                    .map(|ph| measure_text_width(ctx, ph, font_regular(11.0)))
+                                    .unwrap_or(0.0)
+                            } else {
+                                0.0
+                            };
+                            let header_w = if header_needed {
+                                let name_w = measure_text_width(
+                                    ctx,
+                                    &format!("~ {sender_display}"),
+                                    font_semibold(12.5),
+                                );
+                                (name_w + if phone_w > 0.0 { phone_w + 24.0 } else { 0.0 })
+                                    .min(max_content_w)
+                            } else {
+                                0.0
+                            };
+                            let quote_w = match msg.quoted_body.as_deref() {
+                                Some(qb) => {
+                                    let qname_w = measure_text_width(
+                                        ctx,
+                                        msg.quoted_sender.as_deref().unwrap_or("Pesan dibalas"),
+                                        font_semibold(12.0),
+                                    );
+                                    let qbody_flat: String = qb
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                        .chars()
+                                        .take(240)
+                                        .collect();
+                                    let qbody_w = measure_text_width(
+                                        ctx,
+                                        &qbody_flat,
+                                        font_regular(12.0),
+                                    )
+                                    .min(380.0);
+                                    (qname_w.max(qbody_w) + 24.0).min(max_content_w)
+                                }
+                                None => 0.0,
+                            };
+                            let doc_w = if msg.msg_type == "document" {
+                                336.0_f32
+                            } else {
+                                0.0
+                            };
+                            let media_w = media_display_size.map(|s| s.x).unwrap_or(0.0);
+                            let button_w = if !has_tex
+                                && matches!(
+                                    msg.msg_type.as_str(),
+                                    "image" | "sticker" | "video" | "gif" | "audio"
+                                ) {
+                                210.0
+                            } else {
+                                0.0
+                            };
+                            let text_measure = cached_text_measure(
+                                ctx,
+                                &msg.message_id,
+                                &clean_caption,
+                                max_content_w,
+                            );
+                            let meta_w =
+                                meta_cluster_width(ctx, &time_str, is_out, msg.is_starred);
+                            let other_w = header_w.max(quote_w).max(doc_w).max(media_w).max(button_w);
+                            let (content_w, placement) = bubble_content_width(
+                                text_measure.widest_row,
+                                text_measure.last_row,
+                                meta_w,
+                                other_w,
+                                max_content_w,
+                            );
+                            // No caption: timestamp gets its own row under media.
+                            let placement = if clean_caption.is_empty() {
+                                MetaPlacement::Drop
+                            } else {
+                                placement
+                            };
+
                             let row_resp = egui::Frame::new()
                                 .fill(row_bg)
                                 .inner_margin(egui::Margin::symmetric(20, 1))
                                 .show(ui, |ui| {
+                                    ui.set_opacity(entrance_t);
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         // F4-13: Message selection checkbox
@@ -612,261 +1132,305 @@ impl WahaDeskApp {
                                             egui::Layout::left_to_right(egui::Align::Min)
                                         };
                                         ui.with_layout(align, |ui| {
-                                            if !is_out && is_multi_party {
-                                                // F4-08: 28px avatar ONLY on first message of a group
-                                                if !is_continuation {
-                                                    let s_photo = msg
-                                                        .sender_jid
-                                                        .as_deref()
-                                                        .and_then(|j| self.avatar_textures.get(j));
-                                                    draw_circle_avatar(
-                                                        ui,
-                                                        28.0,
-                                                        &sender_display,
-                                                        s_photo,
-                                                        None,
-                                                    );
-                                                } else {
-                                                    ui.allocate_exact_size(
-                                                        egui::vec2(28.0, 1.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                }
-                                                ui.add_space(8.0);
-                                            }
-
-                                            let media_display_size =
-                                                self.media_textures.get(&msg.message_id).map(|tex| {
-                                                    let sz = tex.size_vec2();
-                                                    let max_w = if msg.msg_type == "sticker" {
-                                                        148.0_f32
-                                                    } else {
-                                                        320.0_f32
-                                                    };
-                                                    let max_h = if msg.msg_type == "sticker" {
-                                                        148.0_f32
-                                                    } else {
-                                                        340.0_f32
-                                                    };
-                                                    let scale = (max_w / sz.x.max(1.0))
-                                                        .min(max_h / sz.y.max(1.0))
-                                                        .min(1.0);
-                                                    sz * scale
-                                                });
-
-                                            let longest_line_chars = text
-                                                .lines()
-                                                .map(|l| l.chars().count())
-                                                .max()
-                                                .unwrap_or(0);
-                                            let text_est_w =
-                                                (longest_line_chars as f32) * 7.6 + 68.0;
-                                            let header_est_w =
-                                                if is_multi_party && !is_out && !is_continuation {
-                                                    let name_len =
-                                                        sender_display.chars().count() + 2;
-                                                    let phone_len = msg
-                                                        .sender_phone
-                                                        .as_deref()
-                                                        .map(|ph| ph.chars().count())
-                                                        .unwrap_or(0);
-                                                    ((name_len + phone_len) as f32) * 7.2 + 30.0
-                                                } else {
-                                                    0.0
-                                                };
-                                            let quote_est_w = msg
-                                                .quoted_body
-                                                .as_deref()
-                                                .map(|qb| {
-                                                    (qb.chars().count().min(60) as f32) * 7.0 + 40.0
-                                                })
-                                                .unwrap_or(0.0);
-                                            let doc_est_w = if msg.msg_type == "document" {
-                                                336.0_f32
-                                            } else {
-                                                0.0
-                                            };
-
-                                            let bubble_w = if let Some(msz) = media_display_size {
-                                                if msg.msg_type == "sticker" {
-                                                    msz.x.max(header_est_w).clamp(150.0, 260.0)
-                                                } else {
-                                                    msz.x.max(header_est_w).clamp(240.0, 340.0)
-                                                }
-                                            } else {
-                                                text_est_w
-                                                    .max(header_est_w)
-                                                    .max(quote_est_w)
-                                                    .max(doc_est_w)
-                                                    .clamp(118.0, max_bubble_w)
-                                            };
-
-                                            let frame_resp = egui::Frame::new()
-                                                .fill(bubble_fill)
-                                                .corner_radius(corners)
-                                                .inner_margin(egui::Margin::symmetric(10, 7))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(bubble_w);
-                                                    ui.set_max_width(bubble_w);
-                                                    ui.vertical(|ui| {
-                                                        // F4-08: Sender header ONLY on first message of group
-                                                        if is_multi_party
-                                                            && !is_out
-                                                            && !is_continuation
-                                                        {
-                                                            let s_color = sender_name_color(
-                                                                &sender_display,
-                                                            );
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(rich_semibold(
-                                                                    format!("~ {sender_display}"),
-                                                                    12.5,
-                                                                    s_color,
-                                                                ));
-                                                                if let Some(ref phone) =
-                                                                    msg.sender_phone
-                                                                {
-                                                                    ui.with_layout(
-                                                                        egui::Layout::right_to_left(
-                                                                            egui::Align::Center,
-                                                                        ),
-                                                                        |ui| {
-                                                                            ui.label(rich_regular(
-                                                                                phone, 11.0,
-                                                                                TEXT_MUTED,
-                                                                            ));
-                                                                        },
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                let frame_resp = egui::Frame::new()
+                                                    .fill(bubble_fill)
+                                                    .corner_radius(corners)
+                                                    .inner_margin(egui::Margin::symmetric(
+                                                        BUBBLE_PAD_X as i8,
+                                                        7,
+                                                    ))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(content_w);
+                                                        ui.set_max_width(content_w);
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                                            // Sender header (first of group only)
+                                                            if header_needed {
+                                                                let s_color = sender_name_color(
+                                                                    &sender_display,
+                                                                );
+                                                                let name_max = (content_w
+                                                                    - phone_w
+                                                                    - if phone_w > 0.0 {
+                                                                        24.0
+                                                                    } else {
+                                                                        0.0
+                                                                    })
+                                                                .max(40.0);
+                                                                let name_disp = ellipsis_to_width(
+                                                                    ctx,
+                                                                    &format!(
+                                                                        "~ {sender_display}"
+                                                                    ),
+                                                                    font_semibold(12.5),
+                                                                    name_max,
+                                                                );
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .x = 0.0;
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            rich_semibold(
+                                                                                name_disp, 12.5,
+                                                                                s_color,
+                                                                            ),
+                                                                        )
+                                                                        .truncate(),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        &sender_display,
                                                                     );
-                                                                }
-                                                            });
-                                                            ui.add_space(3.0);
-                                                        }
-
-                                                        // F4-09: Clickable Quoted Reply Card (#000000@0.20, r=6, 4px left bar)
-                                                        if let Some(ref q_body) = msg.quoted_body {
-                                                            let q_sender = msg
-                                                                .quoted_sender
-                                                                .as_deref()
-                                                                .unwrap_or("Pesan dibalas");
-                                                            let q_color =
-                                                                sender_name_color(q_sender);
-                                                            let q_resp = egui::Frame::new()
-                                                                .fill(BG_QUOTE_IN)
-                                                                .corner_radius(
-                                                                    egui::CornerRadius::same(6),
-                                                                )
-                                                                .inner_margin(
-                                                                    egui::Margin::symmetric(8, 5),
-                                                                )
-                                                                .show(ui, |ui| {
-                                                                    ui.set_width(
-                                                                        ui.available_width(),
-                                                                    );
-                                                                    ui.horizontal(|ui| {
-                                                                        let (bar_rect, _) = ui
-                                                                            .allocate_exact_size(
-                                                                                egui::vec2(
-                                                                                    4.0, 32.0,
-                                                                                ),
-                                                                                egui::Sense::hover(
-                                                                                ),
-                                                                            );
-                                                                        ui.painter().rect_filled(
-                                                                            bar_rect, 2.0, q_color,
+                                                                    if let Some(ref phone) =
+                                                                        msg.sender_phone
+                                                                    {
+                                                                        ui.with_layout(
+                                                                            egui::Layout::right_to_left(
+                                                                                egui::Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                ui.label(
+                                                                                    rich_regular(
+                                                                                        phone, 11.0,
+                                                                                        TEXT_MUTED,
+                                                                                    ),
+                                                                                );
+                                                                            },
                                                                         );
+                                                                    }
+                                                                });
+                                                                ui.add_space(3.0);
+                                                            }
+
+                                                            // Quote card: 4px bar, black 20%, r6,
+                                                            // name/body 12px, body max 2 rows.
+                                                            if let Some(ref q_body) =
+                                                                msg.quoted_body
+                                                            {
+                                                                let q_sender = msg
+                                                                    .quoted_sender
+                                                                    .as_deref()
+                                                                    .unwrap_or("Pesan dibalas");
+                                                                let q_color =
+                                                                    sender_name_color(q_sender);
+                                                                let q_inner_w =
+                                                                    (content_w - 24.0).max(60.0);
+                                                                let q_name_disp =
+                                                                    ellipsis_to_width(
+                                                                        ctx,
+                                                                        q_sender,
+                                                                        font_semibold(12.0),
+                                                                        q_inner_w,
+                                                                    );
+                                                                let q_body_disp =
+                                                                    truncate_to_max_rows(
+                                                                        ctx,
+                                                                        q_body,
+                                                                        font_regular(12.0),
+                                                                        q_inner_w,
+                                                                        2,
+                                                                    );
+                                                                let q_frame = egui::Frame::new()
+                                                                    .fill(BG_QUOTE_IN)
+                                                                    .corner_radius(
+                                                                        egui::CornerRadius::same(6),
+                                                                    )
+                                                                    .inner_margin(egui::Margin {
+                                                                        left: 16,
+                                                                        right: 8,
+                                                                        top: 5,
+                                                                        bottom: 5,
+                                                                    })
+                                                                    .show(ui, |ui| {
+                                                                        ui.set_width(q_inner_w);
                                                                         ui.vertical(|ui| {
-                                                                            ui.label(rich_semibold(
-                                                                                q_sender, 11.5,
-                                                                                q_color,
-                                                                            ));
-                                                                            ui.label(rich_regular(
-                                                                                truncate_preview(
-                                                                                    q_body, 60,
-                                                                                ),
-                                                                                12.0,
-                                                                                TEXT_SECONDARY,
-                                                                            ));
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .y = 1.0;
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    rich_semibold(
+                                                                                        q_name_disp,
+                                                                                        12.0,
+                                                                                        q_color,
+                                                                                    ),
+                                                                                )
+                                                                                .truncate(),
+                                                                            );
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    rich_regular(
+                                                                                        q_body_disp,
+                                                                                        12.0,
+                                                                                        TEXT_SECONDARY,
+                                                                                    ),
+                                                                                )
+                                                                                .wrap(),
+                                                                            );
                                                                         });
                                                                     });
-                                                                })
-                                                                .response
-                                                                .interact(egui::Sense::click());
-                                                            if q_resp.hovered() {
-                                                                ui.ctx().set_cursor_icon(
-                                                                    egui::CursorIcon::PointingHand,
+                                                                // 4px sender-coloured bar, full height.
+                                                                let qr = q_frame.response.rect;
+                                                                ui.painter().rect_filled(
+                                                                    egui::Rect::from_min_max(
+                                                                        qr.min,
+                                                                        egui::pos2(
+                                                                            qr.left() + 4.0,
+                                                                            qr.bottom(),
+                                                                        ),
+                                                                    ),
+                                                                    egui::CornerRadius {
+                                                                        nw: 6,
+                                                                        ne: 0,
+                                                                        sw: 6,
+                                                                        se: 0,
+                                                                    },
+                                                                    q_color,
                                                                 );
-                                                            }
-                                                            if q_resp.clicked() {
-                                                                if let Some(ref qid) = msg.quoted_id
-                                                                {
-                                                                    deferred_jump_id =
-                                                                        Some(qid.clone());
-                                                                }
-                                                            }
-                                                            ui.add_space(4.0);
-                                                        }
-
-                                                        // Media / Document / Audio cards
-                                                        if msg.msg_type == "document" {
-                                                            // F4-10: 336x56 #182229 document card + executable guard
-                                                            if render_document_card(
-                                                                ui, msg, bubble_w,
-                                                            ) {
-                                                                let fname = msg
-                                                                    .file_name
-                                                                    .as_deref()
-                                                                    .unwrap_or(msg.body.as_str());
-                                                                if is_dangerous_executable_ext(
-                                                                    fname,
-                                                                ) {
-                                                                    deferred_danger_file =
-                                                                        Some(fname.to_string());
-                                                                } else if let Some(ref acc_id) =
-                                                                    active_acc
-                                                                {
-                                                                    deferred_cmds.push(
-                                                                        AppCommand::FetchMedia {
-                                                                            account_id: acc_id
-                                                                                .clone(),
-                                                                            message_id: msg
-                                                                                .message_id
-                                                                                .clone(),
-                                                                            open_after: true,
-                                                                            thumb_only: false,
-                                                                        },
+                                                                let q_resp = q_frame
+                                                                    .response
+                                                                    .interact(egui::Sense::click())
+                                                                    .on_hover_text(
+                                                                        "Ke pesan asli",
+                                                                    );
+                                                                if q_resp.hovered() {
+                                                                    ui.ctx().set_cursor_icon(
+                                                                        egui::CursorIcon::PointingHand,
                                                                     );
                                                                 }
+                                                                if q_resp.clicked() {
+                                                                    if let Some(ref qid) =
+                                                                        msg.quoted_id
+                                                                    {
+                                                                        deferred_jump_id =
+                                                                            Some(qid.clone());
+                                                                    }
+                                                                }
+                                                                ui.add_space(4.0);
                                                             }
-                                                            ui.add_space(4.0);
-                                                        } else if let Some(tex) =
-                                                            self.media_textures.get(&msg.message_id)
-                                                        {
-                                                            let draw_sz = media_display_size
-                                                                .unwrap_or_else(|| tex.size_vec2());
-                                                            let fit_sz = if msg.msg_type
-                                                                == "sticker"
+
+                                                            // Media / Document / Audio cards
+                                                            if msg.msg_type == "document" {
+                                                                if render_document_card(
+                                                                    ui,
+                                                                    msg,
+                                                                    (content_w - 20.0).max(120.0),
+                                                                ) {
+                                                                    let fname = msg
+                                                                        .file_name
+                                                                        .as_deref()
+                                                                        .unwrap_or(msg.body.as_str());
+                                                                    if is_dangerous_executable_ext(
+                                                                        fname,
+                                                                    ) {
+                                                                        deferred_danger_file =
+                                                                            Some(fname.to_string());
+                                                                    } else if let Some(ref acc_id) =
+                                                                        active_acc
+                                                                    {
+                                                                        deferred_cmds.push(
+                                                                            AppCommand::FetchMedia {
+                                                                                account_id: acc_id
+                                                                                    .clone(),
+                                                                                message_id: msg
+                                                                                    .message_id
+                                                                                    .clone(),
+                                                                                open_after: true,
+                                                                                thumb_only: false,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                }
+                                                                ui.add_space(4.0);
+                                                            } else if let Some(tex) = self
+                                                                .media_textures
+                                                                .get(&msg.message_id)
                                                             {
-                                                                draw_sz
-                                                            } else {
-                                                                let ratio =
-                                                                    draw_sz.y / draw_sz.x.max(1.0);
-                                                                egui::vec2(
-                                                                    bubble_w,
-                                                                    (bubble_w * ratio).min(360.0),
-                                                                )
-                                                            };
-                                                            ui.add(
-                                                                egui::Image::new(tex)
-                                                                    .fit_to_exact_size(fit_sz)
-                                                                    .corner_radius(6.0),
-                                                            );
-                                                            if msg.msg_type == "video"
+                                                                let draw_sz = media_display_size
+                                                                    .unwrap_or_else(|| {
+                                                                        tex.size_vec2()
+                                                                    });
+                                                                let fit_sz = if msg.msg_type
+                                                                    == "sticker"
+                                                                {
+                                                                    draw_sz
+                                                                } else {
+                                                                    let ratio = draw_sz.y
+                                                                        / draw_sz.x.max(1.0);
+                                                                    let fit_w =
+                                                                        content_w.min(340.0);
+                                                                    egui::vec2(
+                                                                        fit_w,
+                                                                        (fit_w * ratio).min(360.0),
+                                                                    )
+                                                                };
+                                                                ui.add(
+                                                                    egui::Image::new(tex)
+                                                                        .fit_to_exact_size(fit_sz)
+                                                                        .corner_radius(6.0),
+                                                                );
+                                                                if msg.msg_type == "video"
+                                                                    || msg.msg_type == "gif"
+                                                                {
+                                                                    let lbl =
+                                                                        if msg.msg_type == "gif" {
+                                                                            "Putar GIF"
+                                                                        } else {
+                                                                            "Putar Video"
+                                                                        };
+                                                                    if ui.button(lbl).clicked() {
+                                                                        if let Some(ref acc_id) =
+                                                                            active_acc
+                                                                        {
+                                                                            deferred_cmds.push(
+                                                                                AppCommand::FetchMedia {
+                                                                                    account_id: acc_id
+                                                                                        .clone(),
+                                                                                    message_id: msg
+                                                                                        .message_id
+                                                                                        .clone(),
+                                                                                    open_after: true,
+                                                                                    thumb_only: false,
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                                ui.add_space(4.0);
+                                                            } else if msg.msg_type == "image"
+                                                                || msg.msg_type == "sticker"
+                                                            {
+                                                                if ui
+                                                                    .small_button(
+                                                                        "Muat Gambar/Stiker",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    if let Some(ref acc_id) =
+                                                                        active_acc
+                                                                    {
+                                                                        deferred_cmds.push(
+                                                                            AppCommand::FetchMedia {
+                                                                                account_id: acc_id
+                                                                                    .clone(),
+                                                                                message_id: msg
+                                                                                    .message_id
+                                                                                    .clone(),
+                                                                                open_after: false,
+                                                                                thumb_only: false,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                }
+                                                            } else if msg.msg_type == "video"
                                                                 || msg.msg_type == "gif"
                                                             {
                                                                 let lbl = if msg.msg_type == "gif" {
-                                                                    "Putar GIF"
+                                                                    "Unduh & Putar GIF"
                                                                 } else {
-                                                                    "Putar Video"
+                                                                    "Unduh & Putar Video"
                                                                 };
                                                                 if ui.button(lbl).clicked() {
                                                                     if let Some(ref acc_id) =
@@ -885,40 +1449,13 @@ impl WahaDeskApp {
                                                                         );
                                                                     }
                                                                 }
-                                                            }
-                                                            ui.add_space(4.0);
-                                                        } else if msg.msg_type == "image"
-                                                            || msg.msg_type == "sticker"
-                                                        {
-                                                            if ui
-                                                                .small_button("Muat Gambar/Stiker")
-                                                                .clicked()
+                                                            } else if msg.msg_type == "audio"
+                                                                && ui
+                                                                    .button("Putar Voice Note / Audio")
+                                                                    .clicked()
                                                             {
-                                                                if let Some(ref acc_id) = active_acc
-                                                                {
-                                                                    deferred_cmds.push(
-                                                                        AppCommand::FetchMedia {
-                                                                            account_id: acc_id
-                                                                                .clone(),
-                                                                            message_id: msg
-                                                                                .message_id
-                                                                                .clone(),
-                                                                            open_after: false,
-                                                                            thumb_only: false,
-                                                                        },
-                                                                    );
-                                                                }
-                                                            }
-                                                        } else if msg.msg_type == "video"
-                                                            || msg.msg_type == "gif"
-                                                        {
-                                                            let lbl = if msg.msg_type == "gif" {
-                                                                "Unduh & Putar GIF"
-                                                            } else {
-                                                                "Unduh & Putar Video"
-                                                            };
-                                                            if ui.button(lbl).clicked() {
-                                                                if let Some(ref acc_id) = active_acc
+                                                                if let Some(ref acc_id) =
+                                                                    active_acc
                                                                 {
                                                                     deferred_cmds.push(
                                                                         AppCommand::FetchMedia {
@@ -933,189 +1470,307 @@ impl WahaDeskApp {
                                                                     );
                                                                 }
                                                             }
-                                                        } else if msg.msg_type == "audio"
-                                                            && ui
-                                                                .button("Putar Voice Note / Audio")
-                                                                .clicked()
-                                                        {
-                                                            if let Some(ref acc_id) = active_acc {
-                                                                deferred_cmds.push(
-                                                                    AppCommand::FetchMedia {
-                                                                        account_id: acc_id.clone(),
-                                                                        message_id: msg
-                                                                            .message_id
-                                                                            .clone(),
-                                                                        open_after: true,
-                                                                        thumb_only: false,
-                                                                    },
-                                                                );
-                                                            }
-                                                        }
 
-                                                        // F4-11: Rich text with clickable #53BDEB http/https links
-                                                        let has_tex = self
-                                                            .media_textures
-                                                            .contains_key(&msg.message_id);
-                                                        let clean_caption = if (msg.msg_type
-                                                            == "document"
-                                                            && msg.file_name.as_deref()
-                                                                == Some(msg.body.as_str()))
-                                                            || (has_tex
-                                                                && (text == "[Foto]"
-                                                                    || text == "[Gambar]"
-                                                                    || text == "[Stiker]"))
-                                                        {
-                                                            ""
-                                                        } else if has_tex {
-                                                            text.strip_prefix("[Foto] ")
-                                                                .or_else(|| {
-                                                                    text.strip_prefix("[Gambar] ")
-                                                                })
-                                                                .unwrap_or(&text)
-                                                        } else {
-                                                            &text
-                                                        };
-                                                        if !clean_caption.is_empty() {
-                                                            render_rich_message_text(
-                                                                ui,
-                                                                clean_caption,
-                                                                ctx,
-                                                            );
-                                                        }
-
-                                                        // Footer: reaction pill + timestamp + vector Ack icon (F4-12)
-                                                        ui.horizontal(|ui| {
-                                                            if let Some(ref react) = msg.reaction {
-                                                                egui::Frame::new()
-                                                                    .fill(BG_SIDEBAR)
-                                                                    .corner_radius(10.0)
-                                                                    .inner_margin(
-                                                                        egui::Margin::symmetric(
-                                                                            6, 1,
+                                                            // Caption/text + floating timestamp
+                                                            if !clean_caption.is_empty() {
+                                                                let text_rect =
+                                                                    render_rich_message_text(
+                                                                        ui,
+                                                                        &clean_caption,
+                                                                        ctx,
+                                                                        content_w,
+                                                                    );
+                                                                if placement
+                                                                    == MetaPlacement::Float
+                                                                {
+                                                                    paint_meta_cluster(
+                                                                        ui,
+                                                                        egui::pos2(
+                                                                            text_rect.left()
+                                                                                + content_w,
+                                                                            text_rect.bottom()
+                                                                                - 1.0,
                                                                         ),
-                                                                    )
-                                                                    .show(ui, |ui| {
-                                                                        ui.label(
-                                                                            egui::RichText::new(
-                                                                                react,
-                                                                            )
-                                                                            .size(12.0),
+                                                                        &time_str,
+                                                                        is_out,
+                                                                        msg.ack,
+                                                                        msg.is_starred,
+                                                                        TEXT_MUTED,
+                                                                        1.0,
+                                                                    );
+                                                                } else {
+                                                                    ui.add_space(2.0);
+                                                                    let (mr, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            egui::vec2(
+                                                                                content_w,
+                                                                                META_ROW_H,
+                                                                            ),
+                                                                            egui::Sense::hover(),
                                                                         );
-                                                                    });
-                                                            }
-                                                            if msg.is_starred {
-                                                                inline_icon(
+                                                                    paint_meta_cluster(
+                                                                        ui,
+                                                                        mr.right_bottom(),
+                                                                        &time_str,
+                                                                        is_out,
+                                                                        msg.ack,
+                                                                        msg.is_starred,
+                                                                        TEXT_MUTED,
+                                                                        1.0,
+                                                                    );
+                                                                }
+                                                            } else {
+                                                                ui.add_space(2.0);
+                                                                let (mr, _) = ui
+                                                                    .allocate_exact_size(
+                                                                        egui::vec2(
+                                                                            content_w,
+                                                                            META_ROW_H,
+                                                                        ),
+                                                                        egui::Sense::hover(),
+                                                                    );
+                                                                paint_meta_cluster(
                                                                     ui,
-                                                                    Icon::Star,
-                                                                    11.0,
-                                                                    egui::Color32::from_rgb(
-                                                                        0xFF, 0xD2, 0x79,
-                                                                    ),
+                                                                    mr.right_bottom(),
+                                                                    &time_str,
+                                                                    is_out,
+                                                                    msg.ack,
+                                                                    msg.is_starred,
+                                                                    TEXT_MUTED,
+                                                                    1.0,
                                                                 );
                                                             }
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    if is_out {
-                                                                        paint_ack_icon(ui, msg.ack);
-                                                                    }
-                                                                    ui.label(rich_regular(
-                                                                        &time_str, 10.5, TEXT_MUTED,
-                                                                    ));
-                                                                },
-                                                            );
                                                         });
-                                                    });
-                                                })
-                                                .response
-                                                .interact(egui::Sense::click());
+                                                    })
+                                                    .response
+                                                    .interact(egui::Sense::click());
 
-                                            // Right-click Context Menu
-                                            frame_resp.context_menu(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    for emoji in
-                                                        ["👍", "❤️", "😂", "😮", "😢", "🙏"]
-                                                    {
-                                                        if ui.button(emoji).clicked() {
-                                                            if let Some(ref acc_id) = active_acc {
-                                                                deferred_cmds.push(
-                                                                    AppCommand::ReactMessage {
-                                                                        account_id: acc_id.clone(),
-                                                                        chat_id: chat_id.clone(),
-                                                                        message_id: msg
-                                                                            .message_id
-                                                                            .clone(),
-                                                                        sender_jid: msg
-                                                                            .sender_jid
-                                                                            .clone(),
-                                                                        emoji: emoji.to_string(),
-                                                                    },
-                                                                );
-                                                            }
-                                                            ui.close_menu();
-                                                        }
-                                                    }
-                                                });
-                                                ui.separator();
-                                                if ui.button("Balas (Reply)").clicked() {
-                                                    deferred_reply = Some((
-                                                        msg.message_id.clone(),
-                                                        msg.sender_jid.clone().unwrap_or_else(
-                                                            || sender_display.clone(),
+                                                let bubble_rect = frame_resp.rect;
+
+                                                // Hover chevron (fade, DUR_HOVER) opening
+                                                // the message menu, like WhatsApp.
+                                                if !self.selection_mode {
+                                                    let chev_rect = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            bubble_rect.right() - 26.0,
+                                                            bubble_rect.top() + 2.0,
                                                         ),
-                                                        text.clone(),
-                                                    ));
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Pilih pesan").clicked() {
-                                                    deferred_enter_select =
-                                                        Some(msg.message_id.clone());
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Salin Teks").clicked() {
-                                                    ctx.copy_text(text.clone());
-                                                    deferred_banner = Some(
-                                                        "Teks pesan disalin ke clipboard.".into(),
+                                                        egui::vec2(24.0, 24.0),
                                                     );
-                                                    ui.close_menu();
-                                                }
-                                                if msg.msg_type != "text"
-                                                    && ui.button("Unduh / Buka Media").clicked()
-                                                {
-                                                    let fname = msg
-                                                        .file_name
-                                                        .as_deref()
-                                                        .unwrap_or(msg.body.as_str());
-                                                    if msg.msg_type == "document"
-                                                        && is_dangerous_executable_ext(fname)
-                                                    {
-                                                        deferred_danger_file =
-                                                            Some(fname.to_string());
-                                                    } else if let Some(ref acc_id) = active_acc {
-                                                        deferred_cmds.push(
-                                                            AppCommand::FetchMedia {
-                                                                account_id: acc_id.clone(),
-                                                                message_id: msg.message_id.clone(),
-                                                                open_after: true,
-                                                                thumb_only: false,
-                                                            },
+                                                    let chev_resp = ui.interact(
+                                                        chev_rect,
+                                                        egui::Id::new((
+                                                            "bubble_chev",
+                                                            &chat_id,
+                                                            &msg.message_id,
+                                                        )),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let hover_t = anim_bool(
+                                                        ctx,
+                                                        egui::Id::new((
+                                                            "bubble_hover",
+                                                            &chat_id,
+                                                            &msg.message_id,
+                                                        )),
+                                                        frame_resp.hovered()
+                                                            || chev_resp.hovered(),
+                                                        DUR_HOVER,
+                                                    );
+                                                    if hover_t > 0.01 {
+                                                        ui.painter().circle_filled(
+                                                            chev_rect.center(),
+                                                            12.0,
+                                                            fade(bubble_fill, 0.9 * hover_t),
+                                                        );
+                                                        paint_icon(
+                                                            ui,
+                                                            Icon::ChevronDown,
+                                                            egui::Rect::from_center_size(
+                                                                chev_rect.center(),
+                                                                egui::vec2(16.0, 16.0),
+                                                            ),
+                                                            fade(TEXT_SECONDARY, hover_t),
                                                         );
                                                     }
-                                                    ui.close_menu();
+                                                    if chev_resp
+                                                        .on_hover_text("Menu pesan")
+                                                        .clicked()
+                                                    {
+                                                        ctx.memory_mut(|m| {
+                                                            m.open_popup(
+                                                                frame_resp
+                                                                    .id
+                                                                    .with("context_menu"),
+                                                            )
+                                                        });
+                                                    }
                                                 }
-                                                if ui.button("Info Pesan").clicked() {
-                                                    deferred_banner = Some(format!(
-                                                        "Pengirim: {sender_display} | Tipe: {} | Waktu: {}",
-                                                        msg.msg_type,
-                                                        format_short_time_with_today(
-                                                            msg.timestamp,
-                                                            today
-                                                        )
-                                                    ));
-                                                    ui.close_menu();
+
+                                                // Reaction pill overlapping the bubble's
+                                                // bottom edge; the 12px strip reserves
+                                                // space so it never covers the next bubble.
+                                                if let Some(ref react) = msg.reaction {
+                                                    let (strip, _) = ui.allocate_exact_size(
+                                                        egui::vec2(bubble_rect.width(), 12.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let pill_w = measure_text_width(
+                                                        ctx,
+                                                        react,
+                                                        font_regular(12.0),
+                                                    ) + 14.0;
+                                                    let pill = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            strip.left() + 8.0,
+                                                            strip.top() - 8.0,
+                                                        ),
+                                                        egui::vec2(pill_w, 20.0),
+                                                    );
+                                                    ui.painter()
+                                                        .rect_filled(pill, 10.0, BG_ELEVATED);
+                                                    ui.painter().rect_stroke(
+                                                        pill,
+                                                        10.0,
+                                                        egui::Stroke::new(2.0_f32, BG_CHAT_CANVAS),
+                                                        egui::StrokeKind::Outside,
+                                                    );
+                                                    ui.painter().text(
+                                                        pill.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        react,
+                                                        font_regular(12.0),
+                                                        TEXT_PRIMARY,
+                                                    );
                                                 }
+
+                                                // Context menu: reaction row + actions,
+                                                // WhatsApp popover styling within egui's
+                                                // built-in context_menu (no fade/scale
+                                                // animation available there).
+                                                frame_resp.context_menu(|ui| {
+                                                    ui.set_min_width(228.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                                        for emoji in
+                                                            ["👍", "❤️", "😂", "😮", "😢", "🙏"]
+                                                        {
+                                                            let (er, eresp) = ui
+                                                                .allocate_exact_size(
+                                                                    egui::vec2(34.0, 34.0),
+                                                                    egui::Sense::click(),
+                                                                );
+                                                            if eresp.hovered() {
+                                                                ui.painter().circle_filled(
+                                                                    er.center(),
+                                                                    16.0,
+                                                                    BG_HOVER_SUBTLE,
+                                                                );
+                                                                ui.ctx().set_cursor_icon(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                );
+                                                            }
+                                                            ui.painter().text(
+                                                                er.center(),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                emoji,
+                                                                font_regular(19.0),
+                                                                TEXT_PRIMARY,
+                                                            );
+                                                            if eresp
+                                                                .on_hover_text("Beri reaksi")
+                                                                .clicked()
+                                                            {
+                                                                if let Some(ref acc_id) =
+                                                                    active_acc
+                                                                {
+                                                                    deferred_cmds.push(
+                                                                        AppCommand::ReactMessage {
+                                                                            account_id: acc_id
+                                                                                .clone(),
+                                                                            chat_id: chat_id
+                                                                                .clone(),
+                                                                            message_id: msg
+                                                                                .message_id
+                                                                                .clone(),
+                                                                            sender_jid: msg
+                                                                                .sender_jid
+                                                                                .clone(),
+                                                                            emoji: emoji
+                                                                                .to_string(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                                ui.close_menu();
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.separator();
+                                                    if menu_row(ui, "Balas") {
+                                                        deferred_reply = Some((
+                                                            msg.message_id.clone(),
+                                                            msg.sender_jid
+                                                                .clone()
+                                                                .unwrap_or_else(|| {
+                                                                    sender_display.clone()
+                                                                }),
+                                                            text.clone(),
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                    if menu_row(ui, "Pilih pesan") {
+                                                        deferred_enter_select =
+                                                            Some(msg.message_id.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                    if menu_row(ui, "Salin") {
+                                                        ctx.copy_text(text.clone());
+                                                        deferred_banner = Some(
+                                                            "Teks pesan disalin ke clipboard."
+                                                                .into(),
+                                                        );
+                                                        ui.close_menu();
+                                                    }
+                                                    if msg.msg_type != "text"
+                                                        && menu_row(ui, "Unduh / Buka Media")
+                                                    {
+                                                        let fname = msg
+                                                            .file_name
+                                                            .as_deref()
+                                                            .unwrap_or(msg.body.as_str());
+                                                        if msg.msg_type == "document"
+                                                            && is_dangerous_executable_ext(fname)
+                                                        {
+                                                            deferred_danger_file =
+                                                                Some(fname.to_string());
+                                                        } else if let Some(ref acc_id) =
+                                                            active_acc
+                                                        {
+                                                            deferred_cmds.push(
+                                                                AppCommand::FetchMedia {
+                                                                    account_id: acc_id.clone(),
+                                                                    message_id: msg
+                                                                        .message_id
+                                                                        .clone(),
+                                                                    open_after: true,
+                                                                    thumb_only: false,
+                                                                },
+                                                            );
+                                                        }
+                                                        ui.close_menu();
+                                                    }
+                                                    if menu_row(ui, "Info pesan") {
+                                                        deferred_banner = Some(format!(
+                                                            "Pengirim: {sender_display} | Tipe: {} | Waktu: {}",
+                                                            msg.msg_type,
+                                                            format_short_time_with_today(
+                                                                msg.timestamp,
+                                                                today
+                                                            )
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                });
                                             });
                                         });
                                     });
@@ -1174,14 +1829,16 @@ impl WahaDeskApp {
                     self.selected_message_ids.insert(mid);
                 }
 
-                // Optional Sticker Drawer above composer bar
-                if self.show_sticker_drawer {
+                // Optional Sticker Drawer above composer bar (slide+fade)
+                if sticker_t > 0.01 {
+                    ui.add_space((1.0 - sticker_t) * 10.0);
                     egui::Frame::new()
                         .fill(BG_SIDEBAR)
                         .inner_margin(egui::Margin::symmetric(14, 8))
                         .show(ui, |ui| {
+                            ui.set_opacity(sticker_t);
                             ui.set_width(ui.available_width());
-                            ui.set_height(204.0);
+                            ui.set_height(204.0 * sticker_t);
                             ui.horizontal(|ui| {
                                 ui.label(rich_semibold(
                                     format!("Stiker Tersinkron ({})", self.stickers.len()),
@@ -1259,6 +1916,7 @@ impl WahaDeskApp {
                         .fill(BG_SURFACE)
                         .inner_margin(egui::Margin::symmetric(18, 14))
                         .show(ui, |ui| {
+                            ui.set_opacity(selection_t.max(0.01));
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(rich_semibold(
