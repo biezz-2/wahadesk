@@ -3,12 +3,14 @@ use wahadesk_core::MessageDirection;
 
 use crate::app_state::WahaDeskApp;
 use crate::theme::{
-    ACCENT_GREEN, BG_SURFACE, BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_GREEN, BG_HOVER_SUBTLE, BG_SURFACE, BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::helpers::{
     draw_avatar_or_photo, format_short_time_with_today, sender_name_color, truncate_preview,
     BG_BUBBLE_IN, BG_BUBBLE_OUT, BG_CHAT_CANVAS, BG_HEADER, BG_SIDEBAR, TEXT_MUTED,
 };
+use crate::ui::icons::{icon_button, inline_icon, Icon};
 use crate::ui::{MediaHubTab, NavTab, RightDrawerMode, SettingsSection};
 use crate::worker::AppCommand;
 
@@ -195,13 +197,17 @@ impl WahaDeskApp {
                                 });
 
                             ui.add_space(24.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "🔒 Your personal messages are end-to-end encrypted",
-                                )
-                                .size(13.5)
-                                .color(ink_muted),
-                            );
+                            ui.horizontal(|ui| {
+                                inline_icon(ui, Icon::Lock, 14.0, ink_muted);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Your personal messages are end-to-end encrypted",
+                                    )
+                                    .size(13.5)
+                                    .color(ink_muted),
+                                );
+                            });
                             ui.add_space(24.0);
                         });
                     });
@@ -297,38 +303,40 @@ impl WahaDeskApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    // ⋮ More Menu (Screen 12: Menu Opsi Chat)
-                                    let more_btn = ui.add(
-                                        egui::Button::new(
-                                            egui::RichText::new("⋮").size(18.0).color(TEXT_BRIGHT),
-                                        )
-                                        .frame(false),
+                                    // More Menu (Screen 12: Menu Opsi Chat)
+                                    let more_btn = icon_button(
+                                        ui,
+                                        Icon::More,
+                                        16.0,
+                                        egui::vec2(32.0, 32.0),
+                                        TEXT_BRIGHT,
+                                        BG_HOVER_SUBTLE,
+                                        "Menu opsi chat",
                                     );
                                     let more_anchor = more_btn.rect.right_bottom();
-                                    if more_btn.on_hover_text("Menu opsi chat").clicked() {
+                                    if more_btn.clicked() {
                                         self.chat_options_anchor = more_anchor;
                                         self.chat_options_open = !self.chat_options_open;
                                     }
-                                    ui.add_space(10.0);
+                                    ui.add_space(6.0);
 
-                                    // 🔍 Search Messages (Screen 10 & 11)
+                                    // Search Messages (Screen 10 & 11)
                                     let search_active =
                                         self.right_drawer == RightDrawerMode::SearchMessages;
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("🔍").size(15.0).color(
-                                                    if search_active {
-                                                        ACCENT_GREEN
-                                                    } else {
-                                                        TEXT_BRIGHT
-                                                    },
-                                                ),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Cari pesan & kalender")
-                                        .clicked()
+                                    if icon_button(
+                                        ui,
+                                        Icon::Search,
+                                        16.0,
+                                        egui::vec2(32.0, 32.0),
+                                        if search_active {
+                                            ACCENT_GREEN
+                                        } else {
+                                            TEXT_BRIGHT
+                                        },
+                                        BG_HOVER_SUBTLE,
+                                        "Cari pesan & kalender",
+                                    )
+                                    .clicked()
                                     {
                                         self.right_drawer = if search_active {
                                             RightDrawerMode::None
@@ -336,38 +344,36 @@ impl WahaDeskApp {
                                             RightDrawerMode::SearchMessages
                                         };
                                     }
-                                    ui.add_space(10.0);
+                                    ui.add_space(6.0);
 
-                                    // 🖼 Media Hub quick button (Screens 14, 15, 16)
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("🖼")
-                                                    .size(15.0)
-                                                    .color(ICON_MUTED),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Media, dokumen & tautan")
-                                        .clicked()
+                                    // Media Hub quick button (Screens 14, 15, 16)
+                                    if icon_button(
+                                        ui,
+                                        Icon::Media,
+                                        16.0,
+                                        egui::vec2(32.0, 32.0),
+                                        ICON_MUTED,
+                                        BG_HOVER_SUBTLE,
+                                        "Media, dokumen & tautan",
+                                    )
+                                    .clicked()
                                     {
                                         self.media_hub_tab = MediaHubTab::Media;
                                         self.media_hub_open = true;
                                     }
-                                    ui.add_space(10.0);
+                                    ui.add_space(6.0);
 
-                                    // ↻ Refresh messages
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("↻")
-                                                    .size(15.0)
-                                                    .color(ICON_MUTED),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Segarkan pesan")
-                                        .clicked()
+                                    // Refresh messages
+                                    if icon_button(
+                                        ui,
+                                        Icon::Refresh,
+                                        15.0,
+                                        egui::vec2(32.0, 32.0),
+                                        ICON_MUTED,
+                                        BG_HOVER_SUBTLE,
+                                        "Segarkan pesan",
+                                    )
+                                    .clicked()
                                     {
                                         if let Some(acc_id) = self.selected_account_id.clone() {
                                             self.send_cmd(AppCommand::SelectChat {
@@ -947,7 +953,7 @@ impl WahaDeskApp {
                         });
                 }
 
-                // Bottom Composer Bar: [📎 File] [😀 Stiker] [Ketik pesan...] [Kirim] [🎤 VN]
+                // Bottom Composer Bar: [Attach] [Sticker] [Input] [Send] [Mic/VN]
                 egui::Frame::new()
                     .fill(BG_HEADER)
                     .inner_margin(egui::Margin::symmetric(12, 10))
@@ -995,13 +1001,17 @@ impl WahaDeskApp {
                             );
                         } else {
                             ui.horizontal(|ui| {
-                                // 📎 Attach File / Image
-                                if ui
-                                    .button("📎 File")
-                                    .on_hover_text(
-                                        "Lampirkan gambar, dokumen, atau audio (maks 25 MB)",
-                                    )
-                                    .clicked()
+                                // Attach File / Image
+                                if icon_button(
+                                    ui,
+                                    Icon::Attach,
+                                    18.0,
+                                    egui::vec2(32.0, 32.0),
+                                    ICON_MUTED,
+                                    BG_HOVER_SUBTLE,
+                                    "Lampirkan gambar, dokumen, atau audio (maks 25 MB)",
+                                )
+                                .clicked()
                                 {
                                     if let Some(path) = rfd::FileDialog::new().pick_file() {
                                         if let Some(ref acc_id) = active_acc {
@@ -1015,11 +1025,21 @@ impl WahaDeskApp {
                                     }
                                 }
 
-                                // 😀 Sticker Drawer toggle
-                                if ui
-                                    .button("Stiker")
-                                    .on_hover_text("Buka galeri stiker WhatsApp tersinkron")
-                                    .clicked()
+                                // Sticker / Emoji Drawer toggle
+                                if icon_button(
+                                    ui,
+                                    Icon::Emoji,
+                                    18.0,
+                                    egui::vec2(32.0, 32.0),
+                                    if self.show_sticker_drawer {
+                                        ACCENT_GREEN
+                                    } else {
+                                        ICON_MUTED
+                                    },
+                                    BG_HOVER_SUBTLE,
+                                    "Buka galeri stiker WhatsApp tersinkron",
+                                )
+                                .clicked()
                                 {
                                     self.show_sticker_drawer = !self.show_sticker_drawer;
                                     if self.show_sticker_drawer {
@@ -1036,7 +1056,7 @@ impl WahaDeskApp {
                                     !self.sending_in_flight,
                                     egui::TextEdit::singleline(&mut self.composer_text)
                                         .hint_text("Ketik pesan...")
-                                        .desired_width((ui.available_width() - 155.0).max(120.0)),
+                                        .desired_width((ui.available_width() - 120.0).max(120.0)),
                                 );
                                 let enter_send = edit.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1056,10 +1076,10 @@ impl WahaDeskApp {
                                     self.trigger_send();
                                 }
 
-                                // 🎤 Voice Note record / stop & send
+                                // Voice Note record / stop & send
                                 if self.voice_recorder.is_recording() {
                                     let stop_btn = egui::Button::new(
-                                        egui::RichText::new("⏹ Kirim VN")
+                                        egui::RichText::new("Kirim VN")
                                             .color(egui::Color32::WHITE)
                                             .strong(),
                                     )
@@ -1079,17 +1099,23 @@ impl WahaDeskApp {
                                             Err(e) => self.banner_error = Some(e),
                                         }
                                     }
-                                } else if ui
-                                    .button("🎤 VN")
-                                    .on_hover_text("Rekam & kirim Voice Note dari mikrofon")
-                                    .clicked()
+                                } else if icon_button(
+                                    ui,
+                                    Icon::Mic,
+                                    18.0,
+                                    egui::vec2(32.0, 32.0),
+                                    ICON_MUTED,
+                                    BG_HOVER_SUBTLE,
+                                    "Rekam & kirim Voice Note dari mikrofon",
+                                )
+                                .clicked()
                                 {
                                     let temp_dir = self.data_dir.join("tmp_vn");
                                     if let Err(e) = self.voice_recorder.start(&temp_dir) {
                                         self.banner_error = Some(e);
                                     } else {
                                         self.banner_info = Some(
-                                            "Merekam Voice Note... klik '⏹ Kirim VN' untuk mengirim."
+                                            "Merekam Voice Note... klik 'Kirim VN' untuk mengirim."
                                                 .into(),
                                         );
                                     }

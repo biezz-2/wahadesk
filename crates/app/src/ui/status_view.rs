@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::icons::{inline_icon, paint_icon, Icon};
 use crate::ui::StatusItem;
 use eframe::egui;
 use std::collections::HashMap;
@@ -233,13 +234,10 @@ pub fn render_status_empty_panel(ui: &mut egui::Ui) {
                 ui.vertical_centered(|ui| {
                     let (r, _) =
                         ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_stroke(r.center(), 32.0, egui::Stroke::new(2.5_f32, ICON_MUTED));
-                    ui.painter().text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "◎",
-                        egui::FontId::proportional(30.0),
+                    paint_icon(
+                        ui,
+                        Icon::Status,
+                        egui::Rect::from_center_size(r.center(), egui::vec2(56.0, 56.0)),
                         ICON_MUTED,
                     );
                     ui.add_space(18.0);
@@ -257,11 +255,17 @@ pub fn render_status_empty_panel(ui: &mut egui::Ui) {
                         .color(TEXT_SECONDARY),
                     );
                     ui.add_space(28.0);
-                    ui.label(
-                        egui::RichText::new("🔒 Pembaruan status Anda terenkripsi secara end-to-end")
+                    ui.horizontal(|ui| {
+                        inline_icon(ui, Icon::Lock, 12.0, TEXT_SECONDARY);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Pembaruan status Anda terenkripsi secara end-to-end",
+                            )
                             .size(12.0)
                             .color(TEXT_SECONDARY),
-                    );
+                        );
+                    });
                 });
             });
         });
@@ -544,9 +548,9 @@ pub fn render_status_viewer_overlay(
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new(if is_video {
-                                                    "▶ Unduh & Putar Video"
+                                                    "Unduh & Putar Video"
                                                 } else {
-                                                    "🖼 Unduh & Buka Foto"
+                                                    "Unduh & Buka Foto"
                                                 })
                                                 .strong()
                                                 .size(13.0)

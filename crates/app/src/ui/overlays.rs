@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::DEFAULT_LABELS;
 use eframe::egui;
 
@@ -46,31 +47,31 @@ pub fn render_chat_options_popover(
                     ui.set_width(248.0);
 
                     let info_label = if is_group { "Info grup" } else { "Info kontak" };
-                    if menu_row(ui, "ℹ", info_label, TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Info, info_label, TEXT_PRIMARY) {
                         action = ChatMenuAction::OpenGroupInfo;
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "🔍", "Cari pesan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Search, "Cari pesan", TEXT_PRIMARY) {
                         action = ChatMenuAction::OpenSearch;
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "🖼", "Media, dokumen & tautan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Media, "Media, dokumen & tautan", TEXT_PRIMARY) {
                         action = ChatMenuAction::OpenMediaHub;
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "☑", "Pilih pesan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::SelectCheck, "Pilih pesan", TEXT_PRIMARY) {
                         action = ChatMenuAction::Notify("Mode pilih pesan aktif".into());
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "🔕", "Senyapkan notifikasi", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Mute, "Senyapkan notifikasi", TEXT_PRIMARY) {
                         action = ChatMenuAction::Notify("Notifikasi obrolan disenyapkan".into());
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "🔒", "Kunci chat", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Lock, "Kunci chat", TEXT_PRIMARY) {
                         action = ChatMenuAction::Notify("Chat dikunci secara lokal".into());
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "🎨", "Tema obrolan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Theme, "Tema obrolan", TEXT_PRIMARY) {
                         action =
                             ChatMenuAction::Notify("Tema obrolan: Dark Mode (FigCraft)".into());
                         clicked_inside = true;
@@ -80,11 +81,11 @@ pub fn render_chat_options_popover(
                     } else {
                         "Tambah ke favorit"
                     };
-                    if menu_row(ui, "★", fav_label, TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Star, fav_label, TEXT_PRIMARY) {
                         action = ChatMenuAction::ToggleFavorite;
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "🏷", "Tambah ke daftar", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Tag, "Tambah ke daftar", TEXT_PRIMARY) {
                         action = ChatMenuAction::Notify("Pilih label dari filter daftar".into());
                         clicked_inside = true;
                     }
@@ -96,24 +97,17 @@ pub fn render_chat_options_popover(
                     ui.painter().rect_filled(div, 0.0, BORDER_MENU);
                     ui.add_space(4.0);
 
-                    if menu_row(ui, "✕", "Tutup obrolan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Close, "Tutup obrolan", TEXT_PRIMARY) {
                         action = ChatMenuAction::CloseChat;
                         clicked_inside = true;
                     }
-                    if menu_row(ui, "🧹", "Bersihkan obrolan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Broom, "Bersihkan obrolan", TEXT_PRIMARY) {
                         action = ChatMenuAction::Notify(
                             "Gunakan Setelan → Privasi untuk hapus cache".into(),
                         );
                         clicked_inside = true;
                     }
-                    if is_group
-                        && menu_row(
-                            ui,
-                            "🚪",
-                            "Keluar dari grup",
-                            egui::Color32::from_rgb(0xF1, 0x5C, 0x6D),
-                        )
-                    {
+                    if is_group && menu_row(ui, Icon::Logout, "Keluar dari grup", ACCENT_DANGER) {
                         action = ChatMenuAction::Notify(
                             "Keluar dari grup memerlukan konfirmasi di perangkat".into(),
                         );
@@ -169,7 +163,7 @@ pub fn render_label_filter_dropdown(
                     ui.set_width(224.0);
 
                     if selected_label.is_some()
-                        && menu_row(ui, "↺", "Semua daftar (Reset)", ACCENT_GREEN)
+                        && menu_row(ui, Icon::Refresh, "Semua daftar (Reset)", ACCENT_GREEN)
                     {
                         *selected_label = None;
                         clicked_inside = true;
@@ -217,7 +211,7 @@ pub fn render_label_filter_dropdown(
                     ui.painter().rect_filled(div, 0.0, BORDER_MENU);
                     ui.add_space(4.0);
 
-                    if menu_row(ui, "+", "Daftar baru", ACCENT_GREEN) {
+                    if menu_row(ui, Icon::Plus, "Daftar baru", ACCENT_GREEN) {
                         notice = Some("Fitur tambah daftar kustom siap digunakan".to_string());
                         clicked_inside = true;
                     }
@@ -238,28 +232,26 @@ pub fn render_label_filter_dropdown(
     notice
 }
 
-fn menu_row(ui: &mut egui::Ui, icon: &str, label: &str, text_color: egui::Color32) -> bool {
+fn menu_row(ui: &mut egui::Ui, icon: Icon, label: &str, text_color: egui::Color32) -> bool {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 38.0), egui::Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(
-            r,
-            0.0,
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-        );
+        ui.painter().rect_filled(r, 0.0, BG_HOVER_SUBTLE);
     }
-    ui.painter().text(
-        egui::pos2(r.left() + 20.0, r.center().y),
-        egui::Align2::CENTER_CENTER,
+    paint_icon(
+        ui,
         icon,
-        egui::FontId::proportional(14.0),
+        egui::Rect::from_center_size(
+            egui::pos2(r.left() + 22.0, r.center().y),
+            egui::vec2(16.0, 16.0),
+        ),
         text_color,
     );
     ui.painter().text(
-        egui::pos2(r.left() + 40.0, r.center().y),
+        egui::pos2(r.left() + 44.0, r.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.5),
+        font_regular(13.5),
         text_color,
     );
     resp.clicked()

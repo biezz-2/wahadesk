@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use app_state::WahaDeskApp;
 use demo::parse_demo_config;
-use theme::{apply_figcraft_dark_theme, WINDOW_DEFAULT_H, WINDOW_DEFAULT_W};
+use theme::{apply_figcraft_dark_theme, configure_fonts, WINDOW_DEFAULT_H, WINDOW_DEFAULT_W};
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
@@ -45,7 +45,7 @@ fn main() -> eframe::Result<()> {
         "WahaDesk",
         options,
         Box::new(move |cc| {
-            configure_system_fonts(&cc.egui_ctx);
+            configure_fonts(&cc.egui_ctx);
             apply_figcraft_dark_theme(&cc.egui_ctx);
             let app = match demo_cfg {
                 Some(cfg) => WahaDeskApp::new_demo(cc.egui_ctx.clone(), cfg),
@@ -54,40 +54,6 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
-}
-
-/// Loads Windows/Linux system fallback fonts so Unicode symbols & emoji do not render as `□`.
-fn configure_system_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates: &[(&str, &str)] = &[
-        ("win_segoe_ui", "C:\\Windows\\Fonts\\segoeui.ttf"),
-        ("win_segoe_sym", "C:\\Windows\\Fonts\\seguisym.ttf"),
-        ("win_segoe_emoji", "C:\\Windows\\Fonts\\seguiemj.ttf"),
-        (
-            "linux_dejavu",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ),
-        (
-            "linux_noto_sym",
-            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-        ),
-    ];
-
-    for (name, path) in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                (*name).to_string(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                prop.push((*name).to_string());
-            }
-            if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                mono.push((*name).to_string());
-            }
-        }
-    }
-    ctx.set_fonts(fonts);
 }
 
 fn default_db_path() -> PathBuf {

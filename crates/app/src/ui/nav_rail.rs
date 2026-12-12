@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::NavTab;
 use eframe::egui;
 
@@ -44,7 +45,7 @@ pub fn render_nav_rail(
                 // Top Group (40x40 buttons, gap 6)
                 if rail_icon_btn(
                     ui,
-                    "💬",
+                    Icon::Chat,
                     "Chat",
                     active_tab == NavTab::Chats,
                     if total_unread > 0 {
@@ -64,7 +65,7 @@ pub fn render_nav_rail(
 
                 if rail_icon_btn(
                     ui,
-                    "◎",
+                    Icon::Status,
                     "Status",
                     active_tab == NavTab::Status,
                     None,
@@ -76,7 +77,7 @@ pub fn render_nav_rail(
 
                 if rail_icon_btn(
                     ui,
-                    "📢",
+                    Icon::Channels,
                     "Saluran",
                     active_tab == NavTab::Channels,
                     None,
@@ -88,7 +89,7 @@ pub fn render_nav_rail(
 
                 if rail_icon_btn(
                     ui,
-                    "👥",
+                    Icon::Communities,
                     "Komunitas",
                     active_tab == NavTab::Communities,
                     None,
@@ -106,7 +107,7 @@ pub fn render_nav_rail(
 
                 if rail_icon_btn(
                     ui,
-                    "🗄",
+                    Icon::Archive,
                     "Diarsipkan",
                     active_tab == NavTab::Archived,
                     if archived_count > 0 {
@@ -149,7 +150,7 @@ pub fn render_nav_rail(
 
                 if rail_icon_btn(
                     ui,
-                    "⚙",
+                    Icon::Settings,
                     "Setelan",
                     active_tab == NavTab::Settings,
                     None,
@@ -160,7 +161,14 @@ pub fn render_nav_rail(
 
                 ui.add_space(6.0);
 
-                if rail_icon_btn(ui, "🖼", "Media, Dokumen & Tautan", false, None, false) {
+                if rail_icon_btn(
+                    ui,
+                    Icon::Media,
+                    "Media, Dokumen & Tautan",
+                    false,
+                    None,
+                    false,
+                ) {
                     action = NavRailAction::OpenMediaHub;
                 }
             });
@@ -171,7 +179,7 @@ pub fn render_nav_rail(
 
 fn rail_icon_btn(
     ui: &mut egui::Ui,
-    icon: &str,
+    icon: Icon,
     tooltip: &str,
     active: bool,
     badge: Option<String>,
@@ -182,21 +190,13 @@ fn rail_icon_btn(
         ui.painter()
             .circle_filled(rect.center(), 20.0, NAV_ACTIVE_BG);
     } else if resp.hovered() {
-        ui.painter().circle_filled(
-            rect.center(),
-            20.0,
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-        );
+        ui.painter()
+            .circle_filled(rect.center(), 20.0, BG_HOVER_SUBTLE);
     }
 
     let color = if active { TEXT_BRIGHT } else { ICON_MUTED };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        icon,
-        egui::FontId::proportional(18.0),
-        color,
-    );
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
+    paint_icon(ui, icon, icon_rect, color);
 
     if let Some(b) = badge {
         let badge_pos = egui::pos2(rect.right() - 8.0, rect.top() + 8.0);

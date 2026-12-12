@@ -33,6 +33,7 @@ pub(crate) enum DemoScreen {
     MediaHubDokumen,
     MediaHubTautan,
     Settings,
+    IconSheet,
 }
 
 impl DemoScreen {
@@ -59,6 +60,7 @@ impl DemoScreen {
                 Some(Self::MediaHubTautan)
             }
             "settings" | "setelan" => Some(Self::Settings),
+            "icon_sheet" | "design_sheet" | "f1" => Some(Self::IconSheet),
             _ => None,
         }
     }
@@ -709,6 +711,7 @@ pub(crate) struct DemoScreenPreset {
     pub(crate) active_status_idx: Option<usize>,
     pub(crate) media_hub_open: bool,
     pub(crate) media_hub_tab: MediaHubTab,
+    pub(crate) show_design_sheet: bool,
 }
 
 impl DemoScreenPreset {
@@ -727,6 +730,7 @@ impl DemoScreenPreset {
             active_status_idx: None,
             media_hub_open: false,
             media_hub_tab: MediaHubTab::Media,
+            show_design_sheet: false,
         };
         match screen {
             DemoScreen::Login => {
@@ -782,6 +786,9 @@ impl DemoScreenPreset {
             }
             DemoScreen::Settings => {
                 p.nav_tab = NavTab::Settings;
+            }
+            DemoScreen::IconSheet => {
+                p.show_design_sheet = true;
             }
         }
         p

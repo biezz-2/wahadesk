@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::{month_name_id, CalendarPickerState, MediaHubTab, RightDrawerMode};
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use eframe::egui;
@@ -395,20 +396,26 @@ fn render_search_messages_drawer(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let cal_btn = ui.add(
-                    egui::Button::new(egui::RichText::new("📅").size(16.0).color(
-                        if calendar.open || calendar.selected_day.is_some() {
-                            ACCENT_GREEN
-                        } else {
-                            ICON_MUTED
-                        },
-                    ))
-                    .fill(if calendar.open {
+                let (cal_rect, cal_btn) =
+                    ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+                ui.painter().rect_filled(
+                    cal_rect,
+                    18.0,
+                    if calendar.open {
                         ACTIVE_PILL_BG
                     } else {
                         BG_INPUT
-                    })
-                    .corner_radius(egui::CornerRadius::same(18)),
+                    },
+                );
+                paint_icon(
+                    ui,
+                    Icon::Calendar,
+                    egui::Rect::from_center_size(cal_rect.center(), egui::vec2(18.0, 18.0)),
+                    if calendar.open || calendar.selected_day.is_some() {
+                        ACCENT_GREEN
+                    } else {
+                        ICON_MUTED
+                    },
                 );
                 cal_btn_pos = cal_btn.rect.left_bottom();
                 if cal_btn.on_hover_text("Cari berdasarkan tanggal").clicked() {

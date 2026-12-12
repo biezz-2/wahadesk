@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::icons::{inline_icon, Icon};
 use eframe::egui;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -345,15 +346,22 @@ impl InAppMediaViewer {
                         .show(ui, |ui| {
                             ui.set_min_size(egui::vec2(screen.width() - 48.0, 36.0));
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(if self.is_video {
-                                        format!("🎬  {}", self.title)
+                                inline_icon(
+                                    ui,
+                                    if self.is_video {
+                                        Icon::Video
                                     } else {
-                                        format!("🖼  {}", self.title)
-                                    })
-                                    .strong()
-                                    .size(15.5)
-                                    .color(TEXT_BRIGHT),
+                                        Icon::Media
+                                    },
+                                    18.0,
+                                    TEXT_BRIGHT,
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(&self.title)
+                                        .strong()
+                                        .size(15.5)
+                                        .color(TEXT_BRIGHT),
                                 );
 
                                 ui.with_layout(
@@ -549,11 +557,7 @@ impl InAppMediaViewer {
                                                 should_replay = true;
                                             }
                                         } else {
-                                            let lbl = if self.paused {
-                                                "▶ Lanjut"
-                                            } else {
-                                                "⏸ Jeda"
-                                            };
+                                            let lbl = if self.paused { "Lanjut" } else { "Jeda" };
                                             if ui
                                                 .add(
                                                     egui::Button::new(
@@ -585,11 +589,7 @@ impl InAppMediaViewer {
                                         );
                                         ui.add_space(10.0);
 
-                                        let mute_lbl = if self.muted {
-                                            "🔇 Bisu"
-                                        } else {
-                                            "🔊 Suara"
-                                        };
+                                        let mute_lbl = if self.muted { "Bisu" } else { "Suara" };
                                         if ui
                                             .add(
                                                 egui::Button::new(

@@ -74,33 +74,6 @@ pub(crate) fn sender_name_color(seed: &str) -> egui::Color32 {
     COLORS[hash % COLORS.len()]
 }
 
-pub(crate) fn avatar_color(seed: &str) -> egui::Color32 {
-    const PALETTE: [egui::Color32; 6] = [
-        egui::Color32::from_rgb(0, 128, 105),
-        egui::Color32::from_rgb(42, 117, 179),
-        egui::Color32::from_rgb(138, 79, 158),
-        egui::Color32::from_rgb(186, 104, 60),
-        egui::Color32::from_rgb(56, 142, 142),
-        egui::Color32::from_rgb(120, 110, 180),
-    ];
-    let hash = seed
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_add(b as usize));
-    PALETTE[hash % PALETTE.len()]
-}
-
-pub(crate) fn initials_from_name(name: &str) -> String {
-    let clean = name.split('@').next().unwrap_or(name).trim();
-    let words: Vec<&str> = clean.split_whitespace().collect();
-    if words.len() >= 2 {
-        let a = words[0].chars().next().unwrap_or('?');
-        let b = words[1].chars().next().unwrap_or(' ');
-        format!("{a}{b}").to_uppercase()
-    } else {
-        clean.chars().take(2).collect::<String>().to_uppercase()
-    }
-}
-
 pub(crate) fn draw_avatar(ui: &mut egui::Ui, name: &str, radius: f32) {
     draw_avatar_or_photo(ui, name, radius, None);
 }
@@ -111,21 +84,7 @@ pub(crate) fn draw_avatar_or_photo(
     radius: f32,
     photo: Option<&egui::TextureHandle>,
 ) {
-    let size = egui::vec2(radius * 2.0, radius * 2.0);
-    if let Some(tex) = photo {
-        ui.add(egui::Image::new(tex).fit_to_exact_size(size));
-    } else {
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let painter = ui.painter();
-        painter.circle_filled(rect.center(), radius, avatar_color(name));
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            initials_from_name(name),
-            egui::FontId::proportional(radius * 0.78),
-            egui::Color32::WHITE,
-        );
-    }
+    crate::ui::avatar::draw_circle_avatar(ui, radius * 2.0, name, photo, None);
 }
 
 pub(crate) fn truncate_preview(s: &str, max_chars: usize) -> String {
