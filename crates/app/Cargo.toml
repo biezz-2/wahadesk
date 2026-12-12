@@ -8,6 +8,11 @@ license.workspace = true
 name = "wahadesk"
 path = "src/main.rs"
 
+[features]
+default = []
+# §3.6: Optional Cargo feature enabling VoIP call transport adapter (Jalur B, docs/ADR_F10_CALLS.md)
+calls = ["wahadesk-calls/voip-backend"]
+
 [dependencies]
 argon2 = "0.5"
 base64 = "0.22"
@@ -25,6 +30,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true
 wahadesk-assistant = { path = "../assistant" }
 wahadesk-assistant-mcp = { path = "../assistant-mcp" }
+wahadesk-calls = { path = "../calls" }
 wahadesk-core = { path = "../core" }
 wahadesk-storage = { path = "../storage" }
 wahadesk-waha-client = { path = "../waha-client" }

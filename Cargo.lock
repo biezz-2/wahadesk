@@ -4664,6 +4664,7 @@ dependencies = [
  "uuid",
  "wahadesk-assistant",
  "wahadesk-assistant-mcp",
+ "wahadesk-calls",
  "wahadesk-core",
  "wahadesk-storage",
  "wahadesk-waha-client",
@@ -4701,6 +4702,17 @@ dependencies = [
  "wahadesk-assistant",
  "wahadesk-core",
  "wahadesk-storage",
+]
+
+[[package]]
+name = "wahadesk-calls"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+ "wahadesk-core",
 ]
 
 [[package]]

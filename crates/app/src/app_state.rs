@@ -164,6 +164,7 @@ pub(crate) struct WahaDeskApp {
     pub(crate) chat_theme_idx: usize,
     pub(crate) media_hub_ui: crate::ui::media_hub::MediaHubUiState,
     pub(crate) assistant_ui: crate::ui::assistant::AssistantUiState,
+    pub(crate) calls_ui: crate::ui::calls::CallsUiState,
 }
 
 impl WahaDeskApp {
@@ -289,6 +290,7 @@ impl WahaDeskApp {
             chat_theme_idx: 0,
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
             assistant_ui: crate::ui::assistant::AssistantUiState::default(),
+            calls_ui: crate::ui::calls::CallsUiState::default(),
         }
     }
 
@@ -447,6 +449,39 @@ impl WahaDeskApp {
             chat_theme_idx: 0,
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
             assistant_ui: crate::ui::assistant::AssistantUiState::default(),
+            calls_ui: {
+                let mut ui_calls = crate::ui::calls::CallsUiState::default();
+                let now_ts = Local::now().timestamp();
+                ui_calls.history = vec![
+                    wahadesk_storage::CallRecord {
+                        id: "demo-call-1".into(),
+                        account_id: crate::demo::DEMO_ACCOUNT_ID.into(),
+                        call_id: "wa-demo-call-1".into(),
+                        peer_jid: "6280000000006@s.whatsapp.net".into(),
+                        peer_name: "Joko Contoh".into(),
+                        direction: "outgoing".into(),
+                        is_video: false,
+                        is_group: false,
+                        started_at: now_ts - 3600,
+                        duration_s: 258,
+                        outcome: "completed".into(),
+                    },
+                    wahadesk_storage::CallRecord {
+                        id: "demo-call-2".into(),
+                        account_id: crate::demo::DEMO_ACCOUNT_ID.into(),
+                        call_id: "wa-demo-call-2".into(),
+                        peer_jid: "6280000000007@s.whatsapp.net".into(),
+                        peer_name: "Siti Rahmawati".into(),
+                        direction: "incoming".into(),
+                        is_video: true,
+                        is_group: false,
+                        started_at: now_ts - 86_400,
+                        duration_s: 0,
+                        outcome: "missed".into(),
+                    },
+                ];
+                ui_calls
+            },
         }
     }
 
@@ -909,7 +944,11 @@ impl WahaDeskApp {
                 AppCommand::SetAssistantToolPolicy { .. }
                 | AppCommand::LoadAssistantAudit { .. }
                 | AppCommand::ClearAssistantAudit { .. }
-                | AppCommand::ClearAssistantHistory { .. } => {}
+                | AppCommand::ClearAssistantHistory { .. }
+                | AppCommand::LoadCalls { .. } => {}
+                AppCommand::SaveCallRecord { record } => {
+                    self.calls_ui.history.insert(0, record);
+                }
                 AppCommand::FetchAvatar { .. }
                 | AppCommand::FetchMedia { .. }
                 | AppCommand::LoadStatuses { .. }
@@ -929,11 +968,18 @@ impl WahaDeskApp {
     }
 
     pub(crate) fn drain_events(&mut self, ctx: &egui::Context) {
+        const MAX_EVENTS_PER_FRAME: usize = 64;
         let events: Vec<AppEvent> = match &mut self.runtime {
             AppRuntime::Live(worker) => {
                 let mut batch = Vec::new();
-                while let Ok(ev) = worker.evt_rx.try_recv() {
-                    batch.push(ev);
+                while batch.len() < MAX_EVENTS_PER_FRAME {
+                    match worker.evt_rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                if batch.len() == MAX_EVENTS_PER_FRAME {
+                    ctx.request_repaint();
                 }
                 batch
             }
@@ -1403,6 +1449,9 @@ impl WahaDeskApp {
                 }
                 AppEvent::AssistantAuditLoaded(rows) => {
                     self.assistant_ui.audit_log = rows;
+                }
+                AppEvent::CallsLoaded(rows) => {
+                    self.calls_ui.history = rows;
                 }
                 AppEvent::StatusNotice(msg) => {
                     self.banner_info = Some(msg);
@@ -2115,6 +2164,156 @@ impl WahaDeskApp {
         }
     }
 
+    pub(crate) fn sync_calls_policy(&mut self) {
+        self.calls_ui.machine.policy = wahadesk_calls::CallFeaturePolicy {
+            calls_audio: self.feature_flags.calls_audio,
+            calls_video: self.feature_flags.calls_video,
+            calls_group: self.feature_flags.calls_group,
+            remote_waha: self.engine_capabilities.remote_waha,
+        };
+    }
+
+    pub(crate) fn start_outgoing_call(
+        &mut self,
+        peer_jid: String,
+        peer_name: String,
+        is_video: bool,
+        is_group: bool,
+    ) {
+        self.sync_calls_policy();
+        match self
+            .calls_ui
+            .machine
+            .start_outgoing(peer_jid, peer_name, is_video, is_group, None)
+        {
+            Ok(_sess) => {
+                // In offline demo mode advance cleanly to Active so users can inspect L24/L25
+                if matches!(self.runtime, AppRuntime::Demo(_)) {
+                    let _ = self.calls_ui.machine.on_signaling_sent();
+                    let _ = self.calls_ui.machine.on_remote_ringing();
+                    let _ = self.calls_ui.machine.on_remote_accepted();
+                }
+            }
+            Err(e) => {
+                self.banner_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn persist_completed_call(&mut self, summary: wahadesk_calls::CompletedCallSummary) {
+        let acc_id = self
+            .selected_account_id
+            .clone()
+            .unwrap_or_else(|| "default".into());
+        let record = wahadesk_storage::CallRecord {
+            id: format!("callrec-{}", uuid::Uuid::new_v4()),
+            account_id: acc_id,
+            call_id: summary.call_id,
+            peer_jid: summary.peer_jid,
+            peer_name: summary.peer_name,
+            direction: summary.direction.as_str().to_string(),
+            is_video: summary.is_video,
+            is_group: summary.is_group,
+            started_at: summary.started_at,
+            duration_s: summary.duration_s,
+            outcome: summary.outcome.as_str().to_string(),
+        };
+        self.send_cmd(AppCommand::SaveCallRecord { record });
+    }
+
+    fn render_calls_tab(&mut self, ctx: &egui::Context) {
+        let is_demo = matches!(self.runtime, AppRuntime::Demo(_));
+        match crate::ui::calls::history::render_calls_history_view(
+            ctx,
+            &mut self.calls_ui,
+            self.feature_flags.calls_video,
+            is_demo,
+        ) {
+            crate::ui::calls::history::CallHistoryAction::StartCall {
+                peer_jid,
+                peer_name,
+                is_video,
+                is_group,
+            } => {
+                self.start_outgoing_call(peer_jid, peer_name, is_video, is_group);
+            }
+            crate::ui::calls::history::CallHistoryAction::SimulateIncomingDemo => {
+                self.sync_calls_policy();
+                let _ = self.calls_ui.machine.receive_incoming(
+                    format!("demo-in-{}", uuid::Uuid::new_v4()),
+                    "6280000000006@s.whatsapp.net",
+                    "Joko Contoh",
+                    self.feature_flags.calls_video,
+                    false,
+                    wahadesk_calls::ChatPrivacyFlags::default(),
+                );
+            }
+            crate::ui::calls::history::CallHistoryAction::DevicesChanged => {
+                self.banner_info = Some("Preferensi perangkat audio & kamera diperbarui.".into());
+            }
+            crate::ui::calls::history::CallHistoryAction::None => {}
+        }
+    }
+
+    fn render_call_overlays(&mut self, ctx: &egui::Context) {
+        if let Some(sess) = self.calls_ui.machine.active_session.clone() {
+            match crate::ui::calls::incoming::render_incoming_call_dialog(
+                ctx,
+                &sess,
+                self.feature_flags.calls_video,
+            ) {
+                crate::ui::calls::incoming::IncomingCallAction::AcceptAudio => {
+                    if let Err(e) = self.calls_ui.machine.accept_incoming(false, None) {
+                        self.banner_error = Some(e.to_string());
+                    }
+                }
+                crate::ui::calls::incoming::IncomingCallAction::AcceptVideo => {
+                    if let Err(e) = self.calls_ui.machine.accept_incoming(true, None) {
+                        self.banner_error = Some(e.to_string());
+                    }
+                }
+                crate::ui::calls::incoming::IncomingCallAction::Reject => {
+                    if let Ok(summary) = self.calls_ui.machine.reject_incoming() {
+                        self.persist_completed_call(summary);
+                    }
+                }
+                crate::ui::calls::incoming::IncomingCallAction::None => {}
+            }
+        }
+
+        match crate::ui::calls::call_window::render_active_call_ui(
+            ctx,
+            &mut self.calls_ui,
+            self.feature_flags.calls_video,
+        ) {
+            crate::ui::calls::call_window::CallWindowAction::ToggleMute => {
+                let _ = self.calls_ui.machine.toggle_mute();
+            }
+            crate::ui::calls::call_window::CallWindowAction::ToggleVideo(en) => {
+                if let Err(e) = self.calls_ui.machine.set_video_enabled(en, None) {
+                    self.banner_error = Some(e.to_string());
+                }
+            }
+            crate::ui::calls::call_window::CallWindowAction::RotateCamera => {
+                self.calls_ui.machine.video.rotate_90();
+            }
+            crate::ui::calls::call_window::CallWindowAction::ToggleMinimize(min) => {
+                if let Some(s) = self.calls_ui.machine.active_session.as_mut() {
+                    s.minimized_to_strip = min;
+                }
+            }
+            crate::ui::calls::call_window::CallWindowAction::Hangup => {
+                if let Ok(summary) = self.calls_ui.machine.hangup() {
+                    self.persist_completed_call(summary);
+                }
+            }
+            crate::ui::calls::call_window::CallWindowAction::DevicesChanged => {
+                self.banner_info = Some("Perangkat panggilan diperbarui.".into());
+            }
+            crate::ui::calls::call_window::CallWindowAction::None => {}
+        }
+    }
+
     fn render_chats_view(&mut self, ctx: &egui::Context) {
         let today = Local::now().date_naive();
         let window_focused = ctx.input(|i| i.focused);
@@ -2391,6 +2590,11 @@ impl WahaDeskApp {
                     if let Some(acc_id) = self.selected_account_id.clone() {
                         self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
                     }
+                } else if tab == NavTab::Calls {
+                    self.right_drawer = RightDrawerMode::None;
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.send_cmd(AppCommand::LoadCalls { account_id: acc_id });
+                    }
                 }
             }
             crate::ui::nav_rail::NavRailAction::OpenMediaHub => {
@@ -2478,13 +2682,14 @@ impl WahaDeskApp {
             NavTab::Settings => self.render_settings_view(ctx),
             NavTab::Status => self.render_status_tab(ctx),
             NavTab::Assistant => self.render_assistant_tab(ctx),
-            NavTab::Calls => {
-                self.render_chats_view(ctx);
-            }
+            NavTab::Calls => self.render_calls_tab(ctx),
             NavTab::Chats | NavTab::Channels | NavTab::Communities | NavTab::Archived => {
                 self.render_chats_view(ctx);
             }
         }
+
+        // F10-05: L23 Incoming Call Dialog + L24/L25 Active Call Window & Floating Mini Strip
+        self.render_call_overlays(ctx);
 
         // U6: Composer Writing Help modal (fills composer ONLY, NEVER auto-sends!)
         match crate::ui::assistant::writing_help::render_writing_help_modal(
@@ -3602,5 +3807,88 @@ mod tests {
         );
         assert!(polished.contains("Terima kasih"));
         assert_eq!(app.messages.len(), before_msgs);
+    }
+
+    #[test]
+    fn f10_calls_ui_l22_l25_and_mini_strip_render_cleanly() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        crate::theme::apply_figcraft_dark_theme(&ctx);
+        let mut app = WahaDeskApp::new_demo(
+            ctx.clone(),
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        // §3.6: Calls MUST default OFF
+        assert!(!app.feature_flags.calls_audio);
+        assert!(!app.feature_flags.calls_video);
+        assert!(!app.feature_flags.calls_group);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        // Enable 1:1 audio + video calls and render L22 Call History
+        app.feature_flags.calls_audio = true;
+        app.feature_flags.calls_video = true;
+        app.engine_capabilities.calls_audio_1to1 = true;
+        app.engine_capabilities.calls_video_1to1 = true;
+        app.sync_calls_policy();
+        app.nav_tab = NavTab::Calls;
+        let out_l22 = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_l22.shapes.is_empty());
+
+        // Render L23 Incoming Call Dialog on a locked chat (must hide caller name & keep mic closed!)
+        app.calls_ui
+            .machine
+            .receive_incoming(
+                "in-locked-1",
+                "6280000000999@s.whatsapp.net",
+                "Nama Rahasia",
+                true,
+                false,
+                wahadesk_calls::ChatPrivacyFlags {
+                    is_muted: false,
+                    is_archived: false,
+                    is_locked: true,
+                },
+            )
+            .unwrap();
+        assert!(!app.calls_ui.machine.audio.capture_open);
+        let out_l23 = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_l23.shapes.is_empty());
+
+        // Accept -> L24 Voice Window, upgrade -> L25 Video Window, minimize -> Floating Mini Strip
+        app.calls_ui.machine.accept_incoming(false, None).unwrap();
+        assert!(app.calls_ui.machine.audio.capture_open);
+        let out_l24 = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_l24.shapes.is_empty());
+
+        app.calls_ui.machine.set_video_enabled(true, None).unwrap();
+        let out_l25 = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        assert!(!out_l25.shapes.is_empty());
+
+        app.nav_tab = NavTab::Chats;
+        app.calls_ui
+            .machine
+            .active_session
+            .as_mut()
+            .unwrap()
+            .minimized_to_strip = true;
+        let out_strip = ctx.run(raw, |ctx| app.render_ui(ctx));
+        assert!(!out_strip.shapes.is_empty());
+
+        // Hangup saves to call history & releases all hardware handles
+        let summary = app.calls_ui.machine.hangup().unwrap();
+        let prev_len = app.calls_ui.history.len();
+        app.persist_completed_call(summary);
+        assert_eq!(app.calls_ui.history.len(), prev_len + 1);
+        assert!(!app.calls_ui.machine.audio.capture_open);
+        assert!(!app.calls_ui.machine.video.camera_open);
     }
 }
