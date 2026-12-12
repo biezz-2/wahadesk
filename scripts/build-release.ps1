@@ -6,16 +6,45 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Program Files\Go\bin;" + $env:PATH
+$env:PATH = "C:\Program Files\Go\bin;" + $env:PATH
+
+# Resolve a working cargo: the rustup proxy in ~\.cargo\bin can be a
+# 0-byte stub (seen on RADS), which makes plain `cargo` fail. Prefer a
+# non-empty proxy; otherwise use the newest installed toolchain cargo
+# and put its bin first on PATH so `rustc` also resolves to the real
+# toolchain binary instead of a stub.
+$cargoExe = $null
+$proxyCargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+if ((Test-Path $proxyCargo) -and (Get-Item $proxyCargo).Length -gt 0) {
+    $cargoExe = $proxyCargo
+    $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
+} else {
+    $toolchainsDir = Join-Path $env:USERPROFILE ".rustup\toolchains"
+    $candidates = @()
+    if (Test-Path $toolchainsDir) {
+        $candidates = Get-ChildItem $toolchainsDir -Directory |
+            ForEach-Object { Join-Path $_.FullName "bin\cargo.exe" } |
+            Where-Object { (Test-Path $_) -and (Get-Item $_).Length -gt 0 } |
+            Sort-Object { (Get-Item $_).LastWriteTime } -Descending
+    }
+    if ($candidates.Count -eq 0) {
+        throw "No working cargo.exe found (rustup proxy missing/empty and no toolchain under $toolchainsDir)."
+    }
+    $cargoExe = $candidates[0]
+    $toolchainBin = Split-Path -Parent $cargoExe
+    $env:PATH = "$toolchainBin;" + $env:PATH
+    $env:RUSTC = Join-Path $toolchainBin "rustc.exe"
+    Write-Host "==> Using toolchain cargo: $cargoExe"
+}
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 Write-Host "==> 1/4 Building WahaDesk Rust release binary..."
 if ($WithCalls) {
-    cargo build --release -p wahadesk-app --features calls
+    & $cargoExe build --release -p wahadesk-app --features calls
 } else {
-    cargo build --release -p wahadesk-app
+    & $cargoExe build --release -p wahadesk-app
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

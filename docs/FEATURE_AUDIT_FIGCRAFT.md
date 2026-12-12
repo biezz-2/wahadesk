@@ -68,3 +68,40 @@ blokir/lapor, buat grup/komunitas/saluran, admin grup, pairing code,
 pagination riwayat (200 chat/50 pesan), reaksi/edit/revoke masuk dari lawan,
 panggilan VoIP, integrasi provider AI asisten + server MCP, pemetaan endpoint
 WAHA Remote, voice note OGG/Opus (sekarang WAV), notifikasi desktop.
+
+## Perbaikan issue live 2026-12-13 (branch fix/live-issues-audit)
+
+1. Nomor +62 bukan nomor asli: lapisan identitas LID<->PN di engine
+   (SenderAlt/RecipientAlt, PhoneNumberToLidMappings, Store.LIDMap);
+   digit @lid tidak pernah diformat sebagai nomor telepon; chat LID lama
+   digabung ke baris PN kanonis. @lid tanpa PN diketahui tampil sebagai
+   penanda jujur, bukan nomor karangan.
+2. Nama kontak tampil nomor: prioritas nama tersimpan > pushname >
+   bisnis > nomor PN terformat; nama placeholder digit tidak lagi
+   mengunci/menimpa nama asli di engine maupun storage; data lama sembuh.
+3. Arsip/Status/Channel tidak loading: fetch per halaman dengan filter
+   SQL/endpoint (bukan jendela 200 teratas), event app-state
+   Archive/Pin/Mute/MarkChatAsRead + rekonsiliasi LocalChatSettings,
+   status 24 jam terkelompok, channel dari daftar langganan otoritatif;
+   tiap halaman membedakan loading/kosong/error + muat ulang.
+4. Klik kanan reply/kirim/preview: ReplyTarget terstruktur (participant
+   JID kanonis, tipe+caption asli), QuotedMessage sesuai tipe, kutipan
+   tersimpan di bubble pengirim; "Kirim pesan" dari menu chat/anggota
+   grup; klik foto/video membuka viewer, preview gagal bisa dicoba lagi.
+5. Stiker belum tersinkron: ingest Recent/Favorite dari HistorySync +
+   app-state favorit, pagination + filter per sesi (tidak tercampur
+   antar-akun), kegagalan unduh terlihat dan bisa di-refresh.
+   Batas jujur: pack stiker terpasang di HP tidak dapat didaftar lewat
+   protokol whatsmeow; hanya pack yang diketahui (pesan pack/favorit/
+   recent) yang tampil.
+6. Emoji: sprite Twemoji (CC BY 4.0, atribusi di
+   crates/app/assets/emoji/ATTRIBUTION.md) konsisten di bubble, picker
+   berkategori+cari+skin tone+recent, reaksi, dan status; sekuens
+   ZWJ/skin-tone utuh. Batas jujur: set emoji resmi WhatsApp adalah
+   properti Meta dan tidak disalin; Twemoji adalah pengganti sah
+   terdekat.
+7. Grup komunitas/channel tidak tampil: pohon komunitas persisten
+   (parent, pengumuman, subgrup diikuti/belum), relasi grup->komunitas
+   mengalir ke daftar chat, timeout per komunitas + error parsial
+   dilaporkan. Batas jujur: relasi grup->channel harfiah tidak ada di
+   protokol whatsmeow; channel tetap baris is_channel terpisah.
