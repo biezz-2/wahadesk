@@ -291,7 +291,21 @@ impl WahaDeskApp {
                                     self.search_results.clear();
                                 }
                             });
-                            for m in self.search_results.iter().take(6) {
+                            // Hasil dari chat terkunci yang belum dibuka
+                            // PIN-nya tidak ditampilkan/dilompati.
+                            let visible_results: Vec<_> = self
+                                .search_results
+                                .iter()
+                                .filter(|m| {
+                                    !self.chats.iter().any(|c| {
+                                        c.chat_id == m.chat_id
+                                            && c.is_locked
+                                            && !self.unlocked_chats.contains(&c.chat_id)
+                                    })
+                                })
+                                .take(6)
+                                .collect();
+                            for m in visible_results {
                                 let row = ui
                                     .selectable_label(
                                         false,
@@ -481,7 +495,7 @@ impl WahaDeskApp {
                                 } else {
                                     "Info kontak"
                                 });
-                            if header_left.clicked() {
+                            if header_left.clicked() && !locked_behind_pin {
                                 self.right_drawer =
                                     if self.right_drawer == RightDrawerMode::GroupInfo {
                                         RightDrawerMode::None
@@ -507,8 +521,13 @@ impl WahaDeskApp {
                                     );
                                     let more_anchor = more_btn.rect.right_bottom();
                                     if more_btn.clicked() {
+                                        self.chat_options_target =
+                                            Some(chat_id.clone());
                                         self.chat_options_anchor = more_anchor;
                                         self.chat_options_open = !self.chat_options_open;
+                                        if self.chat_options_open {
+                                            self.chat_options_opened_at = now_secs;
+                                        }
                                     }
 
                                     // Search Messages (Screen 10 & 11)
@@ -528,6 +547,7 @@ impl WahaDeskApp {
                                         "Cari pesan & kalender (Ctrl+F)",
                                     )
                                     .clicked()
+                                        && !locked_behind_pin
                                     {
                                         self.right_drawer = if search_active {
                                             RightDrawerMode::None
@@ -558,6 +578,7 @@ impl WahaDeskApp {
                                                 "Mulai panggilan video",
                                             )
                                             .clicked()
+                                                && !locked_behind_pin
                                         {
                                             self.start_outgoing_call(
                                                 chat_id.clone(),
@@ -576,6 +597,7 @@ impl WahaDeskApp {
                                             "Mulai panggilan suara",
                                         )
                                         .clicked()
+                                            && !locked_behind_pin
                                         {
                                             self.start_outgoing_call(
                                                 chat_id.clone(),
@@ -594,6 +616,7 @@ impl WahaDeskApp {
                                         "Media, dokumen & tautan (Panggilan suara/video belum aktif)",
                                     )
                                     .clicked()
+                                        && !locked_behind_pin
                                     {
                                         self.media_hub_scope_chat_id = Some(chat_id.clone());
                                         self.media_hub_tab = MediaHubTab::Media;
@@ -665,14 +688,34 @@ impl WahaDeskApp {
                                         ui.label(rich_regular(err, 12.0, ACCENT_DANGER));
                                     }
                                     ui.add_space(10.0);
-                                    if enter || ui.button("Buka Kunci Obrolan").clicked() {
-                                        let ok = match self.local_pin_hash.as_deref() {
-                                            Some(phc_hash) => crate::pin_lock::verify_pin_argon2id(
-                                                &self.pin_input,
-                                                phc_hash,
-                                            ),
-                                            None => self.pin_input.trim() == "1234",
-                                        };
+                                    if self.local_pin_hash.is_none() {
+                                        // Tanpa hash PIN tidak ada PIN bawaan:
+                                        // paksa buat PIN dulu, jangan terima
+                                        // tebakan/fallback apa pun.
+                                        ui.label(rich_regular(
+                                            "PIN belum dibuat untuk komputer ini. Buat PIN untuk mengelola kunci obrolan.",
+                                            12.0,
+                                            ACCENT_DANGER,
+                                        ));
+                                        ui.add_space(6.0);
+                                        if ui.button("Buat PIN").clicked() {
+                                            self.pin_dialog.pending_lock_chat_id =
+                                                Some(chat_id.clone());
+                                            self.pin_dialog.open = true;
+                                        }
+                                    } else if enter
+                                        || ui.button("Buka Kunci Obrolan").clicked()
+                                    {
+                                        let ok = self
+                                            .local_pin_hash
+                                            .as_deref()
+                                            .map(|phc_hash| {
+                                                crate::pin_lock::verify_pin_argon2id(
+                                                    &self.pin_input,
+                                                    phc_hash,
+                                                )
+                                            })
+                                            .unwrap_or(false);
                                         if ok {
                                             self.unlocked_chats.insert(chat_id.clone());
                                             self.pin_input.clear();

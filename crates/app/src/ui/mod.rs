@@ -88,6 +88,9 @@ pub struct StatusItem {
 #[derive(Debug, Clone)]
 pub struct CalendarPickerState {
     pub open: bool,
+    /// Waktu (detik egui) popover dibuka; klik pembuka pada frame yang sama
+    /// tidak boleh langsung menutupnya (lihat `popover_outside_click_closes`).
+    pub opened_at: f64,
     pub year: i32,
     pub month: u32, // 1..=12
     pub selected_day: Option<u32>,
@@ -97,6 +100,7 @@ impl Default for CalendarPickerState {
     fn default() -> Self {
         Self {
             open: false,
+            opened_at: f64::NEG_INFINITY,
             year: 2026,
             month: 12,
             selected_day: None,
@@ -146,5 +150,82 @@ pub fn month_name_id(month: u32) -> &'static str {
         11 => "November",
         12 => "Desember",
         _ => "Desember",
+    }
+}
+
+/// Guard klik-luar popover: klik yang MEMBUKA popover terdaftar juga sebagai
+/// `any_click()` pada frame yang sama, jadi penutup klik-luar hanya boleh
+/// bekerja pada frame berikutnya (`now > opened_at`). Tanpa guard ini
+/// popover terbuka lalu tertutup seketika pada klik yang sama.
+pub fn popover_outside_click_closes(
+    opened_at: f64,
+    now: f64,
+    any_click: bool,
+    inside_popover: bool,
+) -> bool {
+    any_click && !inside_popover && now > opened_at
+}
+
+/// Apakah senyap masih berlaku pada `now_ts` (epoch detik).
+/// `Some(-1)` = senyap selamanya; waktu lampau = sudah kedaluwarsa.
+pub fn is_muted_at(muted_until: Option<i64>, now_ts: i64) -> bool {
+    match muted_until {
+        Some(-1) => true,
+        Some(until) => until > now_ts,
+        None => false,
+    }
+}
+
+/// Posisi Y popover: di bawah anchor bila muat, dibalik ke atas anchor bila
+/// tidak, lalu di-clamp agar tidak meluber layar bawah/atas.
+pub fn popover_y(anchor_y: f32, popover_h: f32, screen_h: f32) -> f32 {
+    let below = anchor_y + 6.0;
+    let y = if below + popover_h <= screen_h - 8.0 {
+        below
+    } else {
+        // Flip: tepi bawah popover menempel di atas anchor.
+        anchor_y - popover_h - 6.0
+    };
+    y.clamp(8.0, (screen_h - popover_h - 8.0).max(8.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_muted_at, popover_outside_click_closes, popover_y};
+
+    #[test]
+    fn opening_click_does_not_close_popover_same_frame() {
+        // Klik pembuka: any_click di luar popover pada waktu yang sama.
+        assert!(!popover_outside_click_closes(10.0, 10.0, true, false));
+        // Frame berikutnya klik luar menutup.
+        assert!(popover_outside_click_closes(10.0, 10.016, true, false));
+        // Klik di dalam tidak pernah menutup; tanpa klik tidak menutup.
+        assert!(!popover_outside_click_closes(10.0, 11.0, true, true));
+        assert!(!popover_outside_click_closes(10.0, 11.0, false, false));
+        // Popover preset/demo (opened_at -inf) tetap bisa ditutup klik luar.
+        assert!(popover_outside_click_closes(
+            f64::NEG_INFINITY,
+            0.0,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn mute_expiry_is_evaluated() {
+        assert!(is_muted_at(Some(-1), 1_000));
+        assert!(is_muted_at(Some(2_000), 1_000));
+        assert!(!is_muted_at(Some(1_000), 1_000));
+        assert!(!is_muted_at(Some(500), 1_000));
+        assert!(!is_muted_at(None, 1_000));
+    }
+
+    #[test]
+    fn popover_y_flips_and_clamps() {
+        assert_eq!(popover_y(100.0, 400.0, 900.0), 106.0);
+        // Anchor dekat bawah: flip ke atas anchor.
+        assert_eq!(popover_y(850.0, 400.0, 900.0), 444.0);
+        // Popover lebih tinggi dari layar: clamp ke margin atas.
+        assert_eq!(popover_y(850.0, 950.0, 900.0), 8.0);
     }
 }

@@ -1,6 +1,7 @@
 use crate::theme::*;
 use crate::ui::anim::{anim_bool, anim_value, fade, DUR_HOVER, DUR_POPOVER};
 use crate::ui::icons::{paint_icon, Icon};
+use crate::ui::{popover_outside_click_closes, popover_y};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use wahadesk_core::ChatLabel;
@@ -18,6 +19,8 @@ pub enum ChatMenuAction {
     OpenChangePin,
     CycleChatTheme,
     ToggleFavorite,
+    ToggleArchive,
+    TogglePinned,
     ToggleChatLabel(String),
     AskAssistantAboutChat,
     CloseChat,
@@ -42,9 +45,9 @@ pub const LABEL_COLOR_PALETTE: &[&str] = &[
     "#53A6FD", "#FFD279", "#21C063", "#00A884", "#FC9775", "#A791FF", "#53BDEB", "#FF72A1",
 ];
 
-/// Fase 5: progres entrance popover 0→1 selama `DUR_POPOVER`.
+/// Fase 5: progres entrance popover 0â†’1 selama `DUR_POPOVER`.
 ///
-/// Mengembalikan `(alpha, skala)` dengan skala 0.96→1.0. egui tidak punya
+/// Mengembalikan `(alpha, skala)` dengan skala 0.96â†’1.0. egui tidak punya
 /// transform skala per-Area yang stabil, jadi skala diwujudkan dengan
 /// menskalakan lebar popover + tinggi baris dari titik jangkar (tepi kanan
 /// tetap menempel di anchor) dan alpha di-thread ke semua warna yang
@@ -60,29 +63,37 @@ fn popover_entrance(ctx: &egui::Context, id: &'static str, open: bool) -> (f32, 
 }
 
 pub fn parse_hex_color(hex: &str) -> egui::Color32 {
+    // Jangan slice &str per byte: input multibyte (mis. "Ã©Ã©Ã©" = 6 byte)
+    // akan panic di batas karakter. Validasi byte ASCII hex dulu.
     let s = hex.trim().trim_start_matches('#');
-    if s.len() == 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
+    let b = s.as_bytes();
+    if b.len() == 6 && b.iter().all(|c| c.is_ascii_hexdigit()) {
+        // Aman: seluruhnya ASCII, jadi batas byte = batas karakter.
+        if let (Ok(r), Ok(g), Ok(bl)) = (
             u8::from_str_radix(&s[0..2], 16),
             u8::from_str_radix(&s[2..4], 16),
             u8::from_str_radix(&s[4..6], 16),
         ) {
-            return egui::Color32::from_rgb(r, g, b);
+            return egui::Color32::from_rgb(r, g, bl);
         }
     }
     ACCENT_GREEN
 }
 
-/// F6-07 (Screen 12): Popover — Menu Opsi Chat (248px, #232626, divider #363939)
-/// Every menu item is wired to a real persistent action — no dummy Notify items!
+/// F6-07 (Screen 12): Popover â€” Menu Opsi Chat (248px, #232626, divider #363939)
+/// Every menu item is wired to a real persistent action â€” no dummy Notify items!
 #[allow(clippy::too_many_arguments)]
 pub fn render_chat_options_popover(
     ctx: &egui::Context,
     open: &mut bool,
     sub: &mut ChatMenuSubmenuState,
     anchor: egui::Pos2,
+    opened_at: f64,
     is_group: bool,
+    is_channel: bool,
     is_favorite: bool,
+    is_archived: bool,
+    is_pinned: bool,
     is_muted: bool,
     is_locked: bool,
     assistant_enabled: bool,
@@ -100,14 +111,25 @@ pub fn render_chat_options_popover(
     let mut close_menu = false;
     let (alpha, scale) = popover_entrance(ctx, "wahadesk_chat_options_entrance", true);
     let pop_w = 248.0 * scale;
+    // Estimasi tinggi untuk flip/clamp vertikal agar menu dari baris bawah
+    // daftar tidak meluber keluar layar.
+    let est_rows = 13.0
+        + if is_locked { 1.0 } else { 0.0 }
+        + if assistant_enabled { 1.0 } else { 0.0 }
+        + if is_group { 1.0 } else { 0.0 }
+        + if sub.mute_open { 3.0 } else { 0.0 }
+        + if sub.labels_open {
+            labels.len() as f32
+        } else {
+            0.0
+        };
+    let est_h = est_rows * 38.0 + 24.0;
+    let pop_y = popover_y(anchor.y, est_h, ctx.screen_rect().height()) - (1.0 - alpha) * 4.0;
 
     egui::Area::new(egui::Id::new("figcraft_chat_options_popover"))
         .order(egui::Order::Foreground)
         // Tepi kanan menempel di anchor; popover "tumbuh" dari titik asal.
-        .fixed_pos(egui::pos2(
-            (anchor.x - pop_w).max(80.0),
-            anchor.y + 6.0 - (1.0 - alpha) * 4.0,
-        ))
+        .fixed_pos(egui::pos2((anchor.x - pop_w).max(80.0), pop_y))
         .show(ctx, |ui| {
             let resp = egui::Frame::new()
                 .fill(fade(BG_POPOVER, alpha))
@@ -123,7 +145,13 @@ pub fn render_chat_options_popover(
                 .show(ui, |ui| {
                     ui.set_width(pop_w);
 
-                    let info_label = if is_group { "Info grup" } else { "Info kontak" };
+                    let info_label = if is_group {
+                        "Info grup"
+                    } else if is_channel {
+                        "Info saluran"
+                    } else {
+                        "Info kontak"
+                    };
                     if menu_row(
                         ui,
                         Icon::Info,
@@ -172,7 +200,7 @@ pub fn render_chat_options_popover(
                         action = ChatMenuAction::EnterSelectMessages;
                         close_menu = true;
                     }
-                    // Senyapkan › inline submenu (8 jam / 1 minggu / Selalu / Bunyikan)
+                    // Senyapkan â€º inline submenu (8 jam / 1 minggu / Selalu / Bunyikan)
                     if menu_row(
                         ui,
                         Icon::Mute,
@@ -259,8 +287,40 @@ pub fn render_chat_options_popover(
                         action = ChatMenuAction::ToggleFavorite;
                         close_menu = true;
                     }
+                    if menu_row(
+                        ui,
+                        Icon::Archive,
+                        if is_archived {
+                            "Batalkan arsip"
+                        } else {
+                            "Arsipkan"
+                        },
+                        TEXT_PRIMARY,
+                        false,
+                        alpha,
+                        scale,
+                    ) {
+                        action = ChatMenuAction::ToggleArchive;
+                        close_menu = true;
+                    }
+                    if menu_row(
+                        ui,
+                        Icon::Pin,
+                        if is_pinned {
+                            "Lepas sematan"
+                        } else {
+                            "Sematkan"
+                        },
+                        TEXT_PRIMARY,
+                        false,
+                        alpha,
+                        scale,
+                    ) {
+                        action = ChatMenuAction::TogglePinned;
+                        close_menu = true;
+                    }
 
-                    // Tambah ke daftar › inline label assignment submenu
+                    // Tambah ke daftar â€º inline label assignment submenu
                     if menu_row(
                         ui,
                         Icon::Tag,
@@ -342,7 +402,10 @@ pub fn render_chat_options_popover(
                         action = ChatMenuAction::RequestClearChat;
                         close_menu = true;
                     }
+                    // Hanya grup sungguhan (@g.us); saluran @newsletter
+                    // tidak punya aksi keluar grup.
                     if is_group
+                        && !is_channel
                         && menu_row(
                             ui,
                             Icon::Logout,
@@ -360,11 +423,14 @@ pub fn render_chat_options_popover(
 
             if close_menu
                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                || (ui.input(|i| i.pointer.any_click())
-                    && !resp
-                        .response
+                || popover_outside_click_closes(
+                    opened_at,
+                    ui.input(|i| i.time),
+                    ui.input(|i| i.pointer.any_click()),
+                    resp.response
                         .rect
-                        .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())))
+                        .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())),
+                )
             {
                 *open = false;
                 sub.mute_open = false;
@@ -381,12 +447,13 @@ pub enum LabelDropdownAction {
     OpenCreateLabel,
 }
 
-/// F6-08 (Screen 13): Dropdown — Filter Daftar & Label (224px, #232626)
+/// F6-08 (Screen 13): Dropdown â€” Filter Daftar & Label (224px, #232626)
 /// Shows live per-label chat counts and opens the persistent "+ Daftar baru" modal.
 pub fn render_label_filter_dropdown(
     ctx: &egui::Context,
     open: &mut bool,
     anchor: egui::Pos2,
+    opened_at: f64,
     selected_label: Option<&str>,
     labels: &[ChatLabel],
     chat_labels: &HashMap<String, HashSet<String>>,
@@ -400,13 +467,12 @@ pub fn render_label_filter_dropdown(
     let mut close_menu = false;
     let (alpha, scale) = popover_entrance(ctx, "wahadesk_label_dropdown_entrance", true);
     let pop_w = 224.0 * scale;
+    let est_h = (labels.len() as f32 + 2.0) * 38.0 + 24.0;
+    let pop_y = popover_y(anchor.y, est_h, ctx.screen_rect().height()) - (1.0 - alpha) * 4.0;
 
     egui::Area::new(egui::Id::new("figcraft_label_filter_dropdown"))
         .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(
-            anchor.x.max(72.0),
-            anchor.y + 4.0 - (1.0 - alpha) * 4.0,
-        ))
+        .fixed_pos(egui::pos2(anchor.x.max(72.0), pop_y))
         .show(ctx, |ui| {
             let resp = egui::Frame::new()
                 .fill(fade(BG_POPOVER, alpha))
@@ -523,11 +589,14 @@ pub fn render_label_filter_dropdown(
 
             if close_menu
                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                || (ui.input(|i| i.pointer.any_click())
-                    && !resp
-                        .response
+                || popover_outside_click_closes(
+                    opened_at,
+                    ui.input(|i| i.time),
+                    ui.input(|i| i.pointer.any_click()),
+                    resp.response
                         .rect
-                        .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())))
+                        .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())),
+                )
             {
                 *open = false;
             }
@@ -608,8 +677,8 @@ pub fn render_create_label_dialog(
 }
 
 /// Baris menu popover gaya WhatsApp layar 12: tinggi 38 (diskalakan saat
-/// entrance), ikon monokrom `ICON_MUTED` konsisten untuk semua aksi —
-/// hanya aksi destruktif yang ikon+teksnya merah — hover memudar
+/// entrance), ikon monokrom `ICON_MUTED` konsisten untuk semua aksi â€”
+/// hanya aksi destruktif yang ikon+teksnya merah â€” hover memudar
 /// `DUR_HOVER`, dan seluruh baris ikut alpha entrance popover.
 #[allow(clippy::too_many_arguments)]
 fn menu_row(
@@ -715,4 +784,34 @@ fn submenu_row(
         fade(TEXT_PRIMARY, alpha),
     );
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex_color;
+    use crate::theme::ACCENT_GREEN;
+    use eframe::egui;
+
+    #[test]
+    fn parse_hex_color_valid_and_invalid() {
+        assert_eq!(
+            parse_hex_color("#53A6FD"),
+            egui::Color32::from_rgb(0x53, 0xA6, 0xFD)
+        );
+        assert_eq!(
+            parse_hex_color("21c063"),
+            egui::Color32::from_rgb(0x21, 0xC0, 0x63)
+        );
+        assert_eq!(parse_hex_color("#XYZXYZ"), ACCENT_GREEN);
+        assert_eq!(parse_hex_color(""), ACCENT_GREEN);
+        assert_eq!(parse_hex_color("#12345"), ACCENT_GREEN);
+    }
+
+    #[test]
+    fn parse_hex_color_multibyte_does_not_panic() {
+        // 3 karakter x 2 byte = 6 byte: slicing lama panic di batas karakter.
+        assert_eq!(parse_hex_color("Ã©Ã©Ã©"), ACCENT_GREEN);
+        assert_eq!(parse_hex_color("#Ã©Ã©Ã©"), ACCENT_GREEN);
+        assert_eq!(parse_hex_color("ðŸŽ‰ðŸŽ‰"), ACCENT_GREEN);
+    }
 }

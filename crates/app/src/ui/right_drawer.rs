@@ -1,7 +1,9 @@
 use crate::theme::*;
 use crate::ui::avatar::{draw_circle_avatar, paint_squircle_avatar};
 use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
-use crate::ui::{month_name_id, CalendarPickerState, MediaHubTab, RightDrawerMode};
+use crate::ui::{
+    month_name_id, popover_outside_click_closes, CalendarPickerState, MediaHubTab, RightDrawerMode,
+};
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -725,6 +727,9 @@ fn render_search_messages_drawer(
                 cal_btn_pos = cal_btn.rect.left_bottom();
                 if cal_btn.on_hover_text("Cari berdasarkan tanggal").clicked() {
                     calendar.open = !calendar.open;
+                    if calendar.open {
+                        calendar.opened_at = ctx.input(|i| i.time);
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -1077,12 +1082,17 @@ fn render_calendar_popover(
                 });
 
             // F6-05: Close calendar popover on Esc or click outside
+            // (guard: klik pembuka pada frame yang sama tidak menutup).
             if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                || (ui.input(|i| i.pointer.any_click())
-                    && !pop_resp
+                || popover_outside_click_closes(
+                    cal.opened_at,
+                    ui.input(|i| i.time),
+                    ui.input(|i| i.pointer.any_click()),
+                    pop_resp
                         .response
                         .rect
-                        .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())))
+                        .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())),
+                )
             {
                 cal.open = false;
             }

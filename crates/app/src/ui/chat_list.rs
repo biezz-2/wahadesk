@@ -14,7 +14,7 @@ use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
 use crate::ui::status_banner::{
     render_status_banner, should_show_status_banner, StatusBannerAction,
 };
-use crate::ui::{ChatFilter, NavTab, SettingsSection};
+use crate::ui::{is_muted_at, popover_outside_click_closes, ChatFilter, NavTab, SettingsSection};
 use crate::worker::{AppCommand, WsConnectionState};
 
 impl WahaDeskApp {
@@ -72,6 +72,9 @@ impl WahaDeskApp {
                                     if more_btn.clicked() {
                                         self.sidebar_menu_anchor = more_btn.rect.right_bottom();
                                         self.sidebar_menu_open = !self.sidebar_menu_open;
+                                        if self.sidebar_menu_open {
+                                            self.sidebar_menu_opened_at = now_secs;
+                                        }
                                     }
                                     ui.add_space(6.0);
 
@@ -148,6 +151,13 @@ impl WahaDeskApp {
                                         self.selected_account_id = Some(acc.id.clone());
                                         self.selected_chat_id = None;
                                         self.messages.clear();
+                                        // Ganti akun: filter label & pencarian akun
+                                        // lama tidak berlaku; label dimuat ulang
+                                        // lewat SelectAccount di send_cmd.
+                                        self.selected_label = None;
+                                        self.label_filter_open = false;
+                                        self.search_query.clear();
+                                        self.search_results.clear();
                                         if acc.status == "WORKING" {
                                             self.explicit_qr_mode = false;
                                             self.qr_texture = None;
@@ -471,6 +481,9 @@ impl WahaDeskApp {
                                 if lbl_clicked {
                                     self.label_filter_anchor = lbl_rect.left_bottom();
                                     self.label_filter_open = !self.label_filter_open;
+                                    if self.label_filter_open {
+                                        self.label_filter_opened_at = now_secs;
+                                    }
                                 }
                                 if self.selected_label.is_some()
                                     && icon_button(
@@ -490,7 +503,9 @@ impl WahaDeskApp {
                         });
 
                     // F4-04: Dedicated 46px Diarsipkan row (pad 0/22, Icon::Archive 16x16 #21C063, count right)
-                    if archived_chats > 0 {
+                    // Selalu tampil seperti WhatsApp, juga saat arsip kosong,
+                    // agar layar Diarsipkan tetap terjangkau.
+                    {
                         let (ar, aresp) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 46.0),
                             egui::Sense::click(),
@@ -524,7 +539,11 @@ impl WahaDeskApp {
                         ui.painter().text(
                             egui::pos2(ar.right() - 22.0, ar.center().y),
                             egui::Align2::RIGHT_CENTER,
-                            archived_chats.to_string(),
+                            if archived_chats > 0 {
+                                archived_chats.to_string()
+                            } else {
+                                String::new()
+                            },
                             font_medium(12.5),
                             ACCENT_GREEN,
                         );
@@ -600,6 +619,7 @@ impl WahaDeskApp {
                 let banner_reserve = if banner_visible { 68.0 } else { 0.0 };
                 let list_h = (ui.available_height() - banner_reserve).max(120.0);
 
+                let now_ts = chrono::Local::now().timestamp();
                 let mut clicked_chat_id: Option<String> = None;
                 let mut quick_menu_target: Option<(String, egui::Pos2)> = None;
                 let mut avatar_fetch_queue: Vec<(String, String)> = Vec::new();
@@ -636,8 +656,11 @@ impl WahaDeskApp {
 
                             let is_selected =
                                 self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str());
-                            let is_muted = chat.muted_until.is_some()
-                                || self.muted_chats.contains(&chat.chat_id);
+                            // Senyap kedaluwarsa tidak lagi ditampilkan;
+                            // set lokal hanya berlaku bila tak ada tenggat.
+                            let is_muted = is_muted_at(chat.muted_until, now_ts)
+                                || (chat.muted_until.is_none()
+                                    && self.muted_chats.contains(&chat.chat_id));
                             let photo = self.avatar_textures.get(&chat.chat_id);
                             let draft_text = self.drafts.get(&chat.chat_id);
 
@@ -1001,9 +1024,13 @@ impl WahaDeskApp {
                 }
 
                 if let Some((cid, pos)) = quick_menu_target {
-                    self.open_chat(cid, window_focused);
+                    // Chevron/klik-kanan hanya membuka menu: chat TIDAK
+                    // dibuka dan tidak ditandai terbaca. Aksi menu bekerja
+                    // pada chat_options_target, bukan chat terpilih.
+                    self.chat_options_target = Some(cid);
                     self.chat_options_anchor = pos;
                     self.chat_options_open = true;
+                    self.chat_options_opened_at = now_secs;
                 } else if let Some(cid) = clicked_chat_id {
                     self.open_chat(cid, window_focused);
                 }
@@ -1091,12 +1118,22 @@ impl WahaDeskApp {
                                     fade(
                                         if code == 6 {
                                             crate::theme::ACCENT_DANGER
+                                        } else if code == 3 {
+                                            // Belum tersedia: tampil redup.
+                                            TEXT_SECONDARY
                                         } else {
                                             TEXT_PRIMARY
                                         },
                                         menu_alpha,
                                     ),
                                 );
+                                let bresp = if code == 3 {
+                                    bresp.on_hover_text(
+                                        "Pesan berbintang belum tersedia di WahaDesk",
+                                    )
+                                } else {
+                                    bresp
+                                };
                                 if bresp.clicked() {
                                     match code {
                                         1 => self.show_new_chat = true,
@@ -1106,12 +1143,13 @@ impl WahaDeskApp {
                                                 SettingsSection::AccountsAndDevices;
                                         }
                                         3 => {
+                                            // Jujur: belum ada daftar pesan
+                                            // berbintang; jangan pura-pura
+                                            // mengaktifkan filter.
                                             self.banner_info = Some(
-                                                "Filter pesan berbintang aktif pada pencarian."
+                                                "Pesan berbintang belum tersedia di WahaDesk."
                                                     .into(),
                                             );
-                                            self.right_drawer =
-                                                crate::ui::RightDrawerMode::SearchMessages;
                                         }
                                         4 => {
                                             if let Some(acc_id) = self.selected_account_id.clone() {
@@ -1125,11 +1163,11 @@ impl WahaDeskApp {
                                             self.settings_section = SettingsSection::General;
                                         }
                                         6 => {
-                                            if let Some(acc_id) = self.selected_account_id.clone() {
-                                                self.send_cmd(AppCommand::LogoutAccount {
-                                                    account_id: acc_id,
-                                                });
-                                            }
+                                            // Logout menghapus cache akun:
+                                            // wajib konfirmasi dulu (dialog
+                                            // dirender di app_state).
+                                            self.confirm_logout_account_id =
+                                                self.selected_account_id.clone();
                                         }
                                         _ => {}
                                     }
@@ -1138,10 +1176,14 @@ impl WahaDeskApp {
                             }
                         });
                     if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                        || (ui.input(|i| i.pointer.any_click())
-                            && !resp.response.rect.contains(
+                        || popover_outside_click_closes(
+                            self.sidebar_menu_opened_at,
+                            ui.input(|i| i.time),
+                            ui.input(|i| i.pointer.any_click()),
+                            resp.response.rect.contains(
                                 ui.input(|i| i.pointer.interact_pos().unwrap_or_default()),
-                            ))
+                            ),
+                        )
                     {
                         close_menu = true;
                     }

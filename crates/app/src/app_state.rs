@@ -7,8 +7,8 @@ use crate::demo::{build_demo_snapshot, DemoConfig, DemoScreenPreset, DemoStore, 
 use crate::theme::{self, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_SURFACE, BORDER_SUBTLE, SIDEBAR_W};
 use crate::ui::helpers::build_qr_texture;
 use crate::ui::{
-    CalendarPickerState, ChatFilter, MediaHubTab, NavTab, RightDrawerMode, SettingsSection,
-    StatusItem,
+    is_muted_at, popover_outside_click_closes, CalendarPickerState, ChatFilter, MediaHubTab,
+    NavTab, RightDrawerMode, SettingsSection, StatusItem,
 };
 use crate::voice::VoiceRecorder;
 use crate::worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
@@ -100,8 +100,13 @@ pub(crate) struct WahaDeskApp {
     pub(crate) calendar: CalendarPickerState,
     pub(crate) chat_options_open: bool,
     pub(crate) chat_options_anchor: egui::Pos2,
+    /// Chat sasaran menu opsi (chevron/klik-kanan tidak membuka chat);
+    /// `None` berarti chat terpilih.
+    pub(crate) chat_options_target: Option<String>,
+    pub(crate) chat_options_opened_at: f64,
     pub(crate) label_filter_open: bool,
     pub(crate) label_filter_anchor: egui::Pos2,
+    pub(crate) label_filter_opened_at: f64,
     pub(crate) selected_label: Option<String>,
     pub(crate) favorite_chats: HashSet<String>,
     pub(crate) muted_chats: HashSet<String>,
@@ -123,6 +128,7 @@ pub(crate) struct WahaDeskApp {
     pub(crate) assistant_activation_open: bool,
     pub(crate) profile_popover_open: bool,
     pub(crate) profile_popover_anchor: egui::Pos2,
+    pub(crate) profile_popover_opened_at: f64,
     pub(crate) last_sync_ts: Option<i64>,
 
     // F4 state: drafts, selection mode, quote jump/highlight, PIN gate, composer menus, banner delay
@@ -142,6 +148,7 @@ pub(crate) struct WahaDeskApp {
     pub(crate) vn_record_started: Option<f64>,
     pub(crate) sidebar_menu_open: bool,
     pub(crate) sidebar_menu_anchor: egui::Pos2,
+    pub(crate) sidebar_menu_opened_at: f64,
     pub(crate) dangerous_file_warning: Option<String>,
     pub(crate) ban_info_modal_open: bool,
 
@@ -163,6 +170,9 @@ pub(crate) struct WahaDeskApp {
     pub(crate) pin_dialog: crate::pin_lock::PinDialogState,
     pub(crate) confirm_clear_chat_id: Option<String>,
     pub(crate) confirm_leave_group_id: Option<String>,
+    pub(crate) confirm_logout_account_id: Option<String>,
+    /// Akun yang labelnya terakhir diminta, untuk deteksi ganti akun.
+    pub(crate) labels_account_id: Option<String>,
     pub(crate) chat_theme_idx: usize,
     pub(crate) media_hub_ui: crate::ui::media_hub::MediaHubUiState,
     pub(crate) assistant_ui: crate::ui::assistant::AssistantUiState,
@@ -240,8 +250,11 @@ impl WahaDeskApp {
             calendar: CalendarPickerState::default(),
             chat_options_open: false,
             chat_options_anchor: egui::pos2(0.0, 0.0),
+            chat_options_target: None,
+            chat_options_opened_at: f64::NEG_INFINITY,
             label_filter_open: false,
             label_filter_anchor: egui::pos2(0.0, 0.0),
+            label_filter_opened_at: f64::NEG_INFINITY,
             selected_label: None,
             favorite_chats: HashSet::new(),
             muted_chats: HashSet::new(),
@@ -261,6 +274,7 @@ impl WahaDeskApp {
             assistant_activation_open: false,
             profile_popover_open: false,
             profile_popover_anchor: egui::pos2(64.0, 820.0),
+            profile_popover_opened_at: f64::NEG_INFINITY,
             last_sync_ts: None,
             drafts: HashMap::new(),
             chat_initial_unread: 0,
@@ -278,6 +292,7 @@ impl WahaDeskApp {
             vn_record_started: None,
             sidebar_menu_open: false,
             sidebar_menu_anchor: egui::pos2(440.0, 56.0),
+            sidebar_menu_opened_at: f64::NEG_INFINITY,
             dangerous_file_warning: None,
             ban_info_modal_open: false,
             group_metadata: HashMap::new(),
@@ -295,6 +310,8 @@ impl WahaDeskApp {
             pin_dialog: crate::pin_lock::PinDialogState::default(),
             confirm_clear_chat_id: None,
             confirm_leave_group_id: None,
+            confirm_logout_account_id: None,
+            labels_account_id: None,
             chat_theme_idx: 0,
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
             assistant_ui: crate::ui::assistant::AssistantUiState::default(),
@@ -385,8 +402,11 @@ impl WahaDeskApp {
             calendar: preset.calendar,
             chat_options_open: preset.chat_options_open,
             chat_options_anchor: preset.chat_options_anchor,
+            chat_options_target: None,
+            chat_options_opened_at: f64::NEG_INFINITY,
             label_filter_open: preset.label_filter_open,
             label_filter_anchor: preset.label_filter_anchor,
+            label_filter_opened_at: f64::NEG_INFINITY,
             selected_label: None,
             favorite_chats: snap.favorite_chats,
             muted_chats: snap.muted_chats,
@@ -410,6 +430,7 @@ impl WahaDeskApp {
             assistant_activation_open: false,
             profile_popover_open: false,
             profile_popover_anchor: egui::pos2(64.0, 820.0),
+            profile_popover_opened_at: f64::NEG_INFINITY,
             last_sync_ts: Some(Local::now().timestamp()),
             drafts: HashMap::new(),
             chat_initial_unread: 1,
@@ -431,6 +452,7 @@ impl WahaDeskApp {
             vn_record_started: None,
             sidebar_menu_open: false,
             sidebar_menu_anchor: egui::pos2(440.0, 56.0),
+            sidebar_menu_opened_at: f64::NEG_INFINITY,
             dangerous_file_warning: None,
             ban_info_modal_open: false,
             group_metadata: snap.group_metadata,
@@ -463,6 +485,8 @@ impl WahaDeskApp {
             pin_dialog: crate::pin_lock::PinDialogState::default(),
             confirm_clear_chat_id: None,
             confirm_leave_group_id: None,
+            confirm_logout_account_id: None,
+            labels_account_id: None,
             chat_theme_idx: 0,
             media_hub_ui: crate::ui::media_hub::MediaHubUiState::default(),
             assistant_ui: crate::ui::assistant::AssistantUiState::default(),
@@ -514,6 +538,32 @@ impl WahaDeskApp {
         is_locked: bool,
     ) -> bool {
         window_focused && has_unread && !is_locked
+    }
+
+    /// Chat terkunci yang PIN-nya belum dibuka pada sesi ini.
+    pub(crate) fn chat_locked_behind_pin(&self, chat_id: &str) -> bool {
+        self.chats
+            .iter()
+            .any(|c| c.chat_id == chat_id && c.is_locked)
+            && !self.unlocked_chats.contains(chat_id)
+    }
+
+    /// Hidrasi set favorit/senyap dari data chat (DB), agar toggle setelah
+    /// restart tidak berbalik dari keadaan tersimpan.
+    pub(crate) fn hydrate_chat_flags(&mut self) {
+        let now_ts = Local::now().timestamp();
+        self.favorite_chats = self
+            .chats
+            .iter()
+            .filter(|c| c.is_favorite)
+            .map(|c| c.chat_id.clone())
+            .collect();
+        self.muted_chats = self
+            .chats
+            .iter()
+            .filter(|c| is_muted_at(c.muted_until, now_ts))
+            .map(|c| c.chat_id.clone())
+            .collect();
     }
 
     /// F4-17: Saves the active chat's composer text as a draft, selects `new_chat_id`,
@@ -588,6 +638,20 @@ impl WahaDeskApp {
     }
 
     pub(crate) fn send_cmd(&mut self, cmd: AppCommand) {
+        // Ganti akun (dari jalur UI mana pun): label akun baru wajib dimuat
+        // ulang dan filter label/pencarian akun lama direset. Segarkan akun
+        // yang sama hanya memuat ulang label, tanpa mereset filter.
+        let mut reload_labels_for: Option<String> = None;
+        if let AppCommand::SelectAccount { account_id } = &cmd {
+            if self.labels_account_id.as_deref() != Some(account_id.as_str()) {
+                self.selected_label = None;
+                self.label_filter_open = false;
+                self.search_query.clear();
+                self.search_results.clear();
+            }
+            self.labels_account_id = Some(account_id.clone());
+            reload_labels_for = Some(account_id.clone());
+        }
         match &mut self.runtime {
             AppRuntime::Live(worker) => {
                 let _ = worker.cmd_tx.send(cmd);
@@ -986,6 +1050,9 @@ impl WahaDeskApp {
                 }
             },
         }
+        if let Some(account_id) = reload_labels_for {
+            self.send_cmd(AppCommand::LoadLabels { account_id });
+        }
     }
 
     pub(crate) fn drain_events(&mut self, ctx: &egui::Context) {
@@ -1026,6 +1093,7 @@ impl WahaDeskApp {
                     if self.selected_account_id.is_none() || auto_select_account.is_some() {
                         if let Some(acc) = auto_select_account {
                             self.selected_account_id = Some(acc.clone());
+                            self.labels_account_id = Some(acc.clone());
                             self.send_cmd(AppCommand::LoadLabels { account_id: acc });
                         }
                     }
@@ -1174,6 +1242,7 @@ impl WahaDeskApp {
                     {
                         self.selected_account_id = Some(account_id);
                         self.chats = chats;
+                        self.hydrate_chat_flags();
                         self.last_sync_ts = Some(Local::now().timestamp());
                     }
                 }
@@ -1563,29 +1632,70 @@ impl WahaDeskApp {
     }
 
     /// F6-07: Executes every real ChatMenuAction (tested directly in Gerbang F6 unit tests).
+    /// Aksi bekerja pada `chat_options_target` (menu chevron/klik-kanan di
+    /// daftar) atau chat terpilih (menu header); membuka menu tidak membuka
+    /// chat. Chat terkunci yang belum dibuka PIN-nya tidak bisa dibuka
+    /// kuncinya/diintip lewat menu ini.
     pub(crate) fn apply_chat_menu_action(&mut self, action: crate::ui::overlays::ChatMenuAction) {
         use crate::ui::overlays::ChatMenuAction;
+        let target_id = self
+            .chat_options_target
+            .clone()
+            .or_else(|| self.selected_chat_id.clone());
+        let locked_behind = target_id
+            .as_deref()
+            .map(|id| self.chat_locked_behind_pin(id))
+            .unwrap_or(false);
+        // Aksi yang membuka isi/info chat terlarang sebelum PIN dibuka.
+        let exposes_content = matches!(
+            action,
+            ChatMenuAction::OpenGroupInfo
+                | ChatMenuAction::OpenSearch
+                | ChatMenuAction::OpenMediaHub
+                | ChatMenuAction::EnterSelectMessages
+                | ChatMenuAction::OpenChangePin
+                | ChatMenuAction::AskAssistantAboutChat
+                | ChatMenuAction::RequestClearChat
+                | ChatMenuAction::RequestLeaveGroup
+        );
+        if locked_behind && exposes_content {
+            self.banner_info =
+                Some("Obrolan terkunci. Buka obrolan dan masukkan PIN terlebih dahulu.".into());
+            return;
+        }
         match action {
             ChatMenuAction::OpenGroupInfo => {
+                if let Some(cid) = target_id {
+                    if self.selected_chat_id.as_deref() != Some(cid.as_str()) {
+                        self.open_chat(cid, false);
+                    }
+                }
                 self.right_drawer = RightDrawerMode::GroupInfo;
             }
             ChatMenuAction::OpenSearch => {
+                if let Some(cid) = target_id {
+                    if self.selected_chat_id.as_deref() != Some(cid.as_str()) {
+                        self.open_chat(cid, false);
+                    }
+                }
                 self.right_drawer = RightDrawerMode::SearchMessages;
             }
             ChatMenuAction::OpenMediaHub => {
-                self.media_hub_scope_chat_id = self.selected_chat_id.clone();
+                self.media_hub_scope_chat_id = target_id;
                 self.media_hub_tab = MediaHubTab::Media;
                 self.media_hub_open = true;
             }
             ChatMenuAction::EnterSelectMessages => {
+                if let Some(cid) = target_id {
+                    if self.selected_chat_id.as_deref() != Some(cid.as_str()) {
+                        self.open_chat(cid, false);
+                    }
+                }
                 self.selection_mode = true;
                 self.selected_message_ids.clear();
             }
             ChatMenuAction::MuteFor(muted_until) => {
-                if let (Some(acc_id), Some(cid)) = (
-                    self.selected_account_id.clone(),
-                    self.selected_chat_id.clone(),
-                ) {
+                if let (Some(acc_id), Some(cid)) = (self.selected_account_id.clone(), target_id) {
                     if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
                         c.muted_until = muted_until;
                     }
@@ -1604,17 +1714,20 @@ impl WahaDeskApp {
                 }
             }
             ChatMenuAction::ToggleLockChat => {
-                if let (Some(acc_id), Some(cid)) = (
-                    self.selected_account_id.clone(),
-                    self.selected_chat_id.clone(),
-                ) {
+                if let (Some(acc_id), Some(cid)) = (self.selected_account_id.clone(), target_id) {
                     let currently_locked = self
                         .chats
                         .iter()
                         .find(|c| c.chat_id == cid)
                         .map(|c| c.is_locked)
                         .unwrap_or(false);
-                    if !currently_locked && self.local_pin_hash.is_none() {
+                    if currently_locked && locked_behind {
+                        // Membuka kunci wajib lewat gerbang PIN di
+                        // percakapan, bukan dari menu daftar.
+                        self.open_chat(cid, false);
+                        self.banner_info =
+                            Some("Masukkan PIN untuk membuka kunci obrolan ini.".into());
+                    } else if !currently_locked && self.local_pin_hash.is_none() {
                         self.pin_dialog.pending_lock_chat_id = Some(cid);
                         self.pin_dialog.open = true;
                     } else {
@@ -1657,11 +1770,12 @@ impl WahaDeskApp {
                 self.banner_info = Some(format!("Tema obrolan diubah ke {theme_name}."));
             }
             ChatMenuAction::ToggleFavorite => {
-                if let (Some(acc_id), Some(cid)) = (
-                    self.selected_account_id.clone(),
-                    self.selected_chat_id.clone(),
-                ) {
-                    let next_fav = !self.favorite_chats.contains(&cid);
+                if let (Some(acc_id), Some(cid)) = (self.selected_account_id.clone(), target_id) {
+                    // Keputusan dari data chat (DB) ATAU set lokal, agar
+                    // toggle pertama setelah restart tidak salah arah.
+                    let currently_fav = self.favorite_chats.contains(&cid)
+                        || self.chats.iter().any(|c| c.chat_id == cid && c.is_favorite);
+                    let next_fav = !currently_fav;
                     if next_fav {
                         self.favorite_chats.insert(cid.clone());
                     } else {
@@ -1677,11 +1791,54 @@ impl WahaDeskApp {
                     });
                 }
             }
+            ChatMenuAction::ToggleArchive => {
+                if let (Some(acc_id), Some(cid)) = (self.selected_account_id.clone(), target_id) {
+                    let next_archived = !self
+                        .chats
+                        .iter()
+                        .find(|c| c.chat_id == cid)
+                        .map(|c| c.is_archived)
+                        .unwrap_or(false);
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
+                        c.is_archived = next_archived;
+                    }
+                    self.banner_info = Some(if next_archived {
+                        "Obrolan diarsipkan.".into()
+                    } else {
+                        "Obrolan dibatalkan dari arsip.".into()
+                    });
+                    self.send_cmd(AppCommand::SetChatArchived {
+                        account_id: acc_id,
+                        chat_id: cid,
+                        archived: next_archived,
+                    });
+                }
+            }
+            ChatMenuAction::TogglePinned => {
+                if let (Some(acc_id), Some(cid)) = (self.selected_account_id.clone(), target_id) {
+                    let next_pinned = !self
+                        .chats
+                        .iter()
+                        .find(|c| c.chat_id == cid)
+                        .map(|c| c.is_pinned)
+                        .unwrap_or(false);
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
+                        c.is_pinned = next_pinned;
+                    }
+                    self.banner_info = Some(if next_pinned {
+                        "Obrolan disematkan.".into()
+                    } else {
+                        "Sematan obrolan dilepas.".into()
+                    });
+                    self.send_cmd(AppCommand::SetChatPinned {
+                        account_id: acc_id,
+                        chat_id: cid,
+                        pinned: next_pinned,
+                    });
+                }
+            }
             ChatMenuAction::ToggleChatLabel(label_id) => {
-                if let (Some(acc_id), Some(cid)) = (
-                    self.selected_account_id.clone(),
-                    self.selected_chat_id.clone(),
-                ) {
+                if let (Some(acc_id), Some(cid)) = (self.selected_account_id.clone(), target_id) {
                     self.send_cmd(AppCommand::ToggleChatLabel {
                         account_id: acc_id,
                         chat_id: cid,
@@ -1695,15 +1852,23 @@ impl WahaDeskApp {
                 }
             }
             ChatMenuAction::CloseChat => {
-                self.selected_chat_id = None;
-                self.right_drawer = RightDrawerMode::None;
-                self.selection_mode = false;
+                // Hanya menutup bila sasaran memang chat yang sedang terbuka.
+                if target_id.is_some() && target_id == self.selected_chat_id {
+                    self.selected_chat_id = None;
+                    self.right_drawer = RightDrawerMode::None;
+                    self.selection_mode = false;
+                }
             }
             ChatMenuAction::RequestClearChat => {
-                self.confirm_clear_chat_id = self.selected_chat_id.clone();
+                self.confirm_clear_chat_id = target_id;
             }
             ChatMenuAction::RequestLeaveGroup => {
-                self.confirm_leave_group_id = self.selected_chat_id.clone();
+                // Saluran @newsletter tidak bisa "keluar dari grup".
+                if let Some(cid) = target_id {
+                    if cid.ends_with("@g.us") {
+                        self.confirm_leave_group_id = Some(cid);
+                    }
+                }
             }
             ChatMenuAction::None => {}
         }
@@ -2511,7 +2676,13 @@ impl WahaDeskApp {
             }
         }
 
-        if ctrl_f && self.selected_chat_id.is_some() {
+        if ctrl_f
+            && self
+                .selected_chat_id
+                .as_deref()
+                .map(|id| !self.chat_locked_behind_pin(id))
+                .unwrap_or(false)
+        {
             self.nav_tab = NavTab::Chats;
             self.right_drawer = RightDrawerMode::SearchMessages;
         }
@@ -2808,6 +2979,9 @@ impl WahaDeskApp {
             crate::ui::nav_rail::NavRailAction::ToggleProfilePopover(pos) => {
                 self.profile_popover_anchor = pos;
                 self.profile_popover_open = !self.profile_popover_open;
+                if self.profile_popover_open {
+                    self.profile_popover_opened_at = ctx.input(|i| i.time);
+                }
             }
             crate::ui::nav_rail::NavRailAction::None => {}
         }
@@ -2816,6 +2990,16 @@ impl WahaDeskApp {
         // WhatsApp-style drawer slide: 200 ms ease-out, content kept while closing.
         if self.right_drawer != RightDrawerMode::None {
             self.drawer_last_mode = self.right_drawer;
+        }
+        // Drawer info/cari tidak boleh mengintip chat terkunci.
+        if self
+            .selected_chat_id
+            .as_deref()
+            .map(|id| self.chat_locked_behind_pin(id))
+            .unwrap_or(false)
+        {
+            self.right_drawer = RightDrawerMode::None;
+            self.calendar.open = false;
         }
         let drawer_open = !matches!(self.nav_tab, NavTab::Settings | NavTab::Status)
             && self.right_drawer != RightDrawerMode::None;
@@ -2873,9 +3057,19 @@ impl WahaDeskApp {
                     self.right_drawer = RightDrawerMode::SearchMessages;
                 }
                 crate::ui::right_drawer::RightDrawerAction::OpenMediaHub(tab) => {
-                    self.media_hub_scope_chat_id = self.selected_chat_id.clone();
-                    self.media_hub_tab = tab;
-                    self.media_hub_open = true;
+                    if self
+                        .selected_chat_id
+                        .as_deref()
+                        .map(|id| self.chat_locked_behind_pin(id))
+                        .unwrap_or(false)
+                    {
+                        self.banner_info =
+                            Some("Obrolan terkunci. Masukkan PIN terlebih dahulu.".into());
+                    } else {
+                        self.media_hub_scope_chat_id = self.selected_chat_id.clone();
+                        self.media_hub_tab = tab;
+                        self.media_hub_open = true;
+                    }
                 }
                 crate::ui::right_drawer::RightDrawerAction::OpenCommunity(cjid) => {
                     self.selected_community_jid = Some(cjid);
@@ -3096,10 +3290,14 @@ impl WahaDeskApp {
                             });
                         });
                     if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                        || (ui.input(|i| i.pointer.any_click())
-                            && !resp.response.rect.contains(
+                        || popover_outside_click_closes(
+                            self.profile_popover_opened_at,
+                            ui.input(|i| i.time),
+                            ui.input(|i| i.pointer.any_click()),
+                            resp.response.rect.contains(
                                 ui.input(|i| i.pointer.interact_pos().unwrap_or_default()),
-                            ))
+                            ),
+                        )
                     {
                         close_pop = true;
                     }
@@ -3108,6 +3306,11 @@ impl WahaDeskApp {
                 self.selected_account_id = Some(aid.clone());
                 self.selected_chat_id = None;
                 self.messages.clear();
+                self.selected_label = None;
+                self.label_filter_open = false;
+                self.search_query.clear();
+                self.search_results.clear();
+                // send_cmd SelectAccount memuat ulang label akun baru.
                 self.send_cmd(AppCommand::SelectAccount { account_id: aid });
             }
             if open_accounts {
@@ -3120,37 +3323,39 @@ impl WahaDeskApp {
         }
 
         // Screen 12: Menu Opsi Chat Popover (248px, #232626) — ZERO dummy Notify actions (F6-07)
-        let is_group_chat = self
-            .selected_chat_id
+        // Sasaran menu bisa chat di daftar yang belum dibuka (chevron/
+        // klik-kanan); status menu dibaca dari chat sasaran itu.
+        let menu_target_id = self
+            .chat_options_target
+            .clone()
+            .or_else(|| self.selected_chat_id.clone());
+        let menu_target_chat = menu_target_id
             .as_deref()
-            .map(|id| id.ends_with("@g.us") || id.ends_with("@newsletter"))
+            .and_then(|id| self.chats.iter().find(|c| c.chat_id == id));
+        let is_group_chat = menu_target_id
+            .as_deref()
+            .map(|id| id.ends_with("@g.us"))
             .unwrap_or(false);
-        let is_fav_chat = self
-            .selected_chat_id
-            .as_deref()
-            .map(|id| {
-                self.favorite_chats.contains(id)
-                    || self.chats.iter().any(|c| c.chat_id == id && c.is_favorite)
+        let is_channel_chat = menu_target_chat.map(|c| c.is_channel).unwrap_or(false)
+            || menu_target_id
+                .as_deref()
+                .map(|id| id.ends_with("@newsletter"))
+                .unwrap_or(false);
+        let is_fav_chat = menu_target_chat.map(|c| c.is_favorite).unwrap_or(false)
+            || menu_target_id
+                .as_deref()
+                .map(|id| self.favorite_chats.contains(id))
+                .unwrap_or(false);
+        let is_muted_chat = menu_target_chat
+            .map(|c| {
+                is_muted_at(c.muted_until, Local::now().timestamp())
+                    || (c.muted_until.is_none() && self.muted_chats.contains(&c.chat_id))
             })
             .unwrap_or(false);
-        let is_muted_chat = self
-            .selected_chat_id
-            .as_deref()
-            .map(|id| {
-                self.muted_chats.contains(id)
-                    || self
-                        .chats
-                        .iter()
-                        .any(|c| c.chat_id == id && c.muted_until.is_some())
-            })
-            .unwrap_or(false);
-        let is_locked_chat = self
-            .selected_chat_id
-            .as_deref()
-            .map(|id| self.chats.iter().any(|c| c.chat_id == id && c.is_locked))
-            .unwrap_or(false);
-        let assigned_lbls = self
-            .selected_chat_id
+        let is_locked_chat = menu_target_chat.map(|c| c.is_locked).unwrap_or(false);
+        let is_archived_chat = menu_target_chat.map(|c| c.is_archived).unwrap_or(false);
+        let is_pinned_chat = menu_target_chat.map(|c| c.is_pinned).unwrap_or(false);
+        let assigned_lbls = menu_target_id
             .as_deref()
             .and_then(|id| self.chat_labels.get(id))
             .cloned();
@@ -3159,8 +3364,12 @@ impl WahaDeskApp {
             &mut self.chat_options_open,
             &mut self.chat_menu_sub,
             self.chat_options_anchor,
+            self.chat_options_opened_at,
             is_group_chat,
+            is_channel_chat,
             is_fav_chat,
+            is_archived_chat,
+            is_pinned_chat,
             is_muted_chat,
             is_locked_chat,
             self.feature_flags.assistant,
@@ -3174,6 +3383,7 @@ impl WahaDeskApp {
             ctx,
             &mut self.label_filter_open,
             self.label_filter_anchor,
+            self.label_filter_opened_at,
             self.selected_label.as_deref(),
             &self.labels,
             &self.chat_labels,
@@ -3304,6 +3514,42 @@ impl WahaDeskApp {
                 });
         }
 
+        // Konfirmasi Keluar (logout + hapus cache akun) dari menu sidebar.
+        if let Some(acc_id) = self.confirm_logout_account_id.clone() {
+            egui::Window::new("Keluar dari Akun?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(380.0);
+                    ui.label(theme::rich_regular(
+                        "Anda akan keluar dari akun ini dan cache lokal akun ini (pesan & media tersimpan) akan dihapus dari komputer ini. Tindakan ini tidak bisa dibatalkan.",
+                        13.0,
+                        theme::TEXT_SECONDARY,
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Batal").clicked() {
+                            self.confirm_logout_account_id = None;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let logout_btn = egui::Button::new(theme::rich_semibold(
+                                "Ya, Keluar",
+                                13.0,
+                                egui::Color32::WHITE,
+                            ))
+                            .fill(theme::ACCENT_DANGER);
+                            if ui.add(logout_btn).clicked() {
+                                self.send_cmd(AppCommand::LogoutAccount {
+                                    account_id: acc_id,
+                                });
+                                self.confirm_logout_account_id = None;
+                            }
+                        });
+                    });
+                });
+        }
+
         // Screen 9: Status Viewer Fullscreen Overlay (#0B0C0C) — F6-03
         match crate::ui::status_view::render_status_viewer_overlay(
             ctx,
@@ -3359,6 +3605,19 @@ impl WahaDeskApp {
                 }
             }
             crate::ui::status_view::StatusViewerAction::None => {}
+        }
+
+        // Media Hub berlingkup chat terkunci yang belum dibuka PIN-nya
+        // ditutup paksa (hub global tetap mengecualikan chat terkunci).
+        if self.media_hub_open
+            && self
+                .media_hub_scope_chat_id
+                .as_deref()
+                .map(|id| self.chat_locked_behind_pin(id))
+                .unwrap_or(false)
+        {
+            self.media_hub_open = false;
+            self.banner_info = Some("Obrolan terkunci. Masukkan PIN terlebih dahulu.".into());
         }
 
         // Screens 14, 15, 16: Media Hub Modal (F7-01..F7-06)
@@ -3466,14 +3725,19 @@ impl WahaDeskApp {
                 chat_id,
                 message_id,
             } => {
-                let now_secs = ctx.input(|i| i.time);
-                let focused = ctx.input(|i| i.focused);
-                self.media_hub_open = false;
-                if self.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
-                    self.open_chat(chat_id, focused);
+                if self.chat_locked_behind_pin(&chat_id) {
+                    self.banner_info =
+                        Some("Obrolan terkunci. Masukkan PIN terlebih dahulu.".into());
+                } else {
+                    let now_secs = ctx.input(|i| i.time);
+                    let focused = ctx.input(|i| i.focused);
+                    self.media_hub_open = false;
+                    if self.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+                        self.open_chat(chat_id, focused);
+                    }
+                    self.scroll_to_message_id = Some(message_id.clone());
+                    self.highlighted_message_id = Some((message_id, now_secs));
                 }
-                self.scroll_to_message_id = Some(message_id.clone());
-                self.highlighted_message_id = Some((message_id, now_secs));
             }
             crate::ui::media_hub::MediaHubAction::ExportSelected(picked) => {
                 let summary: String = picked
@@ -3911,10 +4175,45 @@ mod tests {
         app.apply_chat_menu_action(ChatMenuAction::CycleChatTheme);
         assert_ne!(app.chat_theme_idx, prev_theme);
 
-        // Favorite toggle
-        let was_fav = app.favorite_chats.contains(&cid);
+        // Favorite toggle (keputusan dari DB atau set lokal)
+        let was_fav = app.favorite_chats.contains(&cid)
+            || app.chats.iter().any(|c| c.chat_id == cid && c.is_favorite);
         app.apply_chat_menu_action(ChatMenuAction::ToggleFavorite);
         assert_ne!(app.favorite_chats.contains(&cid), was_fav);
+
+        // Arsip + semat dari menu opsi chat
+        let was_archived = app
+            .chats
+            .iter()
+            .find(|c| c.chat_id == cid)
+            .unwrap()
+            .is_archived;
+        app.apply_chat_menu_action(ChatMenuAction::ToggleArchive);
+        assert_ne!(
+            app.chats
+                .iter()
+                .find(|c| c.chat_id == cid)
+                .unwrap()
+                .is_archived,
+            was_archived
+        );
+        app.apply_chat_menu_action(ChatMenuAction::ToggleArchive);
+        let was_pinned = app
+            .chats
+            .iter()
+            .find(|c| c.chat_id == cid)
+            .unwrap()
+            .is_pinned;
+        app.apply_chat_menu_action(ChatMenuAction::TogglePinned);
+        assert_ne!(
+            app.chats
+                .iter()
+                .find(|c| c.chat_id == cid)
+                .unwrap()
+                .is_pinned,
+            was_pinned
+        );
+        app.apply_chat_menu_action(ChatMenuAction::TogglePinned);
 
         // Create new label + assign to chat
         let lbl_before = app.labels.len();
@@ -3932,6 +4231,11 @@ mod tests {
             .map(|s| s.contains("Klien VIP"))
             .unwrap_or(false));
 
+        // Chat masih terkunci & belum dibuka: aksi isi terlarang.
+        app.apply_chat_menu_action(ChatMenuAction::RequestClearChat);
+        assert!(app.confirm_clear_chat_id.is_none());
+        app.unlocked_chats.insert(cid.clone());
+
         // Clear chat confirmation & Leave group confirmation
         app.apply_chat_menu_action(ChatMenuAction::RequestClearChat);
         assert_eq!(app.confirm_clear_chat_id.as_deref(), Some(cid.as_str()));
@@ -3941,6 +4245,84 @@ mod tests {
         // Close chat
         app.apply_chat_menu_action(ChatMenuAction::CloseChat);
         assert!(app.selected_chat_id.is_none());
+    }
+
+    #[test]
+    fn menu_target_locked_chat_cannot_unlock_or_peek_without_pin() {
+        use crate::ui::overlays::ChatMenuAction;
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
+        let selected_before = app.selected_chat_id.clone();
+        // Sasaran menu = chat lain di daftar (chevron/klik-kanan).
+        let target = app
+            .chats
+            .iter()
+            .find(|c| Some(c.chat_id.as_str()) != selected_before.as_deref() && !c.is_archived)
+            .unwrap()
+            .chat_id
+            .clone();
+        if let Some(c) = app.chats.iter_mut().find(|c| c.chat_id == target) {
+            c.is_locked = true;
+            c.is_favorite = true;
+            c.unread_count = 3;
+        }
+        app.favorite_chats.clear();
+        app.chat_options_target = Some(target.clone());
+
+        // Info/cari/media/clear terlarang sebelum PIN dibuka.
+        app.apply_chat_menu_action(ChatMenuAction::OpenSearch);
+        assert_eq!(app.right_drawer, RightDrawerMode::None);
+        app.apply_chat_menu_action(ChatMenuAction::OpenMediaHub);
+        assert!(!app.media_hub_open);
+        app.apply_chat_menu_action(ChatMenuAction::RequestClearChat);
+        assert!(app.confirm_clear_chat_id.is_none());
+        // Menu tidak membuka chat sasaran / menandai terbaca.
+        assert_eq!(app.selected_chat_id, selected_before);
+        assert_eq!(
+            app.chats
+                .iter()
+                .find(|c| c.chat_id == target)
+                .unwrap()
+                .unread_count,
+            3
+        );
+
+        // Favorit: DB true walau set kosong -> toggle mematikan, bukan menyalakan.
+        app.apply_chat_menu_action(ChatMenuAction::ToggleFavorite);
+        assert!(
+            !app.chats
+                .iter()
+                .find(|c| c.chat_id == target)
+                .unwrap()
+                .is_favorite
+        );
+        assert!(!app.favorite_chats.contains(&target));
+
+        // ToggleLock dari menu tidak membuka kunci; membuka gerbang PIN.
+        app.apply_chat_menu_action(ChatMenuAction::ToggleLockChat);
+        assert!(
+            app.chats
+                .iter()
+                .find(|c| c.chat_id == target)
+                .unwrap()
+                .is_locked
+        );
+        assert_eq!(app.selected_chat_id.as_deref(), Some(target.as_str()));
+        assert!(!app.unlocked_chats.contains(&target));
+    }
+
+    #[test]
+    fn hydrate_chat_flags_reads_favorite_and_mute_from_chats() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
+        let cid = app.chats[0].chat_id.clone();
+        app.chats[0].is_favorite = true;
+        app.chats[0].muted_until = Some(-1);
+        app.favorite_chats.clear();
+        app.muted_chats.clear();
+        app.hydrate_chat_flags();
+        assert!(app.favorite_chats.contains(&cid));
+        assert!(app.muted_chats.contains(&cid));
     }
 
     #[test]
