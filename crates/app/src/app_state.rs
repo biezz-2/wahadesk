@@ -3,7 +3,9 @@ use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::demo::{build_demo_snapshot, DemoConfig, DemoScreenPreset, DemoStore, DEMO_QR_RAW};
+use crate::demo::{
+    build_demo_snapshot, DemoConfig, DemoScreen, DemoScreenPreset, DemoStore, DEMO_QR_RAW,
+};
 use crate::theme::{self, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_SURFACE, BORDER_SUBTLE, SIDEBAR_W};
 use crate::ui::helpers::build_qr_texture;
 use crate::ui::{
@@ -60,6 +62,16 @@ pub(crate) struct WahaDeskApp {
     // Media textures & synced stickers in memory
     pub(crate) media_textures: HashMap<String, egui::TextureHandle>,
     pub(crate) media_requested: HashSet<String>,
+    /// State pratinjau per pesan (loading/ready/gagal-bisa-coba-lagi).
+    pub(crate) media_preview_states:
+        HashMap<String, crate::ui::media_viewer::MediaPreviewState>,
+    /// Path berkas PENUH yang sudah terunduh (bukan thumbnail), agar klik
+    /// berikutnya membuka viewer seketika dari cache lokal.
+    pub(crate) media_full_paths: HashMap<String, String>,
+    /// Pesan yang sedang mengunduh berkas penuh untuk dibuka di viewer.
+    pub(crate) media_opening: HashSet<String>,
+    /// Kegagalan membuka berkas penuh per pesan (thumbnail tetap tampil).
+    pub(crate) media_open_errors: HashMap<String, String>,
     pub(crate) avatar_textures: HashMap<String, egui::TextureHandle>,
     pub(crate) avatar_requested: HashSet<String>,
     pub(crate) stickers: Vec<(String, egui::TextureHandle)>,
@@ -237,6 +249,10 @@ impl WahaDeskApp {
             reply_target: None,
             media_textures: HashMap::new(),
             media_requested: HashSet::new(),
+            media_preview_states: HashMap::new(),
+            media_full_paths: HashMap::new(),
+            media_opening: HashSet::new(),
+            media_open_errors: HashMap::new(),
             avatar_textures: HashMap::new(),
             avatar_requested: HashSet::new(),
             stickers: Vec::new(),
@@ -378,7 +394,7 @@ impl WahaDeskApp {
             (None, None)
         };
 
-        Self {
+        let mut app = Self {
             runtime: AppRuntime::Demo(snap.store),
             data_dir: PathBuf::from("."),
             nav_tab: preset.nav_tab,
@@ -396,6 +412,10 @@ impl WahaDeskApp {
             reply_target: None,
             media_textures: HashMap::new(),
             media_requested: HashSet::new(),
+            media_preview_states: HashMap::new(),
+            media_full_paths: HashMap::new(),
+            media_opening: HashSet::new(),
+            media_open_errors: HashMap::new(),
             avatar_textures: HashMap::new(),
             avatar_requested: HashSet::new(),
             stickers: Vec::new(),
@@ -572,7 +592,65 @@ impl WahaDeskApp {
             app_locked: false,
             app_lock_pin_input: String::new(),
             app_lock_error: None,
+        };
+        if config.screen == DemoScreen::MediaPreview {
+            // Layar demo pratinjau media: chat sintetis berisi foto, video,
+            // GIF, dan satu pratinjau gagal dengan tombol coba lagi.
+            let demo_chat = "628000000006@s.whatsapp.net".to_string();
+            if let AppRuntime::Demo(store) = &app.runtime {
+                app.messages = store.messages_for(&demo_chat);
+            }
+            app.selected_chat_id = Some(demo_chat);
+            let gradient = |w: usize, h: usize, top: [u8; 3], bottom: [u8; 3]| {
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for y in 0..h {
+                    let t = y as f32 / h.max(1) as f32;
+                    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+                    for _ in 0..w {
+                        rgba.extend_from_slice(&[
+                            mix(top[0], bottom[0]),
+                            mix(top[1], bottom[1]),
+                            mix(top[2], bottom[2]),
+                            255,
+                        ]);
+                    }
+                }
+                egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba)
+            };
+            for (id, img) in [
+                (
+                    "demo-media-photo",
+                    gradient(320, 200, [0x21, 0xC0, 0x63], [0x0B, 0x3D, 0x2E]),
+                ),
+                (
+                    "demo-media-video",
+                    gradient(320, 180, [0x53, 0xBD, 0xEB], [0x1D, 0x2B, 0x53]),
+                ),
+                (
+                    "demo-media-gif",
+                    gradient(280, 200, [0xF1, 0x5C, 0x6D], [0x5C, 0x1D, 0x2E]),
+                ),
+            ] {
+                let tex = ctx.load_texture(
+                    format!("media_{id}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                app.media_textures.insert(id.to_string(), tex);
+                app.media_preview_states.insert(
+                    id.to_string(),
+                    crate::ui::media_viewer::MediaPreviewState::Ready,
+                );
+            }
+            app.media_preview_states.insert(
+                "demo-media-failed".to_string(),
+                crate::ui::media_viewer::MediaPreviewState::Failed(
+                    "Thumbnail tidak tersedia untuk media ini. Ketuk Coba lagi atau Unduh penuh."
+                        .to_string(),
+                ),
+            );
         }
+        app
     }
 
     /// F4-15: Read receipts must NEVER be sent while the desktop window is unfocused/hidden
@@ -1391,8 +1469,13 @@ impl WahaDeskApp {
                                 }
                                 if matches!(rs.msg_type.as_str(), "image" | "video" | "gif")
                                     && !self.media_textures.contains_key(&rs.id)
-                                    && self.media_requested.insert(rs.id.clone())
+                                    && self
+                                        .media_preview_states
+                                        .entry(rs.id.clone())
+                                        .or_default()
+                                        .begin(false)
                                 {
+                                    self.media_requested.insert(rs.id.clone());
                                     cmds.push(AppCommand::FetchMedia {
                                         account_id: acc_id.clone(),
                                         message_id: rs.id.clone(),
@@ -1533,8 +1616,12 @@ impl WahaDeskApp {
                         });
 
                         if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
-                            let is_media =
-                                message.msg_type == "image" || message.msg_type == "sticker";
+                            let media_kind = crate::ui::media_viewer::MediaKind::from_msg_type(
+                                &message.msg_type,
+                                &message.body,
+                                message.mime_type.as_deref(),
+                            );
+                            let is_media = media_kind.is_visual();
                             let mid = message.message_id.clone();
                             if let Some(existing) = self
                                 .messages
@@ -1554,80 +1641,131 @@ impl WahaDeskApp {
                             }
                             if is_media
                                 && self.auto_download_media
-                                && self.media_requested.insert(mid.clone())
+                                && self.begin_media_preview(&mid, false)
                             {
                                 self.send_cmd(AppCommand::FetchMedia {
                                     account_id,
                                     message_id: mid,
                                     open_after: false,
-                                    thumb_only: false,
+                                    thumb_only: media_kind.thumb_only_for_preview(),
                                 });
                             }
                         }
                     }
                 }
                 AppEvent::MediaImageLoaded {
-                    message_id, image, ..
+                    message_id,
+                    image,
+                    local_path,
+                    thumb_only,
                 } => {
                     let tex = ctx.load_texture(
                         format!("media_{message_id}"),
                         image,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.media_textures.insert(message_id, tex);
+                    self.media_textures.insert(message_id.clone(), tex);
+                    self.media_requested.remove(&message_id);
+                    self.media_preview_states
+                        .entry(message_id.clone())
+                        .or_default()
+                        .mark_ready();
+                    if !thumb_only {
+                        if let Some(path) = local_path {
+                            self.media_full_paths.insert(message_id.clone(), path);
+                        }
+                    }
+                    // Paginasi batch thumbnail berikutnya (dulu berhenti di
+                    // 12 media terbaru; sisanya tidak pernah dimuat).
+                    if self.auto_download_media {
+                        if let Some(acc_id) = self.selected_account_id.clone() {
+                            self.request_missing_media(&acc_id);
+                        }
+                    }
+                }
+                AppEvent::MediaFailed {
+                    message_id,
+                    open_after,
+                    error,
+                    ..
+                } => {
+                    self.media_requested.remove(&message_id);
+                    self.media_opening.remove(&message_id);
+                    if open_after {
+                        // Thumbnail tetap tampil; kegagalan berkas penuh
+                        // ditampilkan di bubble + banner, bisa dicoba lagi.
+                        self.media_open_errors
+                            .insert(message_id.clone(), error.clone());
+                        self.banner_error = Some(error);
+                    } else {
+                        self.media_preview_states
+                            .entry(message_id.clone())
+                            .or_default()
+                            .mark_failed(error);
+                        if self.auto_download_media {
+                            if let Some(acc_id) = self.selected_account_id.clone() {
+                                self.request_missing_media(&acc_id);
+                            }
+                        }
+                    }
                 }
                 AppEvent::MediaFileReady {
                     message_id,
                     local_path,
                 } => {
+                    self.media_opening.remove(&message_id);
+                    self.media_open_errors.remove(&message_id);
+                    self.media_full_paths
+                        .insert(message_id.clone(), local_path.clone());
                     let mut caption = String::new();
                     let mut title = String::from("Media");
-                    let mut is_video_hint = false;
+                    let mut kind = crate::ui::media_viewer::MediaKind::Other;
+                    let mut duration_s: Option<i64> = None;
                     if let Some(m) = self
                         .messages
                         .iter_mut()
                         .find(|m| m.message_id == message_id)
                     {
                         m.media_ref = Some(local_path.clone());
-                        caption = m.body.clone();
+                        caption = crate::ui::media_viewer::media_caption(&m.msg_type, &m.body);
                         title = m
                             .sender_name
                             .clone()
                             .unwrap_or_else(|| "Media Obrolan".into());
-                        is_video_hint = matches!(m.msg_type.as_str(), "video" | "gif");
+                        kind = crate::ui::media_viewer::MediaKind::from_msg_type(
+                            &m.msg_type,
+                            &m.body,
+                            m.mime_type.as_deref(),
+                        );
+                        duration_s = m.duration_s;
                     } else if let Some(st) = self.statuses.iter().find(|s| s.id == message_id) {
-                        caption = st.caption.clone();
+                        caption =
+                            crate::ui::media_viewer::media_caption(&st.msg_type, &st.caption);
                         title = format!("Status • {}", st.name);
-                        is_video_hint = matches!(st.msg_type.as_str(), "video" | "gif");
+                        kind = crate::ui::media_viewer::MediaKind::from_msg_type(
+                            &st.msg_type,
+                            &st.caption,
+                            None,
+                        );
                     }
                     let path_buf = PathBuf::from(&local_path);
-                    let ext = path_buf
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if is_video_hint
-                        || matches!(
-                            ext.as_str(),
-                            "jpg"
-                                | "jpeg"
-                                | "png"
-                                | "webp"
-                                | "bmp"
-                                | "mp4"
-                                | "webm"
-                                | "mov"
-                                | "mkv"
-                                | "avi"
-                                | "gif"
-                        )
-                    {
-                        self.media_viewer
-                            .open_media(ctx, path_buf, title, caption, is_video_hint);
+                    let resolved_kind =
+                        crate::ui::media_viewer::MediaKind::from_path(&path_buf, kind);
+                    if resolved_kind.is_visual() {
+                        self.media_viewer.open_media_kind(
+                            ctx,
+                            path_buf,
+                            title,
+                            caption,
+                            kind,
+                            duration_s,
+                        );
                     } else if crate::ui::message_bubble::is_dangerous_executable_ext(&local_path) {
                         self.dangerous_file_warning = Some(local_path);
-                    } else {
-                        let _ = open::that(&local_path);
+                    } else if let Err(e) = open::that(&local_path) {
+                        self.banner_error = Some(format!(
+                            "Gagal membuka file eksternal: {e}. Berkas tersimpan di {local_path}"
+                        ));
                     }
                 }
                 AppEvent::AvatarLoaded { chat_id, image } => {
@@ -1905,32 +2043,73 @@ impl WahaDeskApp {
         }
     }
 
+    /// Mulai permintaan pratinjau bila state mengizinkan. Auto-fetch tidak
+    /// mengulang kegagalan; coba-lagi manual boleh.
+    pub(crate) fn begin_media_preview(&mut self, message_id: &str, manual: bool) -> bool {
+        if self.media_textures.contains_key(message_id) {
+            self.media_preview_states
+                .entry(message_id.to_string())
+                .or_default()
+                .mark_ready();
+            return false;
+        }
+        let state = self
+            .media_preview_states
+            .entry(message_id.to_string())
+            .or_default();
+        if state.begin(manual) {
+            self.media_requested.insert(message_id.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn media_preview_state(
+        &self,
+        message_id: &str,
+    ) -> crate::ui::media_viewer::MediaPreviewState {
+        if self.media_textures.contains_key(message_id) {
+            return crate::ui::media_viewer::MediaPreviewState::Ready;
+        }
+        self.media_preview_states
+            .get(message_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn request_missing_media(&mut self, account_id: &str) {
+        // Batch 12 thumbnail terbaru; batch berikutnya diminta saat batch
+        // ini selesai/gagal (lihat MediaImageLoaded/MediaFailed), jadi
+        // media lama ikut termuat tanpa membanjiri engine sekaligus.
         let mut requested_this_batch = 0usize;
         let mut cmds: Vec<AppCommand> = Vec::new();
-        for m in self.messages.iter().rev() {
+        let candidates: Vec<(String, crate::ui::media_viewer::MediaKind)> = self
+            .messages
+            .iter()
+            .rev()
+            .filter_map(|m| {
+                let kind = crate::ui::media_viewer::MediaKind::from_msg_type(
+                    &m.msg_type,
+                    &m.body,
+                    m.mime_type.as_deref(),
+                );
+                kind.is_visual().then(|| (m.message_id.clone(), kind))
+            })
+            .collect();
+        for (message_id, kind) in candidates {
             if requested_this_batch >= 12 {
                 break;
             }
-            let is_video_or_gif = m.msg_type == "video"
-                || m.msg_type == "gif"
-                || m.body.starts_with("[Video]")
-                || m.body.starts_with("[GIF]");
-            let is_image_or_sticker = m.msg_type == "image"
-                || m.msg_type == "sticker"
-                || m.body.starts_with("[Foto]")
-                || m.body.starts_with("[Gambar]")
-                || m.body.starts_with("[Stiker]");
-            if (is_image_or_sticker || is_video_or_gif)
-                && !self.media_textures.contains_key(&m.message_id)
-                && self.media_requested.insert(m.message_id.clone())
-            {
+            if self.begin_media_preview(&message_id, false) {
                 requested_this_batch += 1;
                 cmds.push(AppCommand::FetchMedia {
                     account_id: account_id.to_string(),
-                    message_id: m.message_id.clone(),
+                    message_id,
                     open_after: false,
-                    thumb_only: is_video_or_gif,
+                    // Foto/video/GIF: JPEGThumbnail tertanam dulu, bukan
+                    // berkas penuh. Stiker: berkas WebP kecilnya langsung.
+                    thumb_only: kind.thumb_only_for_preview(),
                 });
             }
         }
@@ -2285,17 +2464,21 @@ impl WahaDeskApp {
                         self.status_viewer_ui.last_idx = None;
                         self.status_reply_draft.clear();
                         let mut fetch_cmd = None;
-                        if let (Some(acc_id), Some(st)) =
-                            (self.selected_account_id.clone(), self.statuses.get(idx))
+                        let status_target = self.statuses.get(idx).and_then(|st| {
+                            matches!(st.msg_type.as_str(), "image" | "video" | "gif")
+                                .then(|| st.id.clone())
+                        });
+                        if let (Some(acc_id), Some(status_id)) =
+                            (self.selected_account_id.clone(), status_target)
                         {
-                            if matches!(st.msg_type.as_str(), "image" | "video" | "gif")
-                                && !self.media_textures.contains_key(&st.id)
-                            {
+                            // Thumbnail untuk tekstur status; membuka status
+                            // adalah coba-lagi manual bila sebelumnya gagal.
+                            if self.begin_media_preview(&status_id, true) {
                                 fetch_cmd = Some(AppCommand::FetchMedia {
                                     account_id: acc_id,
-                                    message_id: st.id.clone(),
+                                    message_id: status_id,
                                     open_after: false,
-                                    thumb_only: false,
+                                    thumb_only: true,
                                 });
                             }
                         }
@@ -4147,38 +4330,24 @@ impl WahaDeskApp {
             }
             crate::ui::media_hub::MediaHubAction::OpenLocalFile(path) => {
                 let pb = PathBuf::from(&path);
-                let ext = pb
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if matches!(
-                    ext.as_str(),
-                    "jpg"
-                        | "jpeg"
-                        | "png"
-                        | "webp"
-                        | "bmp"
-                        | "mp4"
-                        | "webm"
-                        | "mov"
-                        | "mkv"
-                        | "avi"
-                        | "gif"
-                ) {
-                    let is_vid =
-                        matches!(ext.as_str(), "mp4" | "webm" | "mov" | "mkv" | "avi" | "gif");
+                let kind = crate::ui::media_viewer::MediaKind::from_path(
+                    &pb,
+                    crate::ui::media_viewer::MediaKind::Other,
+                );
+                if kind.is_visual() {
                     let name = pb
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("Media")
                         .to_string();
                     self.media_viewer
-                        .open_media(ctx, pb, name, String::new(), is_vid);
+                        .open_media_kind(ctx, pb, name, String::new(), kind, None);
                 } else if crate::ui::message_bubble::is_dangerous_executable_ext(&path) {
                     self.dangerous_file_warning = Some(path);
-                } else {
-                    let _ = open::that(&path);
+                } else if let Err(e) = open::that(&path) {
+                    self.banner_error = Some(format!(
+                        "Gagal membuka file eksternal: {e}. Berkas tersimpan di {path}"
+                    ));
                 }
             }
             crate::ui::media_hub::MediaHubAction::SaveAsFile {
@@ -4419,6 +4588,7 @@ mod tests {
             DemoScreen::Settings,
             DemoScreen::IconSheet,
             DemoScreen::StatusBanner,
+            DemoScreen::MediaPreview,
         ];
         for screen in screens {
             let ctx = egui::Context::default();

@@ -73,6 +73,19 @@ pub struct DownloadedMedia {
     pub filename: Option<String>,
 }
 
+/// Engine/WAHA mengembalikan `{"error":"..."}`; tampilkan pesannya saja,
+/// bukan JSON mentah, ke pengguna.
+fn extract_http_error_message(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        if let Some(msg) = value.get("error").and_then(|v| v.as_str()) {
+            if !msg.trim().is_empty() {
+                return msg.chars().take(300).collect();
+            }
+        }
+    }
+    body.chars().take(200).collect()
+}
+
 #[derive(Clone)]
 pub struct WahaClient {
     base_url: Url,
@@ -200,10 +213,7 @@ impl WahaClient {
         }
 
         if !status.is_success() {
-            let snippet = String::from_utf8_lossy(&buf)
-                .chars()
-                .take(200)
-                .collect::<String>();
+            let snippet = extract_http_error_message(&String::from_utf8_lossy(&buf));
             return Err(WahaClientError::HttpStatus {
                 status: status.as_u16(),
                 message: snippet,
@@ -454,10 +464,14 @@ impl WahaClient {
             vec![]
         };
         let url = self.build_url(&["api", session, "media", message_id], &query)?;
+        // Unduh penuh bisa menunggu engine mengambil media dari server
+        // WhatsApp (batas engine 25 detik) + transfer; timeout umum 15
+        // detik membuat video besar selalu gagal duluan di client.
         let resp = self
             .http
             .get(url)
             .headers(self.auth_headers()?)
+            .timeout(Duration::from_secs(if thumb_only { 30 } else { 90 }))
             .send()
             .await
             .map_err(map_reqwest_error)?;
@@ -839,6 +853,15 @@ mod tests {
             }
         });
         format!("http://{}", addr)
+    }
+
+    #[test]
+    fn http_error_message_extracts_engine_json() {
+        assert_eq!(
+            extract_http_error_message(r#"{"error":"thumbnail tidak tersedia"}"#),
+            "thumbnail tidak tersedia"
+        );
+        assert_eq!(extract_http_error_message("plain failure"), "plain failure");
     }
 
     #[tokio::test]

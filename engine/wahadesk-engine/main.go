@@ -988,21 +988,101 @@ func extForMime(mime, fallbackName string) string {
 		return ".png"
 	case strings.Contains(lower, "webp"):
 		return ".webp"
+	case strings.Contains(lower, "gif"):
+		return ".gif"
+	case strings.Contains(lower, "heic"):
+		return ".heic"
+	case strings.Contains(lower, "heif"):
+		return ".heif"
+	case strings.Contains(lower, "bmp"):
+		return ".bmp"
+	case strings.Contains(lower, "tiff"):
+		return ".tiff"
 	case strings.Contains(lower, "mp4"):
 		return ".mp4"
+	case strings.Contains(lower, "webm"):
+		return ".webm"
+	case strings.Contains(lower, "quicktime"):
+		return ".mov"
+	case strings.Contains(lower, "matroska"):
+		return ".mkv"
+	case strings.Contains(lower, "3gpp"):
+		return ".3gp"
+	case strings.Contains(lower, "x-msvideo"):
+		return ".avi"
 	case strings.Contains(lower, "ogg"):
 		return ".ogg"
+	case strings.Contains(lower, "mpeg") && strings.HasPrefix(lower, "video/"):
+		return ".mpg"
 	case strings.Contains(lower, "mpeg") || strings.Contains(lower, "mp3"):
 		return ".mp3"
+	case strings.Contains(lower, "aac"):
+		return ".m4a"
 	case strings.Contains(lower, "wav"):
 		return ".wav"
 	case strings.Contains(lower, "pdf"):
 		return ".pdf"
 	}
 	if ext := filepath.Ext(fallbackName); len(ext) > 1 && len(ext) <= 8 {
-		return ext
+		return strings.ToLower(ext)
 	}
 	return ".bin"
+}
+
+// writeMediaCacheFile menulis berkas cache media secara atomik. Berkas
+// lama dengan ukuran sama dipakai ulang; berkas terpotong (crash saat
+// menulis) diganti, bukan disajikan selamanya.
+func writeMediaCacheFile(localPath string, data []byte) error {
+	if st, err := os.Stat(localPath); err == nil && st.Size() == int64(len(data)) {
+		return nil
+	}
+	tmp := localPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, localPath); err != nil {
+		// Windows: rename ke berkas yang sudah ada bisa gagal.
+		if rmErr := os.Remove(localPath); rmErr == nil {
+			if err2 := os.Rename(tmp, localPath); err2 == nil {
+				return nil
+			}
+		}
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// mediaDownloadErrorMessage menerjemahkan kegagalan unduh whatsmeow
+// menjadi pesan yang bisa ditindaklanjuti. Media lama bisa kedaluwarsa
+// di server WhatsApp (DirectPath tidak lagi berlaku); media-retry ke
+// pengirim tidak selalu dijawab, jadi jangan pura-pura berhasil.
+func mediaDownloadErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{"404", "403", "410", "expired", "not found", "no such", "gone"} {
+		if strings.Contains(lower, marker) {
+			return "media lama mungkin sudah kedaluwarsa di server WhatsApp; minta pengirim mengirim ulang"
+		}
+	}
+	return err.Error()
+}
+
+func writeThumbJPEG(w http.ResponseWriter, thumbB64 string) bool {
+	if thumbB64 == "" {
+		return false
+	}
+	tb, err := base64.StdEncoding.DecodeString(thumbB64)
+	if err != nil || len(tb) == 0 {
+		return false
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("X-Media-Thumb", "1")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(tb)
+	return true
 }
 
 func (e *Engine) downloadAndStoreMedia(r *SessionRunner, msgID, msgType, mime, protoB64 string, isStickerLib bool) (string, []byte, error) {
@@ -1070,10 +1150,8 @@ func (e *Engine) downloadAndStoreMedia(r *SessionRunner, msgID, msgType, mime, p
 	_ = os.MkdirAll(targetDir, 0o700)
 	localPath := filepath.Join(targetDir, hashHex+ext)
 
-	if _, err := os.Stat(localPath); os.IsNotExist(err) {
-		if err := os.WriteFile(localPath, data, 0o600); err != nil {
-			return "", nil, err
-		}
+	if err := writeMediaCacheFile(localPath, data); err != nil {
+		return "", nil, err
 	}
 
 	_, _ = e.cacheDB.Exec(`
@@ -1394,51 +1472,62 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 			FROM messages WHERE session_name = ? AND message_id = ?
 		`, sessName, msgID).Scan(&msgType, &mime, &fname, &localPath, &protoB64, &thumbB64)
 		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "media metadata not found"})
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "metadata media tidak ditemukan"})
 			return
 		}
 
-		// Fast path for video/GIF inline preview thumbnail
-		if wantThumb && thumbB64 != "" {
-			if tb, decErr := base64.StdEncoding.DecodeString(thumbB64); decErr == nil && len(tb) > 0 {
-				w.Header().Set("Content-Type", "image/jpeg")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(tb)
+		if wantThumb {
+			// Pratinjau instan dari JPEGThumbnail tertanam di proto
+			// (foto/video/GIF). JANGAN mengunduh berkas penuh untuk
+			// thumbnail: lambat, dan byte video tidak bisa didekode
+			// sebagai gambar oleh client.
+			if writeThumbJPEG(w, thumbB64) {
+				return
+			}
+			if msgType == "sticker" {
+				// Stiker tidak punya thumbnail terpisah; berkas WebP-nya
+				// sendiri yang menjadi pratinjau (lanjut ke jalur penuh).
+			} else if localPath != "" && msgType == "image" {
+				// Foto yang sudah terunduh penuh: sajikan dari cache
+				// lokal, client yang mengecilkan untuk bubble.
+				if b, rerr := os.ReadFile(localPath); rerr == nil && len(b) > 0 {
+					if mime == "" {
+						mime = "image/jpeg"
+					}
+					w.Header().Set("Content-Type", mime)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(b)
+					return
+				}
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "thumbnail tidak tersedia untuk media ini"})
+				return
+			} else {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "thumbnail tidak tersedia untuk media ini"})
 				return
 			}
 		}
 
 		var data []byte
 		if localPath != "" {
-			if b, rerr := os.ReadFile(localPath); rerr == nil {
+			if b, rerr := os.ReadFile(localPath); rerr == nil && len(b) > 0 {
 				data = b
 			}
 		}
 		if len(data) == 0 {
 			if protoB64 == "" {
-				// Fallback to inline thumbnail if full media proto is unavailable
+				// Jangan menyajikan thumbnail seolah berkas penuh.
 				if thumbB64 != "" {
-					if tb, decErr := base64.StdEncoding.DecodeString(thumbB64); decErr == nil && len(tb) > 0 {
-						w.Header().Set("Content-Type", "image/jpeg")
-						w.WriteHeader(http.StatusOK)
-						_, _ = w.Write(tb)
-						return
-					}
+					w.Header().Set("X-Media-Thumb-Available", "1")
 				}
-				writeJSON(w, http.StatusNotFound, map[string]string{"error": "media payload unavailable"})
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "berkas media penuh tidak tersedia; media lama mungkin sudah kedaluwarsa di server WhatsApp"})
 				return
 			}
 			lp, b, derr := e.downloadAndStoreMedia(sr, msgID, msgType, mime, protoB64, msgType == "sticker")
 			if derr != nil {
 				if thumbB64 != "" {
-					if tb, decErr := base64.StdEncoding.DecodeString(thumbB64); decErr == nil && len(tb) > 0 {
-						w.Header().Set("Content-Type", "image/jpeg")
-						w.WriteHeader(http.StatusOK)
-						_, _ = w.Write(tb)
-						return
-					}
+					w.Header().Set("X-Media-Thumb-Available", "1")
 				}
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": derr.Error()})
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": mediaDownloadErrorMessage(derr)})
 				return
 			}
 			localPath = lp

@@ -352,6 +352,17 @@ pub enum AppEvent {
         message_id: String,
         image: egui::ColorImage,
         local_path: Option<String>,
+        /// `true` bila ini JPEGThumbnail pratinjau, bukan berkas penuh;
+        /// path-nya tidak boleh dibuka sebagai media resolusi penuh.
+        thumb_only: bool,
+    },
+    /// Kegagalan FetchMedia yang eksplisit: pratinjau yang gagal harus
+    /// bisa dicoba lagi, bukan senyap dan permanen selama sesi.
+    MediaFailed {
+        message_id: String,
+        open_after: bool,
+        thumb_only: bool,
+        error: String,
     },
     MediaFileReady {
         message_id: String,
@@ -1871,74 +1882,148 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 open_after,
                                 thumb_only,
                             } => {
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    let client_opt = if let Some(c) = client_cache.get(&acc.instance_id) {
-                                        Some(c.clone())
-                                    } else if let Ok(c) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
-                                    {
-                                        client_cache.insert(acc.instance_id.clone(), c.clone());
-                                        Some(c)
-                                    } else {
-                                        None
+                                let fail = |evt_tx: &std_mpsc::Sender<AppEvent>,
+                                            ctx: &egui::Context,
+                                            message_id: String,
+                                            error: String| {
+                                    let _ = evt_tx.send(AppEvent::MediaFailed {
+                                        message_id,
+                                        open_after,
+                                        thumb_only,
+                                        error,
+                                    });
+                                    ctx.request_repaint();
+                                };
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    fail(
+                                        &evt_tx,
+                                        &ctx,
+                                        message_id,
+                                        "Akun tidak ditemukan untuk mengunduh media.".into(),
+                                    );
+                                    continue;
+                                };
+                                let client_opt = if let Some(c) = client_cache.get(&acc.instance_id) {
+                                    Some(c.clone())
+                                } else if let Ok(c) = build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    client_cache.insert(acc.instance_id.clone(), c.clone());
+                                    Some(c)
+                                } else {
+                                    None
+                                };
+                                let Some(client) = client_opt else {
+                                    fail(
+                                        &evt_tx,
+                                        &ctx,
+                                        message_id,
+                                        "Klien engine tidak tersedia untuk mengunduh media."
+                                            .into(),
+                                    );
+                                    continue;
+                                };
+                                let evt_tx_bg = evt_tx.clone();
+                                let ctx_bg = ctx.clone();
+                                let sess = acc.session_name.clone();
+                                let is_embedded = acc.instance_id == EMBEDDED_INSTANCE_ID;
+                                let media_root = managed_media_dir.clone();
+                                tokio::spawn(async move {
+                                    let send_fail = |error: String| {
+                                        let _ = evt_tx_bg.send(AppEvent::MediaFailed {
+                                            message_id: message_id.clone(),
+                                            open_after,
+                                            thumb_only,
+                                            error,
+                                        });
+                                        ctx_bg.request_repaint();
                                     };
-                                    if let Some(client) = client_opt {
-                                        let evt_tx_bg = evt_tx.clone();
-                                        let ctx_bg = ctx.clone();
-                                        let sess = acc.session_name.clone();
-                                        let is_embedded = acc.instance_id == EMBEDDED_INSTANCE_ID;
-                                        let media_root = managed_media_dir.clone();
-                                        tokio::spawn(async move {
-                                            match client.download_media(&sess, &message_id, thumb_only).await {
-                                                Ok(dl) => {
-                                                    let safe_path = resolve_safe_media_path(
-                                                        &media_root,
-                                                        is_embedded,
-                                                        &message_id,
-                                                        &dl,
-                                                    );
-                                                    if open_after {
-                                                        match safe_path {
-                                                            Ok(lp) => {
-                                                                let _ = evt_tx_bg.send(AppEvent::MediaFileReady {
-                                                                    message_id,
-                                                                    local_path: lp.to_string_lossy().to_string(),
-                                                                });
-                                                                ctx_bg.request_repaint();
-                                                            }
-                                                            Err(err) => {
-                                                                let _ = evt_tx_bg.send(AppEvent::Error(format!(
-                                                                    "Media ditolak oleh kebijakan keamanan: {err}"
-                                                                )));
-                                                                ctx_bg.request_repaint();
-                                                            }
-                                                        }
-                                                    } else if let Some(img) = decode_color_image(&dl.bytes) {
-                                                        let _ = evt_tx_bg.send(AppEvent::MediaImageLoaded {
-                                                            message_id,
-                                                            image: img,
-                                                            local_path: safe_path
-                                                                .ok()
-                                                                .map(|p| p.to_string_lossy().to_string()),
-                                                        });
+                                    match client.download_media(&sess, &message_id, thumb_only).await {
+                                        Ok(dl) => {
+                                            if dl.bytes.is_empty() {
+                                                send_fail(
+                                                    "Server mengembalikan media kosong.".into(),
+                                                );
+                                                return;
+                                            }
+                                            // Server lama/remote yang mengabaikan
+                                            // ?thumb=1 mengirim berkas video penuh;
+                                            // itu bukan thumbnail dan tidak bisa
+                                            // didekode sebagai gambar.
+                                            if !open_after
+                                                && dl
+                                                    .content_type
+                                                    .to_ascii_lowercase()
+                                                    .starts_with("video/")
+                                            {
+                                                send_fail(
+                                                    "Thumbnail tidak tersedia dari server; gunakan Unduh penuh untuk melihat media ini."
+                                                        .into(),
+                                                );
+                                                return;
+                                            }
+                                            let safe_path = resolve_safe_media_path_kind(
+                                                &media_root,
+                                                is_embedded,
+                                                &message_id,
+                                                &dl,
+                                                thumb_only && !open_after,
+                                            );
+                                            if open_after {
+                                                match safe_path {
+                                                    Ok(lp) => {
+                                                        let _ = evt_tx_bg.send(
+                                                            AppEvent::MediaFileReady {
+                                                                message_id,
+                                                                local_path: lp
+                                                                    .to_string_lossy()
+                                                                    .to_string(),
+                                                            },
+                                                        );
                                                         ctx_bg.request_repaint();
                                                     }
+                                                    Err(err) => {
+                                                        send_fail(format!(
+                                                            "Media ditolak oleh kebijakan keamanan: {err}"
+                                                        ));
+                                                    }
                                                 }
-                                                Err(e) => {
-                                                    if open_after {
-                                                        let _ = evt_tx_bg.send(AppEvent::Error(format!("Gagal mengunduh media: {e}")));
+                                            } else {
+                                                match decode_color_image_result(&dl.bytes) {
+                                                    Ok(img) => {
+                                                        let _ = evt_tx_bg.send(
+                                                            AppEvent::MediaImageLoaded {
+                                                                message_id,
+                                                                image: img,
+                                                                local_path: safe_path
+                                                                    .ok()
+                                                                    .map(|p| {
+                                                                        p.to_string_lossy()
+                                                                            .to_string()
+                                                                    }),
+                                                                thumb_only,
+                                                            },
+                                                        );
                                                         ctx_bg.request_repaint();
+                                                    }
+                                                    Err(err) => {
+                                                        send_fail(err);
                                                     }
                                                 }
                                             }
-                                        });
+                                        }
+                                        Err(e) => {
+                                            send_fail(media_download_error(
+                                                open_after, thumb_only, &e.to_string(),
+                                            ));
+                                        }
                                     }
-                                }
+                                });
                             }
                             AppCommand::FetchAvatar {
                                 account_id,
@@ -2801,12 +2886,22 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
 }
 
 fn decode_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = (dyn_img.width(), dyn_img.height());
-    // Enforce FR-011 16-megapixel decompression bomb cap
+    decode_color_image_result(bytes).ok()
+}
+
+fn decode_color_image_result(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    // Dimensi dicek sebelum decode penuh (batas bom dekompresi 16 MP).
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Pratinjau tidak dapat dibaca: {e}"))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| "Thumbnail tidak tersedia atau format pratinjau tidak didukung.".to_string())?;
     if (w as u64) * (h as u64) > 16_000_000 {
-        return None;
+        return Err("Pratinjau melebihi batas 16 megapiksel.".to_string());
     }
+    let dyn_img = image::load_from_memory(bytes)
+        .map_err(|_| "Thumbnail tidak tersedia atau format pratinjau tidak didukung.".to_string())?;
     let resized = if w > 384 || h > 384 {
         dyn_img.thumbnail(384, 384)
     } else {
@@ -2814,10 +2909,32 @@ fn decode_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     };
     let rgba = resized.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
         size,
         rgba.as_raw(),
     ))
+}
+
+/// Pesan kegagalan unduh yang bisa ditindaklanjuti. Media lama di server
+/// WhatsApp bisa kedaluwarsa; thumbnail yang sudah tampil tidak hilang.
+fn media_download_error(open_after: bool, thumb_only: bool, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let expired = lower.contains("404")
+        || lower.contains("403")
+        || lower.contains("410")
+        || lower.contains("expired")
+        || lower.contains("kedaluwarsa")
+        || lower.contains("not found")
+        || lower.contains("tidak ditemukan");
+    if expired && open_after {
+        "Media penuh tidak dapat diunduh; media lama mungkin sudah kedaluwarsa di server WhatsApp. Minta pengirim mengirim ulang. Thumbnail tetap ditampilkan.".to_string()
+    } else if expired && thumb_only {
+        "Thumbnail tidak tersedia untuk media ini. Ketuk Coba lagi atau Unduh penuh.".to_string()
+    } else if open_after {
+        format!("Gagal mengunduh media penuh: {raw}")
+    } else {
+        format!("Gagal memuat pratinjau: {raw}")
+    }
 }
 
 fn normalize_chat_id(raw: &str) -> String {
@@ -3125,6 +3242,14 @@ fn validated_extension_for_mime(content_type: &str) -> Result<&'static str, Stri
         "video/mp4" => Ok("mp4"),
         "video/webm" => Ok("webm"),
         "video/quicktime" => Ok("mov"),
+        "video/x-matroska" => Ok("mkv"),
+        "video/x-msvideo" => Ok("avi"),
+        "video/3gpp" | "video/3gpp2" => Ok("3gp"),
+        "video/x-m4v" => Ok("m4v"),
+        "image/bmp" | "image/x-ms-bmp" => Ok("bmp"),
+        "image/heic" => Ok("heic"),
+        "image/heif" => Ok("heif"),
+        "image/tiff" => Ok("tiff"),
         "audio/ogg" => Ok("ogg"),
         "audio/mpeg" => Ok("mp3"),
         "audio/wav" | "audio/x-wav" => Ok("wav"),
@@ -3164,6 +3289,30 @@ fn sanitize_media_id(raw: &str) -> String {
     }
 }
 
+/// Tulis cache secara atomik; berkas lama dengan ukuran sama dipakai
+/// ulang (unduh ulang pesan yang sama tidak menulis ulang 25 MB),
+/// berkas terpotong dari crash sebelumnya diganti.
+fn write_cache_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = std::fs::metadata(target) {
+        if meta.is_file() && meta.len() == bytes.len() as u64 {
+            return Ok(());
+        }
+    }
+    let tmp = target.with_extension(format!(
+        "{}.tmp{}",
+        target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("bin"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Gagal menulis media terkelola: {e}"))?;
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Gagal menyimpan media terkelola: {e}")
+    })
+}
+
 /// Resolves a safe local file path for downloaded media (S-01):
 /// - Remote / non-embedded instances NEVER trust `X-Media-Local-Path`; they always validate
 ///   Content-Type & size, generate an internal filename, write HTTP bytes into the managed
@@ -3176,12 +3325,24 @@ pub(crate) fn resolve_safe_media_path(
     message_id: &str,
     dl: &DownloadedMedia,
 ) -> Result<PathBuf, String> {
+    resolve_safe_media_path_kind(managed_media_dir, is_embedded, message_id, dl, false)
+}
+
+/// Varian yang memisahkan cache thumbnail dari berkas penuh: thumbnail
+/// foto tidak boleh menimpa/menyamar sebagai foto resolusi penuh.
+pub(crate) fn resolve_safe_media_path_kind(
+    managed_media_dir: &Path,
+    is_embedded: bool,
+    message_id: &str,
+    dl: &DownloadedMedia,
+    thumb_only: bool,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(managed_media_dir)
         .map_err(|e| format!("Gagal membuat direktori media: {e}"))?;
     let canon_root = std::fs::canonicalize(managed_media_dir)
         .map_err(|e| format!("Gagal memverifikasi direktori media: {e}"))?;
 
-    if is_embedded {
+    if is_embedded && !thumb_only {
         if let Some(ref raw_lp) = dl.local_path {
             let candidate = Path::new(raw_lp);
             if candidate.is_file() {
@@ -3202,16 +3363,19 @@ pub(crate) fn resolve_safe_media_path(
     }
 
     let ext = validated_extension_for_mime(&dl.content_type)?;
-    let cache_dir = canon_root.join("downloads");
+    let cache_dir = canon_root.join(if thumb_only { "thumbs" } else { "downloads" });
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("Gagal membuat subfolder cache media: {e}"))?;
     let canon_cache = std::fs::canonicalize(&cache_dir)
         .map_err(|e| format!("Gagal memverifikasi subfolder cache media: {e}"))?;
 
-    let safe_name = format!("{}.{}", sanitize_media_id(message_id), ext);
+    let safe_name = if thumb_only {
+        format!("{}.thumb.{}", sanitize_media_id(message_id), ext)
+    } else {
+        format!("{}.{}", sanitize_media_id(message_id), ext)
+    };
     let target = canon_cache.join(safe_name);
-    std::fs::write(&target, &dl.bytes)
-        .map_err(|e| format!("Gagal menulis media terkelola: {e}"))?;
+    write_cache_file(&target, &dl.bytes)?;
 
     let canon_target = std::fs::canonicalize(&target)
         .map_err(|e| format!("Gagal memverifikasi path kanonik media: {e}"))?;
@@ -3304,6 +3468,48 @@ mod tests {
             classify_media("bin", None),
             ("document", "application/octet-stream")
         );
+    }
+
+    #[test]
+    fn thumb_cache_is_separate_from_full_media() {
+        let temp_dir = std::env::temp_dir().join(format!("wahadesk_s6_{}", Uuid::new_v4()));
+        let managed = temp_dir.join("media");
+        let dl = DownloadedMedia {
+            bytes: b"JPEG_THUMB".to_vec(),
+            content_type: "image/jpeg".into(),
+            local_path: None,
+            filename: None,
+        };
+        let thumb =
+            resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, true).unwrap();
+        assert!(thumb.to_string_lossy().contains("thumbs"));
+        assert!(thumb.to_string_lossy().contains(".thumb.jpg"));
+        let full =
+            resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, false).unwrap();
+        assert!(full.to_string_lossy().contains("downloads"));
+        assert_ne!(thumb, full);
+        // Tulis ulang ukuran sama = cache hit, isi tetap.
+        let again =
+            resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, false).unwrap();
+        assert_eq!(std::fs::read(&again).unwrap(), b"JPEG_THUMB");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn media_download_error_explains_expired_full_media() {
+        let err = media_download_error(true, false, "Galat HTTP 404: not found");
+        assert!(err.contains("kedaluwarsa"));
+        assert!(err.contains("Thumbnail tetap"));
+        let thumb_err = media_download_error(false, true, "Galat HTTP 404: x");
+        assert!(thumb_err.contains("Thumbnail tidak tersedia"));
+        assert!(media_download_error(false, true, "timeout").contains("pratinjau"));
+    }
+
+    #[test]
+    fn validated_extensions_cover_whatsapp_video_containers() {
+        assert_eq!(validated_extension_for_mime("video/3gpp").unwrap(), "3gp");
+        assert_eq!(validated_extension_for_mime("video/x-matroska").unwrap(), "mkv");
+        assert_eq!(validated_extension_for_mime("image/heic").unwrap(), "heic");
     }
 
     #[test]
