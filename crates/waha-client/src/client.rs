@@ -1,5 +1,5 @@
 use crate::dto::{
-    ChatOverviewDto, MessageDto, QrResponseDto, SendMediaRequest, SendTextRequest,
+    ChatOverviewDto, MessageDto, QrResponseDto, ReplyQuote, SendMediaRequest, SendTextRequest,
     SendTextResponse, SessionSummaryDto, StatusDto, StickerDto,
 };
 use base64::Engine as _;
@@ -578,7 +578,7 @@ impl WahaClient {
         chat_id: &str,
         text: &str,
     ) -> Result<SendOutcome, WahaClientError> {
-        self.send_text_with_reply(session, chat_id, text, None, None, None)
+        self.send_text_with_reply(session, chat_id, text, None)
             .await
     }
 
@@ -587,9 +587,7 @@ impl WahaClient {
         session: &str,
         chat_id: &str,
         text: &str,
-        reply_to_id: Option<&str>,
-        reply_to_sender: Option<&str>,
-        reply_to_body: Option<&str>,
+        reply: Option<ReplyQuote<'_>>,
     ) -> Result<SendOutcome, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
@@ -602,9 +600,15 @@ impl WahaClient {
             session,
             chat_id,
             text,
-            reply_to_id,
-            reply_to_sender,
-            reply_to_body,
+            reply_to_id: reply.map(|r| r.message_id),
+            reply_to_sender: reply.and_then(|r| r.participant_jid),
+            reply_to_sender_name: reply.map(|r| r.display_name),
+            reply_to_body: reply.map(|r| r.quoted_body),
+            reply_to_type: reply.map(|r| r.quoted_type),
+            reply_to_caption: reply.and_then(|r| r.quoted_caption),
+            reply_to_file_name: reply.and_then(|r| r.file_name),
+            reply_to_mime_type: reply.and_then(|r| r.mime_type),
+            reply_to_duration_s: reply.and_then(|r| r.duration_s),
         };
         let resp = match self
             .http

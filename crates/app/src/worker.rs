@@ -15,8 +15,9 @@ use wahadesk_core::{
 };
 use wahadesk_storage::{ChatListFilter, Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
-    spawn_ws_listener, DownloadedMedia, KeyringStore, MessageDto, SendOutcome, StatusDto,
-    WahaClient, WsAuthMode, WsClientEvent, WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
+    spawn_ws_listener, DownloadedMedia, KeyringStore, MessageDto, ReplyQuote, SendOutcome,
+    StatusDto, WahaClient, WsAuthMode, WsClientEvent, WsConfig, WsEnvelopeDto,
+    MAX_MEDIA_BODY_BYTES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,192 @@ pub enum WsConnectionState {
     Disconnected,
     Connected,
     Reconnecting { attempt: u32, backoff_secs: u64 },
+}
+
+/// Server JID pengguna yang sah sebagai `Participant` kutipan / sasaran DM.
+/// Nama tampilan TIDAK pernah masuk daftar ini: participant harus JID.
+pub(crate) const USER_JID_SERVERS: &[&str] = &[
+    "s.whatsapp.net",
+    "c.us",
+    "lid",
+    "hosted",
+    "hosted.lid",
+    "bot",
+    "msgr",
+    "interop",
+];
+
+/// Kanonisasi JID pengguna: buang suffix device (`:12`), petakan `@c.us`
+/// lama ke `@s.whatsapp.net`, pertahankan `@lid` apa adanya (identitas LID
+/// adalah alamat yang benar untuk addressing LID; resolusi PN wilayah S3).
+/// Mengembalikan `None` untuk nama tampilan / JID grup / string tak valid.
+pub(crate) fn canonical_user_jid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (user, server) = trimmed.rsplit_once('@')?;
+    let server = server.trim().to_ascii_lowercase();
+    if !USER_JID_SERVERS.contains(&server.as_str()) {
+        return None;
+    }
+    let user = user.trim().split(':').next().unwrap_or("").trim();
+    if user.is_empty()
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let server = if server == "c.us" {
+        "s.whatsapp.net"
+    } else {
+        server.as_str()
+    };
+    Some(format!("{user}@{server}"))
+}
+
+pub(crate) fn is_user_jid(raw: &str) -> bool {
+    canonical_user_jid(raw).is_some()
+}
+
+/// Sasaran balas terstruktur (issue 4). Memisahkan identitas protokol
+/// (`participant_jid`, boleh `None` bila engine harus menyelesaikannya dari
+/// cache/identitas sendiri) dari nama tampilan untuk reply bar & echo lokal.
+/// `quoted_body` adalah pratinjau tampilan; `quoted_caption` caption asli
+/// media (tanpa placeholder `[Foto]` dsb) untuk membangun QuotedMessage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplyTarget {
+    pub(crate) message_id: String,
+    pub(crate) participant_jid: Option<String>,
+    pub(crate) display_name: String,
+    pub(crate) quoted_type: String,
+    pub(crate) quoted_body: String,
+    pub(crate) quoted_caption: Option<String>,
+    pub(crate) file_name: Option<String>,
+    pub(crate) mime_type: Option<String>,
+    pub(crate) duration_s: Option<i64>,
+}
+
+fn strip_media_placeholder<'a>(body: &'a str, labels: &[&str]) -> Option<&'a str> {
+    let body = body.trim();
+    for label in labels {
+        if body == *label {
+            return None;
+        }
+        if let Some(rest) = body.strip_prefix(label) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+            return None;
+        }
+    }
+    if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+impl ReplyTarget {
+    /// Bangun dari pesan asli. `None` bila pesan ditarik / id lokal sementara
+    /// (stanza belum nyata) sehingga menu "Balas" tidak menawarkan aksi mati.
+    pub(crate) fn from_message(
+        msg: &Message,
+        chat_id: &str,
+        own_jid: Option<&str>,
+        display_name: &str,
+    ) -> Option<Self> {
+        if msg.is_revoked
+            || msg.message_id.trim().is_empty()
+            || msg.message_id.starts_with("local-")
+        {
+            return None;
+        }
+        let outbound = msg.direction == MessageDirection::Outbound;
+        let participant_jid = if outbound {
+            own_jid.and_then(canonical_user_jid)
+        } else if let Some(jid) = msg.sender_jid.as_deref().and_then(canonical_user_jid) {
+            Some(jid)
+        } else {
+            // DM: pengirim adalah lawan bicara itu sendiri. Grup tanpa
+            // sender_jid: biarkan None, engine menyelesaikan dari cache
+            // berdasarkan stanza id (jangan pernah memakai nama tampilan).
+            canonical_user_jid(chat_id)
+        };
+        let display_name = if outbound {
+            "Anda".to_string()
+        } else {
+            let d = display_name.trim();
+            if d.is_empty() || d.contains('@') {
+                msg.sender_phone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or("Kontak")
+                    .to_string()
+            } else {
+                d.to_string()
+            }
+        };
+        let (quoted_body, quoted_caption) = match msg.msg_type.as_str() {
+            "image" => {
+                let cap = strip_media_placeholder(&msg.body, &["[Foto]", "[Gambar]"])
+                    .map(str::to_string);
+                let body = match &cap {
+                    Some(c) => format!("[Foto] {c}"),
+                    None => "[Foto]".to_string(),
+                };
+                (body, cap)
+            }
+            "video" | "gif" => {
+                let label = if msg.msg_type == "gif" { "[GIF]" } else { "[Video]" };
+                let cap =
+                    strip_media_placeholder(&msg.body, &["[Video]", "[GIF]"]).map(str::to_string);
+                let body = match &cap {
+                    Some(c) => format!("{label} {c}"),
+                    None => label.to_string(),
+                };
+                (body, cap)
+            }
+            "sticker" => ("[Stiker]".to_string(), None),
+            "document" => {
+                let fname = msg
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| msg.body.trim());
+                (format!("[Dokumen] {fname}"), None)
+            }
+            "audio" | "voice" => {
+                let body = if msg.body.trim().starts_with('[') {
+                    msg.body.trim().to_string()
+                } else {
+                    "[Voice Note]".to_string()
+                };
+                (body, None)
+            }
+            "location" => {
+                let cap = strip_media_placeholder(&msg.body, &["[Lokasi]"]).map(str::to_string);
+                let body = match &cap {
+                    Some(c) => format!("[Lokasi] {c}"),
+                    None => "[Lokasi]".to_string(),
+                };
+                (body, cap)
+            }
+            _ => (msg.body.clone(), None),
+        };
+        Some(Self {
+            message_id: msg.message_id.clone(),
+            participant_jid,
+            display_name,
+            quoted_type: msg.msg_type.clone(),
+            quoted_body,
+            quoted_caption,
+            file_name: msg.file_name.clone().filter(|f| !f.trim().is_empty()),
+            mime_type: msg.mime_type.clone().filter(|m| !m.trim().is_empty()),
+            duration_s: msg.duration_s,
+        })
+    }
 }
 
 #[allow(dead_code)]
@@ -73,12 +260,15 @@ pub enum AppCommand {
     StartNewChat {
         account_id: String,
         phone_or_jid: String,
+        /// Nama tampilan kontak/anggota bila diketahui (bukan alamat);
+        /// dipakai hanya sebagai nama chat baru, tidak menimpa nama lama.
+        display_name: Option<String>,
     },
     SendMessage {
         account_id: String,
         chat_id: String,
         text: String,
-        reply_to: Option<(String, String, String)>,
+        reply_to: Option<ReplyTarget>,
     },
     ReactMessage {
         account_id: String,
@@ -1343,35 +1533,53 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                             AppCommand::StartNewChat {
                                 account_id,
                                 phone_or_jid,
+                                display_name,
                             } => {
                                 let normalized = normalize_chat_id(&phone_or_jid);
                                 if normalized.is_empty() {
                                     emit(AppEvent::Error("Nomor WhatsApp tidak valid".into()));
                                     continue;
                                 }
-                                // Hanya buat baris bila belum ada: upsert
-                                // default akan menghapus bendera tersinkron
-                                // (arsip/pin/mute) chat yang sudah dikenal.
-                                let exists = storage
+                                // Chat yang sudah ada dipertahankan apa adanya
+                                // (nama/unread/bendera tersinkron tidak direset
+                                // hanya karena dibuka dari anggota grup/kontak);
+                                // chat baru memakai nama tampilan bila ada,
+                                // bukan JID. Upsert hanya bila baris baru atau
+                                // nama benar-benar membaik, agar bendera
+                                // arsip/pin/mute tidak tertimpa default.
+                                let existing = storage
                                     .get_chat(&account_id, &normalized)
                                     .await
                                     .ok()
-                                    .flatten()
-                                    .is_some();
-                                if !exists {
-                                    let chat = Chat {
-                                        account_id: account_id.clone(),
-                                        chat_id: normalized.clone(),
-                                        name: phone_or_jid.trim().to_string(),
-                                        unread_count: 0,
-                                        last_message_ts: Some(Utc::now().timestamp()),
-                                        last_message_preview: None,
-                                        picture_ref: None,
-                                        is_archived: false,
-                                        is_pinned: false,
-                                        is_channel: normalized.ends_with("@newsletter"),
-                                        ..Default::default()
-                                    };
+                                    .flatten();
+                                let is_new = existing.is_none();
+                                let mut chat = existing.unwrap_or_else(|| Chat {
+                                    account_id: account_id.clone(),
+                                    chat_id: normalized.clone(),
+                                    name: normalized.clone(),
+                                    unread_count: 0,
+                                    last_message_ts: Some(Utc::now().timestamp()),
+                                    last_message_preview: None,
+                                    picture_ref: None,
+                                    is_archived: false,
+                                    is_pinned: false,
+                                    is_channel: normalized.ends_with("@newsletter"),
+                                    ..Default::default()
+                                });
+                                let mut name_improved = false;
+                                if let Some(name) = display_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|n| {
+                                        !n.is_empty() && !n.contains('@') && *n != normalized
+                                    })
+                                {
+                                    if chat.name == normalized || chat.name.trim().is_empty() {
+                                        chat.name = name.to_string();
+                                        name_improved = true;
+                                    }
+                                }
+                                if is_new || name_improved {
                                     let _ = storage.upsert_chat(&chat).await;
                                 }
                                 if let Ok(updated) = storage.list_chats(&account_id, 200, 0).await {
@@ -1489,11 +1697,26 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     }
                                 };
 
-                                let (rid, rsender, rbody) = match &reply_to {
-                                    Some((id, snd, b)) => (Some(id.as_str()), Some(snd.as_str()), Some(b.as_str())),
-                                    None => (None, None, None),
-                                };
-                                match client.send_text_with_reply(&acc.session_name, &chat_id, &text, rid, rsender, rbody).await {
+                                let reply_quote = reply_to.as_ref().map(|r| ReplyQuote {
+                                    message_id: &r.message_id,
+                                    participant_jid: r.participant_jid.as_deref(),
+                                    display_name: &r.display_name,
+                                    quoted_type: &r.quoted_type,
+                                    quoted_body: &r.quoted_body,
+                                    quoted_caption: r.quoted_caption.as_deref(),
+                                    file_name: r.file_name.as_deref(),
+                                    mime_type: r.mime_type.as_deref(),
+                                    duration_s: r.duration_s,
+                                });
+                                match client
+                                    .send_text_with_reply(
+                                        &acc.session_name,
+                                        &chat_id,
+                                        &text,
+                                        reply_quote,
+                                    )
+                                    .await
+                                {
                                     Ok(SendOutcome::Sent { message_id }) => {
                                         let msg = Message {
                                             account_id: acc.id.clone(),
@@ -1512,9 +1735,18 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             sender_jid: None,
                                             sender_name: None,
                                             sender_phone: None,
-                                            quoted_id: None,
-                                            quoted_sender: None,
-                                            quoted_body: None,
+                                            // Echo lokal wajib membawa kutipan yang
+                                            // sama dengan yang dikirim, agar bubble
+                                            // sendiri tetap berkutip setelah reload.
+                                            quoted_id: reply_to
+                                                .as_ref()
+                                                .map(|r| r.message_id.clone()),
+                                            quoted_sender: reply_to
+                                                .as_ref()
+                                                .map(|r| r.display_name.clone()),
+                                            quoted_body: reply_to
+                                                .as_ref()
+                                                .map(|r| r.quoted_body.clone()),
                                             reaction: None,
                                             ..Default::default()
                                         };
@@ -3126,10 +3358,26 @@ fn decode_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     ))
 }
 
-fn normalize_chat_id(raw: &str) -> String {
+pub(crate) fn normalize_chat_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.contains('@') {
-        return trimmed.to_string();
+        if let Some(jid) = canonical_user_jid(trimmed) {
+            return jid;
+        }
+        // Grup/saluran/broadcast: pertahankan, buang suffix device.
+        if let Some((user, server)) = trimmed.rsplit_once('@') {
+            let server = server.trim().to_ascii_lowercase();
+            let user = user.trim().split(':').next().unwrap_or("").trim();
+            if matches!(server.as_str(), "g.us" | "newsletter" | "broadcast")
+                && !user.is_empty()
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return format!("{user}@{server}");
+            }
+        }
+        return String::new();
     }
     let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
@@ -3710,5 +3958,162 @@ mod tests {
         let dbg = format!("{cmd:?}");
         assert!(!dbg.contains("top-secret-key-999"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    fn reply_msg(msg_type: &str, body: &str) -> Message {
+        Message {
+            message_id: "STANZA1".into(),
+            chat_id: "120363000000000000@g.us".into(),
+            direction: MessageDirection::Inbound,
+            msg_type: msg_type.into(),
+            body: body.into(),
+            sender_jid: Some("6281234567890:4@s.whatsapp.net".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reply_target_participant_is_jid_never_display_name() {
+        // Grup: participant = sender JID kanonis (device dibuang).
+        let rt = ReplyTarget::from_message(
+            &reply_msg("text", "halo"),
+            "120363000000000000@g.us",
+            Some("628999@s.whatsapp.net"),
+            "Nama Tampilan",
+        )
+        .unwrap();
+        assert_eq!(
+            rt.participant_jid.as_deref(),
+            Some("6281234567890@s.whatsapp.net")
+        );
+        assert_eq!(rt.display_name, "Nama Tampilan");
+
+        // Grup LID: participant tetap JID LID (addressing yang benar).
+        let mut lid = reply_msg("text", "halo");
+        lid.sender_jid = Some("123456789012345@lid".into());
+        let rt = ReplyTarget::from_message(&lid, "120363000000000000@g.us", None, "X").unwrap();
+        assert_eq!(rt.participant_jid.as_deref(), Some("123456789012345@lid"));
+
+        // Grup tanpa sender_jid: None (engine selesaikan dari cache),
+        // BUKAN nama tampilan.
+        let mut unknown = reply_msg("text", "halo");
+        unknown.sender_jid = None;
+        let rt =
+            ReplyTarget::from_message(&unknown, "120363000000000000@g.us", None, "Nama").unwrap();
+        assert_eq!(rt.participant_jid, None);
+
+        // DM tanpa sender_jid: lawan bicara adalah participant.
+        let rt = ReplyTarget::from_message(&unknown, "6281234567890@s.whatsapp.net", None, "Nama")
+            .unwrap();
+        assert_eq!(
+            rt.participant_jid.as_deref(),
+            Some("6281234567890@s.whatsapp.net")
+        );
+
+        // Pesan sendiri: participant = JID sendiri, tampilan "Anda".
+        let mut own = reply_msg("text", "punyaku");
+        own.direction = MessageDirection::Outbound;
+        own.sender_jid = None;
+        let rt = ReplyTarget::from_message(
+            &own,
+            "120363000000000000@g.us",
+            Some("628999@s.whatsapp.net"),
+            "Judul Grup",
+        )
+        .unwrap();
+        assert_eq!(rt.participant_jid.as_deref(), Some("628999@s.whatsapp.net"));
+        assert_eq!(rt.display_name, "Anda");
+
+        // Ditarik / id lokal sementara: tidak bisa dibalas.
+        let mut revoked = reply_msg("text", "x");
+        revoked.is_revoked = true;
+        assert!(ReplyTarget::from_message(&revoked, "6281@s.whatsapp.net", None, "N").is_none());
+        let mut local = reply_msg("text", "x");
+        local.message_id = "local-abc".into();
+        assert!(ReplyTarget::from_message(&local, "6281@s.whatsapp.net", None, "N").is_none());
+    }
+
+    #[test]
+    fn reply_target_quote_body_and_caption_per_type() {
+        let rt = ReplyTarget::from_message(
+            &reply_msg("image", "[Foto]"),
+            "120363000000000000@g.us",
+            None,
+            "N",
+        )
+        .unwrap();
+        assert_eq!(rt.quoted_body, "[Foto]");
+        assert_eq!(rt.quoted_caption, None);
+
+        let rt = ReplyTarget::from_message(
+            &reply_msg("image", "liburan kemarin"),
+            "120363000000000000@g.us",
+            None,
+            "N",
+        )
+        .unwrap();
+        assert_eq!(rt.quoted_body, "[Foto] liburan kemarin");
+        assert_eq!(rt.quoted_caption.as_deref(), Some("liburan kemarin"));
+
+        let rt = ReplyTarget::from_message(
+            &reply_msg("video", "[Video] klip"),
+            "120363000000000000@g.us",
+            None,
+            "N",
+        )
+        .unwrap();
+        assert_eq!(rt.quoted_caption.as_deref(), Some("klip"));
+
+        let rt = ReplyTarget::from_message(
+            &reply_msg("sticker", "[Stiker]"),
+            "120363000000000000@g.us",
+            None,
+            "N",
+        )
+        .unwrap();
+        assert_eq!(rt.quoted_body, "[Stiker]");
+        assert_eq!(rt.quoted_type, "sticker");
+
+        let mut doc = reply_msg("document", "laporan.pdf");
+        doc.file_name = Some("laporan.pdf".into());
+        doc.mime_type = Some("application/pdf".into());
+        let rt = ReplyTarget::from_message(&doc, "120363000000000000@g.us", None, "N").unwrap();
+        assert_eq!(rt.quoted_body, "[Dokumen] laporan.pdf");
+        assert_eq!(rt.file_name.as_deref(), Some("laporan.pdf"));
+
+        let rt = ReplyTarget::from_message(
+            &reply_msg("location", "[Lokasi] Kantor"),
+            "120363000000000000@g.us",
+            None,
+            "N",
+        )
+        .unwrap();
+        assert_eq!(rt.quoted_caption.as_deref(), Some("Kantor"));
+    }
+
+    #[test]
+    fn normalize_chat_id_preserves_lid_and_rejects_names() {
+        assert_eq!(
+            normalize_chat_id("123456789012345@lid"),
+            "123456789012345@lid"
+        );
+        assert_eq!(
+            normalize_chat_id("6281234567890@c.us"),
+            "6281234567890@s.whatsapp.net"
+        );
+        assert_eq!(
+            normalize_chat_id("6281234567890:7@s.whatsapp.net"),
+            "6281234567890@s.whatsapp.net"
+        );
+        assert_eq!(
+            normalize_chat_id("120363000000000000@g.us"),
+            "120363000000000000@g.us"
+        );
+        assert_eq!(normalize_chat_id("+62 812-3456-7890"), "6281234567890@s.whatsapp.net");
+        assert_eq!(normalize_chat_id("Nama Tampilan"), "");
+        assert_eq!(normalize_chat_id("nama@contoh.com"), "");
+        assert!(is_user_jid("123@lid"));
+        assert!(!is_user_jid("120363000000000000@g.us"));
+        assert!(!is_user_jid("Nama Tampilan"));
     }
 }

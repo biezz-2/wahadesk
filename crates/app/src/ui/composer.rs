@@ -73,7 +73,8 @@ fn attach_row(ui: &mut egui::Ui, icon: Icon, label: &str, alpha: f32) -> bool {
 pub fn render_composer_bar(
     ui: &mut egui::Ui,
     composer_text: &mut String,
-    reply_target: Option<&(String, String, String)>,
+    reply_target: Option<&crate::worker::ReplyTarget>,
+    focus_request: &mut bool,
     sending_in_flight: bool,
     ambiguous_send_warning: bool,
     is_read_only: bool,
@@ -188,7 +189,7 @@ pub fn render_composer_bar(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            if let Some((_, rsender, rbody)) = reply_target {
+            if let Some(reply) = reply_target {
                 let reply_t = anim_bool(
                     &ctx,
                     egui::Id::new("composer_reply_banner"),
@@ -204,7 +205,11 @@ pub fn render_composer_bar(
                         ui.set_opacity(reply_t);
                         ui.horizontal(|ui| {
                             ui.label(rich_medium(
-                                format!("Membalas {rsender}: {}", truncate_preview(rbody, 60)),
+                                format!(
+                                    "Membalas {}: {}",
+                                    reply.display_name,
+                                    truncate_preview(&reply.quoted_body, 60)
+                                ),
                                 12.5,
                                 ACCENT_GREEN,
                             ));
@@ -420,6 +425,10 @@ pub fn render_composer_bar(
                                 .hint_text(rich_regular("Ketik pesan", 15.0, TEXT_SECONDARY))
                                 .font(font_regular(15.0)),
                         );
+                        if *focus_request {
+                            edit.request_focus();
+                            *focus_request = false;
+                        }
                         input_focused = edit.has_focus();
                         if edit.has_focus() && enter_without_shift && !composer_text.trim().is_empty()
                         {

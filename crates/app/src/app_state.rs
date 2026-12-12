@@ -11,7 +11,10 @@ use crate::ui::{
     NavTab, RightDrawerMode, SettingsSection, StatusItem,
 };
 use crate::voice::VoiceRecorder;
-use crate::worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
+use crate::worker::{
+    canonical_user_jid, normalize_chat_id, spawn_worker, AppCommand, AppEvent, ReplyTarget,
+    WorkerHandle, WsConnectionState,
+};
 use wahadesk_core::{
     Account, Chat, ChatLabel, CommunitySummary, ConnectionKind, ConnectionTestResult,
     EngineCapabilities, EngineHealth, FeatureFlags, GroupMetadata, MediaHubItem, Message,
@@ -27,7 +30,7 @@ pub(crate) enum AppRuntime {
 
 pub(crate) struct PendingSend {
     pub(crate) text: String,
-    pub(crate) reply_target: Option<(String, String, String)>,
+    pub(crate) reply_target: Option<ReplyTarget>,
 }
 
 pub(crate) const CHAT_THEME_NAMES: &[&str] = &["Dark FigCraft", "Midnight Slate", "Deep Forest"];
@@ -67,7 +70,9 @@ pub(crate) struct WahaDeskApp {
     pub(crate) selected_chat_id: Option<String>,
     pub(crate) messages: Vec<Message>,
     pub(crate) scroll_to_bottom_frames: u8,
-    pub(crate) reply_target: Option<(String, String, String)>,
+    pub(crate) reply_target: Option<ReplyTarget>,
+    /// Minta fokus composer pada frame berikutnya (aksi "Kirim pesan").
+    pub(crate) focus_composer: bool,
 
     // Media textures & synced stickers in memory
     pub(crate) media_textures: HashMap<String, egui::TextureHandle>,
@@ -209,7 +214,7 @@ pub(crate) struct WahaDeskApp {
     // F11-03: App-level Argon2id PIN lock screen
     // Perbaikan kelompok 2: state per-chat yang tidak boleh bocor antar-chat.
     pub(crate) pending_sends: HashMap<String, PendingSend>,
-    pub(crate) saved_reply_targets: HashMap<String, (String, String, String)>,
+    pub(crate) saved_reply_targets: HashMap<String, ReplyTarget>,
     pub(crate) pending_open_chat_id: Option<String>,
     pub(crate) group_info_inflight: HashSet<String>,
     pub(crate) group_info_failed: HashSet<String>,
@@ -443,6 +448,7 @@ impl WahaDeskApp {
             pending_sends: HashMap::new(),
             saved_reply_targets: HashMap::new(),
             pending_open_chat_id: None,
+            focus_composer: false,
             group_info_inflight: HashSet::new(),
             group_info_failed: HashSet::new(),
             conversation_near_bottom: true,
@@ -668,6 +674,7 @@ impl WahaDeskApp {
             pending_sends: HashMap::new(),
             saved_reply_targets: HashMap::new(),
             pending_open_chat_id: None,
+            focus_composer: false,
             group_info_inflight: HashSet::new(),
             group_info_failed: HashSet::new(),
             conversation_near_bottom: true,
@@ -1016,18 +1023,7 @@ impl WahaDeskApp {
         // membajak chat aktif.
         if matches!(self.runtime, AppRuntime::Live(_)) {
             if let AppCommand::StartNewChat { phone_or_jid, .. } = &cmd {
-                let trimmed = phone_or_jid.trim();
-                let cid = if trimmed.contains('@') {
-                    trimmed.to_string()
-                } else {
-                    let digits: String =
-                        trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if digits.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{digits}@s.whatsapp.net")
-                    }
-                };
+                let cid = normalize_chat_id(phone_or_jid);
                 if !cid.is_empty() {
                     self.pending_open_chat_id = Some(cid);
                 }
@@ -1105,22 +1101,24 @@ impl WahaDeskApp {
                 AppCommand::StartNewChat {
                     account_id,
                     phone_or_jid,
+                    display_name,
                 } => {
-                    let trimmed = phone_or_jid.trim();
-                    let cid = if trimmed.contains('@') {
-                        trimmed.to_string()
-                    } else {
-                        let digits: String =
-                            trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-                        format!("{digits}@s.whatsapp.net")
-                    };
-                    if !self.chats.iter().any(|c| c.chat_id == cid) {
+                    let cid = normalize_chat_id(&phone_or_jid);
+                    if cid.is_empty() {
+                        self.banner_info = Some("Nomor WhatsApp tidak valid".into());
+                    } else if !self.chats.iter().any(|c| c.chat_id == cid) {
+                        let name = display_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty() && !n.contains('@'))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| phone_or_jid.trim().to_string());
                         self.chats.insert(
                             0,
                             Chat {
                                 account_id,
                                 chat_id: cid.clone(),
-                                name: trimmed.to_string(),
+                                name,
                                 unread_count: 0,
                                 last_message_ts: Some(Local::now().timestamp()),
                                 last_message_preview: Some("Obrolan demo baru".to_string()),
@@ -1132,8 +1130,10 @@ impl WahaDeskApp {
                             },
                         );
                     }
-                    self.selected_chat_id = Some(cid.clone());
-                    self.messages = store.messages_for(&cid);
+                    if !cid.is_empty() {
+                        self.selected_chat_id = Some(cid.clone());
+                        self.messages = store.messages_for(&cid);
+                    }
                 }
                 AppCommand::FetchQr { session_name, .. } => {
                     self.qr_session = Some(session_name);
@@ -1858,10 +1858,12 @@ impl WahaDeskApp {
                         // Event latar (backfill/kirim media chat lain) tidak
                         // boleh membajak chat aktif.
                         if is_selected || is_pending_open {
-                            if is_pending_open && !is_selected {
+                            if is_pending_open {
                                 self.pending_open_chat_id = None;
-                                let focused = ctx.input(|i| i.focused);
-                                self.open_chat(chat_id.clone(), focused);
+                                if !is_selected {
+                                    let focused = ctx.input(|i| i.focused);
+                                    self.open_chat(chat_id.clone(), focused);
+                                }
                             }
                             let grew = messages.len() > self.messages.len();
                             let added = messages.len().saturating_sub(self.messages.len());
@@ -2451,6 +2453,54 @@ impl WahaDeskApp {
         });
     }
 
+    /// Aksi "Kirim pesan" ke seseorang (anggota grup/kontak/info): buka DM
+    /// orang yang benar, buat chat bila belum ada. Alamat wajib JID pengguna
+    /// (PN/LID); nama tampilan tidak pernah dijadikan alamat.
+    pub(crate) fn open_or_start_dm(&mut self, jid: &str, display_name: &str) -> bool {
+        let Some(cid) = canonical_user_jid(jid) else {
+            self.banner_info =
+                Some("Tidak bisa membuka chat: identitas kontak belum tersedia.".into());
+            return false;
+        };
+        self.nav_tab = NavTab::Chats;
+        self.right_drawer = RightDrawerMode::None;
+        if self.chats.iter().any(|c| c.chat_id == cid) {
+            if self.selected_chat_id.as_deref() != Some(cid.as_str()) {
+                self.open_chat(cid, false);
+            }
+            self.focus_composer = true;
+            return true;
+        }
+        let Some(account_id) = self.selected_account_id.clone() else {
+            return false;
+        };
+        let name = display_name.trim();
+        let chat_name = if name.is_empty() || name.contains('@') {
+            cid.clone()
+        } else {
+            name.to_string()
+        };
+        self.chats.insert(
+            0,
+            Chat {
+                account_id: account_id.clone(),
+                chat_id: cid.clone(),
+                name: chat_name.clone(),
+                unread_count: 0,
+                last_message_ts: Some(Local::now().timestamp()),
+                ..Default::default()
+            },
+        );
+        self.open_chat(cid.clone(), false);
+        self.send_cmd(AppCommand::StartNewChat {
+            account_id,
+            phone_or_jid: cid,
+            display_name: Some(chat_name),
+        });
+        self.focus_composer = true;
+        true
+    }
+
     /// F6-07: Executes every real ChatMenuAction (tested directly in Gerbang F6 unit tests).
     /// Aksi bekerja pada `chat_options_target` (menu chevron/klik-kanan di
     /// daftar) atau chat terpilih (menu header); membuka menu tidak membuka
@@ -2484,6 +2534,19 @@ impl WahaDeskApp {
             return;
         }
         match action {
+            ChatMenuAction::SendMessage => {
+                // Klik kanan/chevron: buka chat sasaran menu (bukan chat yang
+                // kebetulan terpilih) dan fokus ke composer. Chat terkunci
+                // terbuka ke gerbang PIN, isi tetap terlindungi.
+                if let Some(cid) = target_id {
+                    self.nav_tab = NavTab::Chats;
+                    self.right_drawer = RightDrawerMode::None;
+                    if self.selected_chat_id.as_deref() != Some(cid.as_str()) {
+                        self.open_chat(cid, false);
+                    }
+                    self.focus_composer = true;
+                }
+            }
             ChatMenuAction::OpenGroupInfo => {
                 if let Some(cid) = target_id {
                     if self.selected_chat_id.as_deref() != Some(cid.as_str()) {
@@ -4020,6 +4083,14 @@ impl WahaDeskApp {
                     self.selected_community_jid = Some(cjid);
                     self.nav_tab = NavTab::Communities;
                 }
+                crate::ui::right_drawer::RightDrawerAction::OpenDirectChat { jid, name } => {
+                    self.open_or_start_dm(&jid, &name);
+                }
+                crate::ui::right_drawer::RightDrawerAction::FocusComposer => {
+                    self.right_drawer = RightDrawerMode::None;
+                    self.nav_tab = NavTab::Chats;
+                    self.focus_composer = true;
+                }
                 crate::ui::right_drawer::RightDrawerAction::JumpToMessage(mid) => {
                     let now_secs = ctx.input(|i| i.time);
                     self.scroll_to_message_id = Some(mid.clone());
@@ -5258,6 +5329,54 @@ mod tests {
         );
         assert_eq!(app.selected_chat_id.as_deref(), Some(target.as_str()));
         assert!(!app.unlocked_chats.contains(&target));
+    }
+
+
+    #[test]
+    fn send_message_menu_opens_target_chat_not_selected() {
+        use crate::ui::overlays::ChatMenuAction;
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
+        let selected_before = app.selected_chat_id.clone().unwrap();
+        let target = app
+            .chats
+            .iter()
+            .find(|c| c.chat_id != selected_before && !c.is_archived)
+            .unwrap()
+            .chat_id
+            .clone();
+        app.chat_options_target = Some(target.clone());
+        app.apply_chat_menu_action(ChatMenuAction::SendMessage);
+        assert_eq!(app.selected_chat_id.as_deref(), Some(target.as_str()));
+        assert!(app.focus_composer);
+        assert!(matches!(app.nav_tab, NavTab::Chats));
+    }
+
+    #[test]
+    fn open_or_start_dm_creates_chat_for_member_and_rejects_names() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
+        assert!(app.open_or_start_dm("123456789012345@lid", "Anggota Uji"));
+        assert_eq!(
+            app.selected_chat_id.as_deref(),
+            Some("123456789012345@lid")
+        );
+        let chat = app
+            .chats
+            .iter()
+            .find(|c| c.chat_id == "123456789012345@lid")
+            .unwrap();
+        assert_eq!(chat.name, "Anggota Uji");
+        assert!(app.focus_composer);
+        let count = app.chats.len();
+        assert!(app.open_or_start_dm("123456789012345@lid", "Anggota Uji"));
+        assert_eq!(app.chats.len(), count);
+        assert!(!app.open_or_start_dm("Anggota Uji", "Anggota Uji"));
+        assert_eq!(
+            app.selected_chat_id.as_deref(),
+            Some("123456789012345@lid")
+        );
+        assert!(!app.open_or_start_dm("120363000000000000@g.us", "Grup"));
     }
 
     #[test]

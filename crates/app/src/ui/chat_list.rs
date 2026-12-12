@@ -210,6 +210,7 @@ impl WahaDeskApp {
                                                 self.send_cmd(AppCommand::StartNewChat {
                                                     account_id: acc_id,
                                                     phone_or_jid: phone,
+                                                    display_name: None,
                                                 });
                                             }
                                         }
