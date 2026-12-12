@@ -1,6 +1,7 @@
 mod app_state;
 mod demo;
 mod embedded_engine;
+mod pin_lock;
 mod theme;
 mod ui;
 mod voice;

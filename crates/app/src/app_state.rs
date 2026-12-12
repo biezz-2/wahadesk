@@ -152,6 +152,16 @@ pub(crate) struct WahaDeskApp {
     pub(crate) labels: Vec<ChatLabel>,
     pub(crate) media_hub_scope_chat_id: Option<String>,
     pub(crate) media_hub_items: Vec<MediaHubItem>,
+
+    // F6 state: status viewer & composers, menu submenus, label creator, PIN dialog, confirm modals
+    pub(crate) status_viewer_ui: crate::ui::status_view::StatusViewerUiState,
+    pub(crate) my_last_status_time: Option<String>,
+    pub(crate) chat_menu_sub: crate::ui::overlays::ChatMenuSubmenuState,
+    pub(crate) create_label_dlg: crate::ui::overlays::CreateLabelDialogState,
+    pub(crate) pin_dialog: crate::pin_lock::PinDialogState,
+    pub(crate) confirm_clear_chat_id: Option<String>,
+    pub(crate) confirm_leave_group_id: Option<String>,
+    pub(crate) chat_theme_idx: usize,
 }
 
 impl WahaDeskApp {
@@ -267,6 +277,14 @@ impl WahaDeskApp {
             labels: Vec::new(),
             media_hub_scope_chat_id: None,
             media_hub_items: Vec::new(),
+            status_viewer_ui: crate::ui::status_view::StatusViewerUiState::default(),
+            my_last_status_time: None,
+            chat_menu_sub: crate::ui::overlays::ChatMenuSubmenuState::default(),
+            create_label_dlg: crate::ui::overlays::CreateLabelDialogState::default(),
+            pin_dialog: crate::pin_lock::PinDialogState::default(),
+            confirm_clear_chat_id: None,
+            confirm_leave_group_id: None,
+            chat_theme_idx: 0,
         }
     }
 
@@ -415,6 +433,14 @@ impl WahaDeskApp {
                 .collect(),
             media_hub_scope_chat_id: None,
             media_hub_items: Vec::new(),
+            status_viewer_ui: crate::ui::status_view::StatusViewerUiState::default(),
+            my_last_status_time: None,
+            chat_menu_sub: crate::ui::overlays::ChatMenuSubmenuState::default(),
+            create_label_dlg: crate::ui::overlays::CreateLabelDialogState::default(),
+            pin_dialog: crate::pin_lock::PinDialogState::default(),
+            confirm_clear_chat_id: None,
+            confirm_leave_group_id: None,
+            chat_theme_idx: 0,
         }
     }
 
@@ -679,6 +705,76 @@ impl WahaDeskApp {
                         }
                     }
                 }
+                AppCommand::LeaveGroup { group_jid, .. } => {
+                    self.chats.retain(|c| c.chat_id != group_jid);
+                    if self.selected_chat_id.as_deref() == Some(group_jid.as_str()) {
+                        self.selected_chat_id = None;
+                        self.messages.clear();
+                    }
+                    self.banner_info = Some("Anda telah keluar dari grup (mode demo).".into());
+                }
+                AppCommand::PostStatus { payload, .. } => {
+                    let (msg_type, caption, accent) = match payload {
+                        wahadesk_core::StatusPostPayload::Text {
+                            text,
+                            background_hex,
+                        } => (
+                            "text".to_string(),
+                            text,
+                            crate::ui::overlays::parse_hex_color(&background_hex),
+                        ),
+                        wahadesk_core::StatusPostPayload::Media { caption, .. } => (
+                            "image".to_string(),
+                            if caption.is_empty() {
+                                "[Foto] Status baru".to_string()
+                            } else {
+                                caption
+                            },
+                            egui::Color32::from_rgb(0x1D, 0x3B, 0x53),
+                        ),
+                    };
+                    let now_lbl = format!("Hari ini pukul {}", Local::now().format("%H.%M"));
+                    self.my_last_status_time = Some(now_lbl.clone());
+                    self.statuses.insert(
+                        0,
+                        StatusItem {
+                            id: format!("demo-my-st-{}", self.statuses.len() + 1),
+                            sender_jid: "628000000000@s.whatsapp.net".to_string(),
+                            name: "Status saya".to_string(),
+                            timestamp_label: now_lbl,
+                            caption,
+                            msg_type,
+                            media_path: None,
+                            accent,
+                            viewed: false,
+                        },
+                    );
+                    self.banner_info = Some("Pembaruan status dipublikasikan (mode demo).".into());
+                }
+                AppCommand::PostStatusMediaFile { caption, .. } => {
+                    let now_lbl = format!("Hari ini pukul {}", Local::now().format("%H.%M"));
+                    self.my_last_status_time = Some(now_lbl.clone());
+                    self.statuses.insert(
+                        0,
+                        StatusItem {
+                            id: format!("demo-my-st-{}", self.statuses.len() + 1),
+                            sender_jid: "628000000000@s.whatsapp.net".to_string(),
+                            name: "Status saya".to_string(),
+                            timestamp_label: now_lbl,
+                            caption: if caption.is_empty() {
+                                "[Foto] Status baru".to_string()
+                            } else {
+                                caption
+                            },
+                            msg_type: "image".to_string(),
+                            media_path: None,
+                            accent: egui::Color32::from_rgb(0x1D, 0x3B, 0x53),
+                            viewed: false,
+                        },
+                    );
+                    self.banner_info =
+                        Some("Pembaruan status media dipublikasikan (mode demo).".into());
+                }
                 AppCommand::FetchAvatar { .. }
                 | AppCommand::FetchMedia { .. }
                 | AppCommand::LoadStatuses { .. }
@@ -727,9 +823,16 @@ impl WahaDeskApp {
                     }
                     if self.selected_account_id.is_none() || auto_select_account.is_some() {
                         if let Some(acc) = auto_select_account {
-                            self.selected_account_id = Some(acc);
+                            self.selected_account_id = Some(acc.clone());
+                            self.send_cmd(AppCommand::LoadLabels { account_id: acc });
                         }
                     }
+                    self.send_cmd(AppCommand::LoadSetting {
+                        key: "local_pin_hash".into(),
+                    });
+                    self.send_cmd(AppCommand::LoadSetting {
+                        key: "keep_archived".into(),
+                    });
                 }
                 AppEvent::ConnectionTested(res) => {
                     self.last_test_result = Some(res);
@@ -1242,6 +1345,153 @@ impl WahaDeskApp {
         });
     }
 
+    /// F6-07: Executes every real ChatMenuAction (tested directly in Gerbang F6 unit tests).
+    pub(crate) fn apply_chat_menu_action(&mut self, action: crate::ui::overlays::ChatMenuAction) {
+        use crate::ui::overlays::ChatMenuAction;
+        match action {
+            ChatMenuAction::OpenGroupInfo => {
+                self.right_drawer = RightDrawerMode::GroupInfo;
+            }
+            ChatMenuAction::OpenSearch => {
+                self.right_drawer = RightDrawerMode::SearchMessages;
+            }
+            ChatMenuAction::OpenMediaHub => {
+                self.media_hub_scope_chat_id = self.selected_chat_id.clone();
+                self.media_hub_tab = MediaHubTab::Media;
+                self.media_hub_open = true;
+            }
+            ChatMenuAction::EnterSelectMessages => {
+                self.selection_mode = true;
+                self.selected_message_ids.clear();
+            }
+            ChatMenuAction::MuteFor(muted_until) => {
+                if let (Some(acc_id), Some(cid)) = (
+                    self.selected_account_id.clone(),
+                    self.selected_chat_id.clone(),
+                ) {
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
+                        c.muted_until = muted_until;
+                    }
+                    if muted_until.is_some() {
+                        self.muted_chats.insert(cid.clone());
+                        self.banner_info = Some("Notifikasi obrolan disenyapkan.".into());
+                    } else {
+                        self.muted_chats.remove(&cid);
+                        self.banner_info = Some("Notifikasi obrolan dibunyikan kembali.".into());
+                    }
+                    self.send_cmd(AppCommand::SetChatMuted {
+                        account_id: acc_id,
+                        chat_id: cid,
+                        muted_until,
+                    });
+                }
+            }
+            ChatMenuAction::ToggleLockChat => {
+                if let (Some(acc_id), Some(cid)) = (
+                    self.selected_account_id.clone(),
+                    self.selected_chat_id.clone(),
+                ) {
+                    let currently_locked = self
+                        .chats
+                        .iter()
+                        .find(|c| c.chat_id == cid)
+                        .map(|c| c.is_locked)
+                        .unwrap_or(false);
+                    if !currently_locked && self.local_pin_hash.is_none() {
+                        self.pin_dialog.pending_lock_chat_id = Some(cid);
+                        self.pin_dialog.open = true;
+                    } else {
+                        let next_locked = !currently_locked;
+                        if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
+                            c.is_locked = next_locked;
+                        }
+                        if next_locked {
+                            self.unlocked_chats.remove(&cid);
+                        }
+                        self.send_cmd(AppCommand::SetChatLocked {
+                            account_id: acc_id,
+                            chat_id: cid,
+                            locked: next_locked,
+                        });
+                        let scope_note = if self.engine_capabilities.appstate_sync {
+                            ""
+                        } else {
+                            " (hanya di komputer ini)"
+                        };
+                        self.banner_info = Some(if next_locked {
+                            format!("Obrolan dikunci{scope_note}.")
+                        } else {
+                            "Kunci obrolan dinonaktifkan.".into()
+                        });
+                    }
+                }
+            }
+            ChatMenuAction::OpenChangePin => {
+                self.pin_dialog.open = true;
+            }
+            ChatMenuAction::CycleChatTheme => {
+                const THEMES: &[&str] = &["Dark FigCraft", "Midnight Slate", "Deep Forest"];
+                self.chat_theme_idx = (self.chat_theme_idx + 1) % THEMES.len();
+                let theme_name = THEMES[self.chat_theme_idx];
+                self.send_cmd(AppCommand::SaveSetting {
+                    key: "chat_theme".into(),
+                    value: theme_name.into(),
+                });
+                self.banner_info = Some(format!("Tema obrolan diubah ke {theme_name}."));
+            }
+            ChatMenuAction::ToggleFavorite => {
+                if let (Some(acc_id), Some(cid)) = (
+                    self.selected_account_id.clone(),
+                    self.selected_chat_id.clone(),
+                ) {
+                    let next_fav = !self.favorite_chats.contains(&cid);
+                    if next_fav {
+                        self.favorite_chats.insert(cid.clone());
+                    } else {
+                        self.favorite_chats.remove(&cid);
+                    }
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
+                        c.is_favorite = next_fav;
+                    }
+                    self.send_cmd(AppCommand::SetChatFavorite {
+                        account_id: acc_id,
+                        chat_id: cid,
+                        favorite: next_fav,
+                    });
+                }
+            }
+            ChatMenuAction::ToggleChatLabel(label_id) => {
+                if let (Some(acc_id), Some(cid)) = (
+                    self.selected_account_id.clone(),
+                    self.selected_chat_id.clone(),
+                ) {
+                    self.send_cmd(AppCommand::ToggleChatLabel {
+                        account_id: acc_id,
+                        chat_id: cid,
+                        label_id,
+                    });
+                }
+            }
+            ChatMenuAction::AskAssistantAboutChat => {
+                if self.feature_flags.assistant {
+                    self.nav_tab = NavTab::Assistant;
+                }
+            }
+            ChatMenuAction::CloseChat => {
+                self.selected_chat_id = None;
+                self.right_drawer = RightDrawerMode::None;
+                self.selection_mode = false;
+            }
+            ChatMenuAction::RequestClearChat => {
+                self.confirm_clear_chat_id = self.selected_chat_id.clone();
+            }
+            ChatMenuAction::RequestLeaveGroup => {
+                self.confirm_leave_group_id = self.selected_chat_id.clone();
+            }
+            ChatMenuAction::None => {}
+        }
+    }
+
     fn render_status_tab(&mut self, ctx: &egui::Context) {
         let my_name = self
             .current_account()
@@ -1267,9 +1517,12 @@ impl WahaDeskApp {
                     &self.statuses,
                     &self.avatar_textures,
                     &my_name,
+                    self.my_last_status_time.as_deref(),
                 ) {
                     crate::ui::status_view::StatusSidebarAction::OpenStatus(idx) => {
                         self.active_status_idx = Some(idx);
+                        self.status_viewer_ui.elapsed_s = 0.0;
+                        self.status_viewer_ui.paused = false;
                         let mut fetch_cmd = None;
                         if let (Some(acc_id), Some(st)) =
                             (self.selected_account_id.clone(), self.statuses.get(idx))
@@ -1289,6 +1542,17 @@ impl WahaDeskApp {
                             self.send_cmd(cmd);
                         }
                     }
+                    crate::ui::status_view::StatusSidebarAction::OpenTextComposer => {
+                        self.status_viewer_ui.text_composer_open = true;
+                    }
+                    crate::ui::status_view::StatusSidebarAction::OpenMediaComposer => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Foto & Video", &["png", "jpg", "jpeg", "webp", "mp4"])
+                            .pick_file()
+                        {
+                            self.status_viewer_ui.media_composer_path = Some(path);
+                        }
+                    }
                     crate::ui::status_view::StatusSidebarAction::Refresh => {
                         if let Some(acc_id) = self.selected_account_id.clone() {
                             self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
@@ -1304,9 +1568,155 @@ impl WahaDeskApp {
                     .fill(BG_SURFACE)
                     .inner_margin(egui::Margin::ZERO),
             )
-            .show(ctx, |ui| {
-                crate::ui::status_view::render_status_empty_panel(ui);
-            });
+            .show(
+                ctx,
+                |ui| match crate::ui::status_view::render_status_empty_panel(ui) {
+                    crate::ui::status_view::StatusEmptyAction::OpenTextComposer => {
+                        self.status_viewer_ui.text_composer_open = true;
+                    }
+                    crate::ui::status_view::StatusEmptyAction::OpenMediaComposer => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Foto & Video", &["png", "jpg", "jpeg", "webp", "mp4"])
+                            .pick_file()
+                        {
+                            self.status_viewer_ui.media_composer_path = Some(path);
+                        }
+                    }
+                    crate::ui::status_view::StatusEmptyAction::None => {}
+                },
+            );
+
+        // F6-02: Status Teks composer modal (pick background color + post)
+        if self.status_viewer_ui.text_composer_open {
+            let mut post_payload = None;
+            egui::Window::new("Buat Status Teks")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(400.0);
+                    let (bg_hex, bg_col) = crate::ui::status_view::STATUS_BG_PRESETS[self
+                        .status_viewer_ui
+                        .text_bg_idx
+                        % crate::ui::status_view::STATUS_BG_PRESETS.len()];
+                    egui::Frame::new()
+                        .fill(bg_col)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.status_viewer_ui.text_draft)
+                                    .frame(false)
+                                    .desired_rows(4)
+                                    .desired_width(360.0)
+                                    .hint_text("Ketik pembaruan status Anda..."),
+                            );
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::rich_regular(
+                            "Warna latar:",
+                            12.0,
+                            theme::TEXT_SECONDARY,
+                        ));
+                        for (i, (_, c)) in
+                            crate::ui::status_view::STATUS_BG_PRESETS.iter().enumerate()
+                        {
+                            let (r, resp) = ui
+                                .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                            ui.painter().circle_filled(r.center(), 9.0, *c);
+                            if self.status_viewer_ui.text_bg_idx == i {
+                                ui.painter().circle_stroke(
+                                    r.center(),
+                                    11.0,
+                                    egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT),
+                                );
+                            }
+                            if resp.clicked() {
+                                self.status_viewer_ui.text_bg_idx = i;
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Batal").clicked() {
+                            self.status_viewer_ui.text_composer_open = false;
+                            self.status_viewer_ui.text_draft.clear();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let can_send = !self.status_viewer_ui.text_draft.trim().is_empty();
+                            if ui
+                                .add_enabled(can_send, egui::Button::new("Bagikan Status"))
+                                .clicked()
+                            {
+                                post_payload = Some(wahadesk_core::StatusPostPayload::Text {
+                                    text: self.status_viewer_ui.text_draft.trim().to_string(),
+                                    background_hex: bg_hex.to_string(),
+                                });
+                                self.status_viewer_ui.text_draft.clear();
+                                self.status_viewer_ui.text_composer_open = false;
+                            }
+                        });
+                    });
+                });
+            if let (Some(acc_id), Some(payload)) = (self.selected_account_id.clone(), post_payload)
+            {
+                self.send_cmd(AppCommand::PostStatus {
+                    account_id: acc_id,
+                    payload,
+                });
+            }
+        }
+
+        // F6-02: Foto/Video Status composer modal (preview path + caption + post)
+        if let Some(path) = self.status_viewer_ui.media_composer_path.clone() {
+            let mut send_media = false;
+            let mut cancel_media = false;
+            egui::Window::new("Bagikan Status Foto / Video")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(400.0);
+                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("media");
+                    ui.label(theme::rich_semibold(
+                        format!("Berkas: {fname}"),
+                        13.5,
+                        theme::TEXT_BRIGHT,
+                    ));
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.status_viewer_ui.media_caption)
+                            .hint_text("Tambahkan keterangan (opsional)...")
+                            .desired_width(360.0),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Batal").clicked() {
+                            cancel_media = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Bagikan").clicked() {
+                                send_media = true;
+                            }
+                        });
+                    });
+                });
+            if cancel_media {
+                self.status_viewer_ui.media_composer_path = None;
+                self.status_viewer_ui.media_caption.clear();
+            } else if send_media {
+                let caption = std::mem::take(&mut self.status_viewer_ui.media_caption);
+                self.status_viewer_ui.media_composer_path = None;
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::PostStatusMediaFile {
+                        account_id: acc_id,
+                        path,
+                        caption,
+                    });
+                }
+            }
+        }
     }
 
     fn render_chats_view(&mut self, ctx: &egui::Context) {
@@ -1833,7 +2243,7 @@ impl WahaDeskApp {
             }
         }
 
-        // Screen 12: Menu Opsi Chat Popover (248x436, #232626)
+        // Screen 12: Menu Opsi Chat Popover (248px, #232626) — ZERO dummy Notify actions (F6-07)
         let is_group_chat = self
             .selected_chat_id
             .as_deref()
@@ -1842,82 +2252,191 @@ impl WahaDeskApp {
         let is_fav_chat = self
             .selected_chat_id
             .as_deref()
-            .map(|id| self.favorite_chats.contains(id))
+            .map(|id| {
+                self.favorite_chats.contains(id)
+                    || self.chats.iter().any(|c| c.chat_id == id && c.is_favorite)
+            })
             .unwrap_or(false);
-        match crate::ui::overlays::render_chat_options_popover(
+        let is_muted_chat = self
+            .selected_chat_id
+            .as_deref()
+            .map(|id| {
+                self.muted_chats.contains(id)
+                    || self
+                        .chats
+                        .iter()
+                        .any(|c| c.chat_id == id && c.muted_until.is_some())
+            })
+            .unwrap_or(false);
+        let is_locked_chat = self
+            .selected_chat_id
+            .as_deref()
+            .map(|id| self.chats.iter().any(|c| c.chat_id == id && c.is_locked))
+            .unwrap_or(false);
+        let assigned_lbls = self
+            .selected_chat_id
+            .as_deref()
+            .and_then(|id| self.chat_labels.get(id))
+            .cloned();
+        let menu_act = crate::ui::overlays::render_chat_options_popover(
             ctx,
             &mut self.chat_options_open,
+            &mut self.chat_menu_sub,
             self.chat_options_anchor,
             is_group_chat,
             is_fav_chat,
-        ) {
-            crate::ui::overlays::ChatMenuAction::OpenGroupInfo => {
-                self.right_drawer = RightDrawerMode::GroupInfo;
-            }
-            crate::ui::overlays::ChatMenuAction::OpenSearch => {
-                self.right_drawer = RightDrawerMode::SearchMessages;
-            }
-            crate::ui::overlays::ChatMenuAction::OpenMediaHub => {
-                self.media_hub_tab = MediaHubTab::Media;
-                self.media_hub_open = true;
-            }
-            crate::ui::overlays::ChatMenuAction::ToggleFavorite => {
-                if let Some(cid) = self.selected_chat_id.clone() {
-                    if !self.favorite_chats.remove(&cid) {
-                        self.favorite_chats.insert(cid);
-                    }
-                }
-            }
-            crate::ui::overlays::ChatMenuAction::CloseChat => {
-                self.selected_chat_id = None;
-                self.right_drawer = RightDrawerMode::None;
-            }
-            crate::ui::overlays::ChatMenuAction::Notify(msg) => {
-                if msg.contains("disenyapkan") {
-                    if let Some(cid) = self.selected_chat_id.clone() {
-                        if self.muted_chats.remove(&cid) {
-                            self.banner_info = Some("Notifikasi obrolan diaktifkan kembali".into());
-                        } else {
-                            self.muted_chats.insert(cid);
-                            self.banner_info = Some("Notifikasi obrolan disenyapkan".into());
-                        }
-                    }
-                } else if msg.contains("label") {
-                    if let Some(cid) = self.selected_chat_id.clone() {
-                        let lbl = self
-                            .selected_label
-                            .clone()
-                            .unwrap_or_else(|| "Penting".to_string());
-                        self.chat_labels.entry(cid).or_default().insert(lbl.clone());
-                        self.banner_info = Some(format!("Obrolan ditambahkan ke daftar '{lbl}'"));
-                    }
-                } else if msg.contains("Privasi") {
-                    self.nav_tab = NavTab::Settings;
-                    self.settings_section = SettingsSection::Privacy;
-                } else {
-                    self.banner_info = Some(msg);
-                }
-            }
-            crate::ui::overlays::ChatMenuAction::None => {}
-        }
+            is_muted_chat,
+            is_locked_chat,
+            self.feature_flags.assistant,
+            &self.labels,
+            assigned_lbls.as_ref(),
+        );
+        self.apply_chat_menu_action(menu_act);
 
-        // Screen 13: Filter Daftar & Label Dropdown (224x324, #232626)
-        if let Some(notice) = crate::ui::overlays::render_label_filter_dropdown(
+        // Screen 13: Filter Daftar & Label Dropdown (224px, #232626) with live counts & "+ Daftar baru" (F6-08)
+        match crate::ui::overlays::render_label_filter_dropdown(
             ctx,
             &mut self.label_filter_open,
             self.label_filter_anchor,
-            &mut self.selected_label,
+            self.selected_label.as_deref(),
+            &self.labels,
+            &self.chat_labels,
         ) {
-            self.banner_info = Some(notice);
+            crate::ui::overlays::LabelDropdownAction::SelectLabel(opt) => {
+                self.selected_label = opt;
+            }
+            crate::ui::overlays::LabelDropdownAction::OpenCreateLabel => {
+                self.create_label_dlg.open = true;
+            }
+            crate::ui::overlays::LabelDropdownAction::None => {}
         }
 
-        // Screen 9: Status Viewer Fullscreen Overlay (#0B0C0C)
+        // F6-08: "+ Daftar baru" persistent modal
+        if let Some((lbl_name, lbl_color)) =
+            crate::ui::overlays::render_create_label_dialog(ctx, &mut self.create_label_dlg)
+        {
+            if let Some(acc_id) = self.selected_account_id.clone() {
+                self.send_cmd(AppCommand::CreateLabel {
+                    account_id: acc_id,
+                    name: lbl_name,
+                    color_hex: lbl_color,
+                });
+            }
+        }
+
+        // F6-09 (L27): Create / Change Argon2id PIN Dialog
+        if let crate::pin_lock::PinDialogAction::Saved {
+            new_hash,
+            pending_lock_chat_id,
+        } = crate::pin_lock::render_pin_setup_dialog(
+            ctx,
+            &mut self.pin_dialog,
+            self.local_pin_hash.as_deref(),
+        ) {
+            self.local_pin_hash = Some(new_hash.clone());
+            self.send_cmd(AppCommand::SaveSetting {
+                key: "local_pin_hash".into(),
+                value: new_hash,
+            });
+            if let (Some(acc_id), Some(cid)) =
+                (self.selected_account_id.clone(), pending_lock_chat_id)
+            {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
+                    c.is_locked = true;
+                }
+                self.unlocked_chats.remove(&cid);
+                self.send_cmd(AppCommand::SetChatLocked {
+                    account_id: acc_id,
+                    chat_id: cid,
+                    locked: true,
+                });
+                self.banner_info = Some("PIN disimpan dan obrolan dikunci.".into());
+            } else {
+                self.banner_info = Some("PIN kunci obrolan berhasil diperbarui.".into());
+            }
+        }
+
+        // F6-07: Confirm Clear Chat modal (clearly states local-only vs phone!)
+        if let Some(cid) = self.confirm_clear_chat_id.clone() {
+            egui::Window::new("Bersihkan Obrolan?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(380.0);
+                    ui.label(theme::rich_regular(
+                        "Tindakan ini hanya menghapus salinan pesan lokal di komputer ini. Pesan di ponsel Anda tidak ikut terhapus.",
+                        13.0,
+                        theme::TEXT_SECONDARY,
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Batal").clicked() {
+                            self.confirm_clear_chat_id = None;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Ya, Bersihkan Lokal").clicked() {
+                                if let Some(acc_id) = self.selected_account_id.clone() {
+                                    self.send_cmd(AppCommand::ClearChatMessages {
+                                        account_id: acc_id,
+                                        chat_id: cid,
+                                    });
+                                }
+                                self.confirm_clear_chat_id = None;
+                            }
+                        });
+                    });
+                });
+        }
+
+        // F6-07: Confirm Leave Group modal
+        if let Some(gid) = self.confirm_leave_group_id.clone() {
+            egui::Window::new("Keluar dari Grup?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(380.0);
+                    ui.label(theme::rich_regular(
+                        "Anda akan keluar dari grup ini di WhatsApp. Anda tidak akan menerima pesan baru dari grup ini lagi.",
+                        13.0,
+                        theme::TEXT_SECONDARY,
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Batal").clicked() {
+                            self.confirm_leave_group_id = None;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let leave_btn = egui::Button::new(theme::rich_semibold(
+                                "Keluar dari Grup",
+                                13.0,
+                                egui::Color32::WHITE,
+                            ))
+                            .fill(theme::ACCENT_DANGER);
+                            if ui.add(leave_btn).clicked() {
+                                if let Some(acc_id) = self.selected_account_id.clone() {
+                                    self.send_cmd(AppCommand::LeaveGroup {
+                                        account_id: acc_id,
+                                        group_jid: gid,
+                                    });
+                                }
+                                self.confirm_leave_group_id = None;
+                            }
+                        });
+                    });
+                });
+        }
+
+        // Screen 9: Status Viewer Fullscreen Overlay (#0B0C0C) — F6-03
         match crate::ui::status_view::render_status_viewer_overlay(
             ctx,
             &mut self.statuses,
             &mut self.active_status_idx,
             &self.media_textures,
+            &self.avatar_textures,
             &mut self.status_reply_draft,
+            &mut self.status_viewer_ui,
         ) {
             crate::ui::status_view::StatusViewerAction::OpenMedia { status_id } => {
                 if let Some(acc_id) = self.selected_account_id.clone() {
@@ -1943,6 +2462,23 @@ impl WahaDeskApp {
                             reply_to: None,
                         });
                         self.banner_info = Some(format!("Balasan status dikirim ke {sender_name}"));
+                    }
+                }
+            }
+            crate::ui::status_view::StatusViewerAction::SendHeartReaction {
+                sender_jid,
+                sender_name,
+            } => {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    if !sender_jid.is_empty() {
+                        self.send_cmd(AppCommand::SendMessage {
+                            account_id: acc_id,
+                            chat_id: sender_jid,
+                            text: "❤️".to_string(),
+                            reply_to: None,
+                        });
+                        self.banner_info =
+                            Some(format!("Reaksi hati dikirim ke status {sender_name}"));
                     }
                 }
             }
@@ -2394,5 +2930,95 @@ mod tests {
         app.selected_community_jid = app.communities.first().map(|c| c.jid.clone());
         let out_comm_det = ctx.run(raw, |ctx| app.render_ui(ctx));
         assert!(!out_comm_det.shapes.is_empty());
+    }
+
+    #[test]
+    fn f6_every_chat_menu_action_and_label_creation_works_with_zero_dummy_notify() {
+        use crate::ui::overlays::ChatMenuAction;
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(
+            ctx,
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        let cid = app.selected_chat_id.clone().unwrap();
+
+        app.apply_chat_menu_action(ChatMenuAction::OpenGroupInfo);
+        assert_eq!(app.right_drawer, RightDrawerMode::GroupInfo);
+
+        app.apply_chat_menu_action(ChatMenuAction::OpenSearch);
+        assert_eq!(app.right_drawer, RightDrawerMode::SearchMessages);
+
+        app.apply_chat_menu_action(ChatMenuAction::OpenMediaHub);
+        assert!(app.media_hub_open);
+        assert_eq!(app.media_hub_scope_chat_id.as_deref(), Some(cid.as_str()));
+
+        app.apply_chat_menu_action(ChatMenuAction::EnterSelectMessages);
+        assert!(app.selection_mode);
+
+        // Mute for forever -> then unmute
+        app.apply_chat_menu_action(ChatMenuAction::MuteFor(Some(-1)));
+        assert!(app.muted_chats.contains(&cid));
+        assert_eq!(
+            app.chats
+                .iter()
+                .find(|c| c.chat_id == cid)
+                .unwrap()
+                .muted_until,
+            Some(-1)
+        );
+        app.apply_chat_menu_action(ChatMenuAction::MuteFor(None));
+        assert!(!app.muted_chats.contains(&cid));
+
+        // Lock without PIN opens L27 PIN creation dialog; with Argon2id PIN locks immediately
+        app.apply_chat_menu_action(ChatMenuAction::ToggleLockChat);
+        assert!(app.pin_dialog.open);
+        app.local_pin_hash = Some(crate::pin_lock::hash_pin_argon2id("7391").unwrap());
+        app.pin_dialog.open = false;
+        app.apply_chat_menu_action(ChatMenuAction::ToggleLockChat);
+        assert!(
+            app.chats
+                .iter()
+                .find(|c| c.chat_id == cid)
+                .unwrap()
+                .is_locked
+        );
+
+        // Theme cycle
+        let prev_theme = app.chat_theme_idx;
+        app.apply_chat_menu_action(ChatMenuAction::CycleChatTheme);
+        assert_ne!(app.chat_theme_idx, prev_theme);
+
+        // Favorite toggle
+        let was_fav = app.favorite_chats.contains(&cid);
+        app.apply_chat_menu_action(ChatMenuAction::ToggleFavorite);
+        assert_ne!(app.favorite_chats.contains(&cid), was_fav);
+
+        // Create new label + assign to chat
+        let lbl_before = app.labels.len();
+        app.send_cmd(AppCommand::CreateLabel {
+            account_id: crate::demo::DEMO_ACCOUNT_ID.into(),
+            name: "Klien VIP".into(),
+            color_hex: "#21C063".into(),
+        });
+        assert_eq!(app.labels.len(), lbl_before + 1);
+        let new_lbl_id = app.labels.last().unwrap().id.clone();
+        app.apply_chat_menu_action(ChatMenuAction::ToggleChatLabel(new_lbl_id));
+        assert!(app
+            .chat_labels
+            .get(&cid)
+            .map(|s| s.contains("Klien VIP"))
+            .unwrap_or(false));
+
+        // Clear chat confirmation & Leave group confirmation
+        app.apply_chat_menu_action(ChatMenuAction::RequestClearChat);
+        assert_eq!(app.confirm_clear_chat_id.as_deref(), Some(cid.as_str()));
+        app.apply_chat_menu_action(ChatMenuAction::RequestLeaveGroup);
+        assert_eq!(app.confirm_leave_group_id.as_deref(), Some(cid.as_str()));
+
+        // Close chat
+        app.apply_chat_menu_action(ChatMenuAction::CloseChat);
+        assert!(app.selected_chat_id.is_none());
     }
 }

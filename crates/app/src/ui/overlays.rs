@@ -1,32 +1,84 @@
 use crate::theme::*;
 use crate::ui::icons::{paint_icon, Icon};
-use crate::ui::DEFAULT_LABELS;
 use eframe::egui;
+use std::collections::{HashMap, HashSet};
+use wahadesk_core::ChatLabel;
 
+/// F6-07: Complete real action set for Menu Opsi Chat (ZERO dummy `Notify` variants!).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatMenuAction {
     None,
     OpenGroupInfo,
     OpenSearch,
-    ToggleFavorite,
     OpenMediaHub,
+    EnterSelectMessages,
+    MuteFor(Option<i64>),
+    ToggleLockChat,
+    OpenChangePin,
+    CycleChatTheme,
+    ToggleFavorite,
+    ToggleChatLabel(String),
+    AskAssistantAboutChat,
     CloseChat,
-    Notify(String),
+    RequestClearChat,
+    RequestLeaveGroup,
 }
 
-/// Screen 12: Popover — Menu Opsi Chat (248x436, bg #232626, divider #363939)
+#[derive(Default)]
+pub struct ChatMenuSubmenuState {
+    pub mute_open: bool,
+    pub labels_open: bool,
+}
+
+#[derive(Default)]
+pub struct CreateLabelDialogState {
+    pub open: bool,
+    pub name: String,
+    pub color_idx: usize,
+}
+
+pub const LABEL_COLOR_PALETTE: &[&str] = &[
+    "#53A6FD", "#FFD279", "#21C063", "#00A884", "#FC9775", "#A791FF", "#53BDEB", "#FF72A1",
+];
+
+pub fn parse_hex_color(hex: &str) -> egui::Color32 {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        ) {
+            return egui::Color32::from_rgb(r, g, b);
+        }
+    }
+    ACCENT_GREEN
+}
+
+/// F6-07 (Screen 12): Popover — Menu Opsi Chat (248px, #232626, divider #363939)
+/// Every menu item is wired to a real persistent action — no dummy Notify items!
+#[allow(clippy::too_many_arguments)]
 pub fn render_chat_options_popover(
     ctx: &egui::Context,
     open: &mut bool,
+    sub: &mut ChatMenuSubmenuState,
     anchor: egui::Pos2,
     is_group: bool,
     is_favorite: bool,
+    is_muted: bool,
+    is_locked: bool,
+    assistant_enabled: bool,
+    labels: &[ChatLabel],
+    assigned_label_names: Option<&HashSet<String>>,
 ) -> ChatMenuAction {
     if !*open {
+        sub.mute_open = false;
+        sub.labels_open = false;
         return ChatMenuAction::None;
     }
 
     let mut action = ChatMenuAction::None;
-    let mut clicked_inside = false;
+    let mut close_menu = false;
 
     egui::Area::new(egui::Id::new("figcraft_chat_options_popover"))
         .order(egui::Order::Foreground)
@@ -47,75 +99,162 @@ pub fn render_chat_options_popover(
                     ui.set_width(248.0);
 
                     let info_label = if is_group { "Info grup" } else { "Info kontak" };
-                    if menu_row(ui, Icon::Info, info_label, TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Info, info_label, TEXT_PRIMARY, false) {
                         action = ChatMenuAction::OpenGroupInfo;
-                        clicked_inside = true;
+                        close_menu = true;
                     }
-                    if menu_row(ui, Icon::Search, "Cari pesan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Search, "Cari pesan", TEXT_PRIMARY, false) {
                         action = ChatMenuAction::OpenSearch;
-                        clicked_inside = true;
+                        close_menu = true;
                     }
-                    if menu_row(ui, Icon::Media, "Media, dokumen & tautan", TEXT_PRIMARY) {
+                    if menu_row(
+                        ui,
+                        Icon::Media,
+                        "Media, dokumen & tautan",
+                        TEXT_PRIMARY,
+                        false,
+                    ) {
                         action = ChatMenuAction::OpenMediaHub;
-                        clicked_inside = true;
+                        close_menu = true;
                     }
-                    if menu_row(ui, Icon::SelectCheck, "Pilih pesan", TEXT_PRIMARY) {
-                        action = ChatMenuAction::Notify("Mode pilih pesan aktif".into());
-                        clicked_inside = true;
+                    if menu_row(ui, Icon::SelectCheck, "Pilih pesan", TEXT_PRIMARY, false) {
+                        action = ChatMenuAction::EnterSelectMessages;
+                        close_menu = true;
                     }
-                    if menu_row(ui, Icon::Mute, "Senyapkan notifikasi", TEXT_PRIMARY) {
-                        action = ChatMenuAction::Notify("Notifikasi obrolan disenyapkan".into());
-                        clicked_inside = true;
+                    // Senyapkan › inline submenu (8 jam / 1 minggu / Selalu / Bunyikan)
+                    if menu_row(
+                        ui,
+                        Icon::Mute,
+                        if is_muted {
+                            "Notifikasi disenyapkan"
+                        } else {
+                            "Senyapkan notifikasi"
+                        },
+                        TEXT_PRIMARY,
+                        true,
+                    ) {
+                        sub.mute_open = !sub.mute_open;
+                        sub.labels_open = false;
                     }
-                    if menu_row(ui, Icon::Lock, "Kunci chat", TEXT_PRIMARY) {
-                        action = ChatMenuAction::Notify("Chat dikunci secara lokal".into());
-                        clicked_inside = true;
+                    if sub.mute_open {
+                        egui::Frame::new()
+                            .fill(BG_ELEVATED)
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                let now = chrono::Utc::now().timestamp();
+                                if ui.selectable_label(false, "8 jam").clicked() {
+                                    action = ChatMenuAction::MuteFor(Some(now + 8 * 3600));
+                                    close_menu = true;
+                                }
+                                if ui.selectable_label(false, "1 minggu").clicked() {
+                                    action = ChatMenuAction::MuteFor(Some(now + 7 * 86_400));
+                                    close_menu = true;
+                                }
+                                if ui.selectable_label(false, "Selalu").clicked() {
+                                    action = ChatMenuAction::MuteFor(Some(-1));
+                                    close_menu = true;
+                                }
+                                if is_muted && ui.selectable_label(false, "Bunyikan").clicked() {
+                                    action = ChatMenuAction::MuteFor(None);
+                                    close_menu = true;
+                                }
+                            });
                     }
-                    if menu_row(ui, Icon::Theme, "Tema obrolan", TEXT_PRIMARY) {
-                        action =
-                            ChatMenuAction::Notify("Tema obrolan: Dark Mode (FigCraft)".into());
-                        clicked_inside = true;
+
+                    // Kunci chat + Ubah PIN
+                    let lock_lbl = if is_locked {
+                        "Buka kunci chat"
+                    } else {
+                        "Kunci chat"
+                    };
+                    if menu_row(ui, Icon::Lock, lock_lbl, TEXT_PRIMARY, false) {
+                        action = ChatMenuAction::ToggleLockChat;
+                        close_menu = true;
+                    }
+                    if is_locked
+                        && menu_row(ui, Icon::Lock, "Ubah PIN kunci", TEXT_SECONDARY, false)
+                    {
+                        action = ChatMenuAction::OpenChangePin;
+                        close_menu = true;
+                    }
+                    if menu_row(ui, Icon::Theme, "Tema obrolan", TEXT_PRIMARY, false) {
+                        action = ChatMenuAction::CycleChatTheme;
+                        close_menu = true;
                     }
                     let fav_label = if is_favorite {
                         "Hapus dari favorit"
                     } else {
                         "Tambah ke favorit"
                     };
-                    if menu_row(ui, Icon::Star, fav_label, TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Star, fav_label, TEXT_PRIMARY, false) {
                         action = ChatMenuAction::ToggleFavorite;
-                        clicked_inside = true;
-                    }
-                    if menu_row(ui, Icon::Tag, "Tambah ke daftar", TEXT_PRIMARY) {
-                        action = ChatMenuAction::Notify("Pilih label dari filter daftar".into());
-                        clicked_inside = true;
+                        close_menu = true;
                     }
 
-                    // Menu Divider (#363939)
+                    // Tambah ke daftar › inline label assignment submenu
+                    if menu_row(ui, Icon::Tag, "Tambah ke daftar", TEXT_PRIMARY, true) {
+                        sub.labels_open = !sub.labels_open;
+                        sub.mute_open = false;
+                    }
+                    if sub.labels_open {
+                        egui::Frame::new()
+                            .fill(BG_ELEVATED)
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                for lbl in labels {
+                                    let assigned = assigned_label_names
+                                        .map(|s| s.contains(&lbl.name))
+                                        .unwrap_or(false);
+                                    let prefix = if assigned { "[x] " } else { "[ ] " };
+                                    if ui
+                                        .selectable_label(assigned, format!("{prefix}{}", lbl.name))
+                                        .clicked()
+                                    {
+                                        action = ChatMenuAction::ToggleChatLabel(lbl.id.clone());
+                                        close_menu = true;
+                                    }
+                                }
+                            });
+                    }
+
+                    // F9-U02 & D6: Only shown when assistant feature is ON
+                    if assistant_enabled
+                        && menu_row(
+                            ui,
+                            Icon::Sparkle,
+                            "Tanya asisten tentang chat ini",
+                            ACCENT_BLUE,
+                            false,
+                        )
+                    {
+                        action = ChatMenuAction::AskAssistantAboutChat;
+                        close_menu = true;
+                    }
+
+                    // Divider (#363939)
                     ui.add_space(4.0);
                     let (div, _) =
                         ui.allocate_exact_size(egui::vec2(248.0, 1.0), egui::Sense::hover());
                     ui.painter().rect_filled(div, 0.0, BORDER_MENU);
                     ui.add_space(4.0);
 
-                    if menu_row(ui, Icon::Close, "Tutup obrolan", TEXT_PRIMARY) {
+                    if menu_row(ui, Icon::Close, "Tutup obrolan", TEXT_PRIMARY, false) {
                         action = ChatMenuAction::CloseChat;
-                        clicked_inside = true;
+                        close_menu = true;
                     }
-                    if menu_row(ui, Icon::Broom, "Bersihkan obrolan", TEXT_PRIMARY) {
-                        action = ChatMenuAction::Notify(
-                            "Gunakan Setelan → Privasi untuk hapus cache".into(),
-                        );
-                        clicked_inside = true;
+                    if menu_row(ui, Icon::Broom, "Bersihkan obrolan", TEXT_PRIMARY, false) {
+                        action = ChatMenuAction::RequestClearChat;
+                        close_menu = true;
                     }
-                    if is_group && menu_row(ui, Icon::Logout, "Keluar dari grup", ACCENT_DANGER) {
-                        action = ChatMenuAction::Notify(
-                            "Keluar dari grup memerlukan konfirmasi di perangkat".into(),
-                        );
-                        clicked_inside = true;
+                    if is_group
+                        && menu_row(ui, Icon::Logout, "Keluar dari grup", ACCENT_DANGER, false)
+                    {
+                        action = ChatMenuAction::RequestLeaveGroup;
+                        close_menu = true;
                     }
                 });
 
-            if clicked_inside
+            if close_menu
                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
                 || (ui.input(|i| i.pointer.any_click())
                     && !resp
@@ -124,25 +263,36 @@ pub fn render_chat_options_popover(
                         .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())))
             {
                 *open = false;
+                sub.mute_open = false;
+                sub.labels_open = false;
             }
         });
 
     action
 }
 
-/// Screen 13: Dropdown — Filter Daftar & Label (224x324, bg #232626, divider #363939)
+pub enum LabelDropdownAction {
+    None,
+    SelectLabel(Option<String>),
+    OpenCreateLabel,
+}
+
+/// F6-08 (Screen 13): Dropdown — Filter Daftar & Label (224px, #232626)
+/// Shows live per-label chat counts and opens the persistent "+ Daftar baru" modal.
 pub fn render_label_filter_dropdown(
     ctx: &egui::Context,
     open: &mut bool,
     anchor: egui::Pos2,
-    selected_label: &mut Option<String>,
-) -> Option<String> {
+    selected_label: Option<&str>,
+    labels: &[ChatLabel],
+    chat_labels: &HashMap<String, HashSet<String>>,
+) -> LabelDropdownAction {
     if !*open {
-        return None;
+        return LabelDropdownAction::None;
     }
 
-    let mut notice = None;
-    let mut clicked_inside = false;
+    let mut action = LabelDropdownAction::None;
+    let mut close_menu = false;
 
     egui::Area::new(egui::Id::new("figcraft_label_filter_dropdown"))
         .order(egui::Order::Foreground)
@@ -163,61 +313,77 @@ pub fn render_label_filter_dropdown(
                     ui.set_width(224.0);
 
                     if selected_label.is_some()
-                        && menu_row(ui, Icon::Refresh, "Semua daftar (Reset)", ACCENT_GREEN)
+                        && menu_row(
+                            ui,
+                            Icon::Refresh,
+                            "Semua daftar (Reset)",
+                            ACCENT_GREEN,
+                            false,
+                        )
                     {
-                        *selected_label = None;
-                        clicked_inside = true;
+                        action = LabelDropdownAction::SelectLabel(None);
+                        close_menu = true;
                     }
 
-                    for (label, dot_color) in DEFAULT_LABELS {
-                        let is_sel = selected_label.as_deref() == Some(*label);
+                    for lbl in labels {
+                        let is_sel = selected_label == Some(lbl.name.as_str());
+                        let count = chat_labels
+                            .values()
+                            .filter(|set| set.contains(&lbl.name))
+                            .count();
+                        let dot_color = parse_hex_color(&lbl.color_hex);
+
                         let (r, row_resp) =
                             ui.allocate_exact_size(egui::vec2(224.0, 38.0), egui::Sense::click());
                         if is_sel {
                             ui.painter().rect_filled(r, 0.0, ACTIVE_PILL_BG);
                         } else if row_resp.hovered() {
-                            ui.painter().rect_filled(
-                                r,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-                            );
+                            ui.painter().rect_filled(r, 0.0, BG_HOVER_SUBTLE);
                         }
                         ui.painter().circle_filled(
-                            egui::pos2(r.left() + 22.0, r.center().y),
+                            egui::pos2(r.left() + 20.0, r.center().y),
                             5.0,
-                            *dot_color,
+                            dot_color,
                         );
                         ui.painter().text(
-                            egui::pos2(r.left() + 38.0, r.center().y),
+                            egui::pos2(r.left() + 34.0, r.center().y),
                             egui::Align2::LEFT_CENTER,
-                            *label,
-                            egui::FontId::proportional(13.5),
+                            &lbl.name,
+                            font_regular(13.0),
                             if is_sel {
                                 ACTIVE_PILL_TEXT
                             } else {
                                 TEXT_PRIMARY
                             },
                         );
+                        if count > 0 {
+                            ui.painter().text(
+                                egui::pos2(r.right() - 16.0, r.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                count.to_string(),
+                                font_medium(11.5),
+                                TEXT_SECONDARY,
+                            );
+                        }
                         if row_resp.clicked() {
-                            *selected_label = Some((*label).to_string());
-                            clicked_inside = true;
+                            action = LabelDropdownAction::SelectLabel(Some(lbl.name.clone()));
+                            close_menu = true;
                         }
                     }
 
-                    // Divider (#363939)
                     ui.add_space(4.0);
                     let (div, _) =
                         ui.allocate_exact_size(egui::vec2(224.0, 1.0), egui::Sense::hover());
                     ui.painter().rect_filled(div, 0.0, BORDER_MENU);
                     ui.add_space(4.0);
 
-                    if menu_row(ui, Icon::Plus, "Daftar baru", ACCENT_GREEN) {
-                        notice = Some("Fitur tambah daftar kustom siap digunakan".to_string());
-                        clicked_inside = true;
+                    if menu_row(ui, Icon::Plus, "Daftar baru", BRAND_WA_GREEN, false) {
+                        action = LabelDropdownAction::OpenCreateLabel;
+                        close_menu = true;
                     }
                 });
 
-            if clicked_inside
+            if close_menu
                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
                 || (ui.input(|i| i.pointer.any_click())
                     && !resp
@@ -229,10 +395,87 @@ pub fn render_label_filter_dropdown(
             }
         });
 
-    notice
+    action
 }
 
-fn menu_row(ui: &mut egui::Ui, icon: Icon, label: &str, text_color: egui::Color32) -> bool {
+/// F6-08: Persistent "+ Daftar baru" modal (name + 8 colors).
+pub fn render_create_label_dialog(
+    ctx: &egui::Context,
+    state: &mut CreateLabelDialogState,
+) -> Option<(String, String)> {
+    if !state.open {
+        return None;
+    }
+    let mut created = None;
+    egui::Window::new("Buat Daftar / Label Baru")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_max_width(340.0);
+            ui.label(rich_medium("Nama daftar", 12.5, TEXT_PRIMARY));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.name)
+                    .hint_text("Contoh: Prioritas VIP")
+                    .desired_width(310.0),
+            );
+            ui.add_space(10.0);
+            ui.label(rich_medium("Pilih warna", 12.5, TEXT_PRIMARY));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for (i, hex) in LABEL_COLOR_PALETTE.iter().enumerate() {
+                    let c = parse_hex_color(hex);
+                    let (r, resp) =
+                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                    ui.painter().circle_filled(r.center(), 10.0, c);
+                    if state.color_idx == i {
+                        ui.painter().circle_stroke(
+                            r.center(),
+                            12.5,
+                            egui::Stroke::new(2.0_f32, TEXT_BRIGHT),
+                        );
+                    }
+                    if resp.clicked() {
+                        state.color_idx = i;
+                    }
+                }
+            });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button("Batal").clicked() {
+                    state.open = false;
+                    state.name.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_save = !state.name.trim().is_empty();
+                    let btn = egui::Button::new(rich_semibold(
+                        "Buat Daftar",
+                        13.0,
+                        egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
+                    ))
+                    .fill(BRAND_WA_GREEN)
+                    .corner_radius(egui::CornerRadius::same(16));
+                    if ui.add_enabled(can_save, btn).clicked() {
+                        let color = LABEL_COLOR_PALETTE
+                            [state.color_idx % LABEL_COLOR_PALETTE.len()]
+                        .to_string();
+                        created = Some((state.name.trim().to_string(), color));
+                        state.name.clear();
+                        state.open = false;
+                    }
+                });
+            });
+        });
+    created
+}
+
+fn menu_row(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    text_color: egui::Color32,
+    has_submenu: bool,
+) -> bool {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 38.0), egui::Sense::click());
     if resp.hovered() {
@@ -254,5 +497,16 @@ fn menu_row(ui: &mut egui::Ui, icon: Icon, label: &str, text_color: egui::Color3
         font_regular(13.5),
         text_color,
     );
+    if has_submenu {
+        paint_icon(
+            ui,
+            Icon::ChevronRight,
+            egui::Rect::from_center_size(
+                egui::pos2(r.right() - 16.0, r.center().y),
+                egui::vec2(12.0, 12.0),
+            ),
+            ICON_MUTED,
+        );
+    }
     resp.clicked()
 }

@@ -9,6 +9,8 @@ name = "wahadesk"
 path = "src/main.rs"
 
 [dependencies]
+argon2 = "0.5"
+base64 = "0.22"
 chrono.workspace = true
 directories = "6"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

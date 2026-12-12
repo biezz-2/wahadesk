@@ -340,7 +340,10 @@ impl WahaDeskApp {
                                     ui.add_space(10.0);
                                     if enter || ui.button("Buka Kunci Obrolan").clicked() {
                                         let ok = match self.local_pin_hash.as_deref() {
-                                            Some(expected) => expected == self.pin_input.trim(),
+                                            Some(phc_hash) => crate::pin_lock::verify_pin_argon2id(
+                                                &self.pin_input,
+                                                phc_hash,
+                                            ),
                                             None => self.pin_input.trim() == "1234",
                                         };
                                         if ok {
@@ -349,7 +352,8 @@ impl WahaDeskApp {
                                             self.pin_error = None;
                                         } else {
                                             self.pin_error = Some(
-                                                "PIN salah. (Mode demo default: 1234)".into(),
+                                                "PIN salah. Coba lagi atau ubah PIN di Setelan."
+                                                    .into(),
                                             );
                                         }
                                     }
