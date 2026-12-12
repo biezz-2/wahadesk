@@ -1,4 +1,4 @@
-pub mod anim;
+﻿pub mod anim;
 pub mod archived_view;
 pub mod assistant;
 pub mod avatar;
@@ -7,6 +7,9 @@ pub mod chat_list;
 pub mod communities_view;
 pub mod composer;
 pub mod conversation;
+pub mod emoji;
+#[rustfmt::skip]
+pub mod emoji_data;
 pub mod helpers;
 pub mod icons;
 pub mod login_loading;

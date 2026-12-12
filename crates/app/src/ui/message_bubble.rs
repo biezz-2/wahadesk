@@ -3,6 +3,7 @@ use eframe::egui;
 use wahadesk_core::{Message, MessageDirection};
 
 use crate::theme::*;
+use crate::ui::emoji::{contains_emoji, layout_inline_cached, paint_inline, SpanKind};
 use crate::ui::icons::{paint_icon, Icon};
 
 /// Bubble inner padding (WhatsApp: 10px horizontal, 7px vertical).
@@ -86,6 +87,22 @@ pub fn measure_wrapped_text(
 ) -> WrappedMeasure {
     if text.is_empty() {
         return WrappedMeasure::default();
+    }
+    // Emoji messages measure with the sprite layout so bubble width,
+    // wrapping and the floating timestamp match what is painted.
+    if contains_emoji(text) {
+        let layout = layout_inline_cached(
+            ctx,
+            &[(text.to_string(), SpanKind::Text)],
+            font,
+            max_w.max(24.0),
+        );
+        return WrappedMeasure {
+            widest_row: layout.widest,
+            last_row: layout.last,
+            rows: layout.rows.len(),
+            height: layout.height,
+        };
     }
     let galley =
         ctx.fonts(|f| f.layout(text.to_owned(), font, egui::Color32::WHITE, max_w.max(24.0)));
@@ -467,6 +484,23 @@ pub fn render_rich_message_text(
     max_w: f32,
 ) -> egui::Rect {
     let segs = parse_text_segments(text);
+    // Sprite path: emoji render as bundled Twemoji images inline with
+    // the text (ZWJ/skin-tone/flag sequences stay one glyph), URLs stay
+    // clickable. Plain messages keep the existing galley path untouched.
+    if contains_emoji(text) {
+        let spans: Vec<(String, SpanKind)> = segs
+            .into_iter()
+            .map(|s| match s {
+                TextSegment::Plain(p) => (p, SpanKind::Text),
+                TextSegment::Url(u) => (u, SpanKind::Url),
+            })
+            .collect();
+        let layout = layout_inline_cached(ctx, &spans, font_regular(14.0), max_w);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(max_w, layout.height), egui::Sense::hover());
+        paint_inline(ui, rect.min, &layout, font_regular(14.0), TEXT_PRIMARY);
+        return rect;
+    }
     if segs.iter().all(|s| matches!(s, TextSegment::Plain(_))) {
         return ui
             .add(egui::Label::new(rich_regular(text, 14.0, TEXT_PRIMARY)).wrap())

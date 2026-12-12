@@ -39,6 +39,7 @@ pub(crate) enum DemoScreen {
     Settings,
     IconSheet,
     StatusBanner,
+    Emoji,
 }
 
 impl DemoScreen {
@@ -67,6 +68,7 @@ impl DemoScreen {
             "settings" | "setelan" => Some(Self::Settings),
             "icon_sheet" | "design_sheet" | "f1" => Some(Self::IconSheet),
             "status_banner" | "l26" | "banner" => Some(Self::StatusBanner),
+            "emoji" => Some(Self::Emoji),
             _ => None,
         }
     }
@@ -1004,6 +1006,7 @@ pub(crate) struct DemoScreenPreset {
     pub(crate) media_hub_open: bool,
     pub(crate) media_hub_tab: MediaHubTab,
     pub(crate) show_design_sheet: bool,
+    pub(crate) show_emoji_picker: bool,
     pub(crate) engine_health: EngineHealth,
 }
 
@@ -1024,6 +1027,7 @@ impl DemoScreenPreset {
             media_hub_open: false,
             media_hub_tab: MediaHubTab::Media,
             show_design_sheet: false,
+            show_emoji_picker: false,
             engine_health: EngineHealth::Healthy,
         };
         match screen {
@@ -1089,6 +1093,9 @@ impl DemoScreenPreset {
                     attempt: 2,
                     next_in_s: 5,
                 };
+            }
+            DemoScreen::Emoji => {
+                p.show_emoji_picker = true;
             }
         }
         p
