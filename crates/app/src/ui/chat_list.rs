@@ -593,8 +593,14 @@ impl WahaDeskApp {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 12.0;
 
-                                                // Avatar: 46x46 circle or stacked community avatar
-                                                if chat.community_jid.is_some() {
+                                                // Avatar: 46x46 circle or stacked community avatar (F5-06)
+                                                if let Some(ref cjid) = chat.community_jid {
+                                                    let parent_name = self
+                                                        .communities
+                                                        .iter()
+                                                        .find(|cm| &cm.jid == cjid)
+                                                        .map(|cm| cm.name.as_str())
+                                                        .unwrap_or("Komunitas");
                                                     let (av_rect, _) = ui.allocate_exact_size(
                                                         egui::vec2(46.0, 46.0),
                                                         egui::Sense::hover(),
@@ -602,8 +608,8 @@ impl WahaDeskApp {
                                                     paint_stacked_community_avatar(
                                                         ui,
                                                         av_rect,
-                                                        "Komunitas",
-                                                        None,
+                                                        parent_name,
+                                                        self.avatar_textures.get(cjid),
                                                         &chat.name,
                                                         photo,
                                                     );

@@ -1,5 +1,7 @@
+pub mod archived_view;
 pub mod avatar;
 pub mod chat_list;
+pub mod communities_view;
 pub mod composer;
 pub mod conversation;
 pub mod helpers;
