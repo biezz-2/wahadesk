@@ -518,6 +518,27 @@ impl WahaDeskApp {
         let snap = build_demo_snapshot();
         let preset = DemoScreenPreset::for_screen(config.screen);
 
+        let mut demo_messages = snap.messages.clone();
+        if preset.show_emoji_picker {
+            if let Some(last) = demo_messages.last().cloned() {
+                let matrix = [
+                    "Matriks emoji: \u{1f469}\u{200d}\u{1f4bb} \u{1f44d}\u{1f3fd} \u{1f1ee}\u{1f1e9} 1\u{fe0f}\u{20e3} \u{2764}\u{fe0f} \u{1f525} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+                    "\u{1f602}\u{1f602}\u{1f602}",
+                    "Siap, sampai jumpa besok \u{1f64f}\u{1f3fd} https://example.com/emoji",
+                ];
+                for (k, body) in matrix.iter().enumerate() {
+                    let mut m = last.clone();
+                    m.message_id = format!("demo-emoji-{k}");
+                    m.body = body.to_string();
+                    m.msg_type = "text".to_string();
+                    m.media_ref = None;
+                    m.timestamp += 60 * (k as i64 + 1);
+                    m.reaction = (k == 0).then(|| "\u{2764}\u{fe0f}".to_string());
+                    demo_messages.push(m);
+                }
+            }
+        }
+
         let mut ws_states = HashMap::new();
         for inst in &snap.instances {
             ws_states.insert(inst.id.clone(), WsConnectionState::Connected);
@@ -547,7 +568,7 @@ impl WahaDeskApp {
             selected_account_id: Some(snap.selected_account_id),
             chats: snap.chats,
             selected_chat_id: Some(snap.selected_chat_id),
-            messages: snap.messages,
+            messages: demo_messages,
             scroll_to_bottom_frames: 2,
             reply_target: None,
             media_textures: HashMap::new(),
@@ -652,7 +673,7 @@ impl WahaDeskApp {
             pin_error: None,
             local_pin_hash: None,
             show_attach_menu: false,
-            show_emoji_picker: false,
+            show_emoji_picker: preset.show_emoji_picker,
             vn_record_started: None,
             sidebar_menu_open: false,
             sidebar_menu_anchor: egui::pos2(440.0, 56.0),

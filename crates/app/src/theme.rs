@@ -229,7 +229,10 @@ pub fn configure_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(INTER_BOLD_TTF).into(),
     );
 
-    // Load optional OS emoji & symbol fallback fonts (for chat messages & reactions).
+    // Load optional OS emoji & symbol fallback fonts. Bundled Twemoji
+    // sprites (ui::emoji, issue 6) are the primary emoji rendering;
+    // this OS fallback only covers sequences newer than the bundled
+    // set, symbols, and the composer text field (plain egui text).
     let fallback_candidates: &[(&str, &str)] = &[
         ("win_segoe_emoji", "C:\\Windows\\Fonts\\seguiemj.ttf"),
         ("win_segoe_sym", "C:\\Windows\\Fonts\\seguisym.ttf"),

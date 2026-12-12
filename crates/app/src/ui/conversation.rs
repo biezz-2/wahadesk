@@ -14,8 +14,9 @@ use crate::ui::anim::{
 use crate::ui::avatar::draw_circle_avatar;
 use crate::ui::composer::{
     attach_drawer_anim_id, emoji_drawer_anim_id, render_composer_bar, sticker_drawer_anim_id,
-    ComposerAction,
+    ComposerAction, EMOJI_PICKER_H,
 };
+use crate::ui::emoji::paint_emoji_centered;
 use crate::ui::helpers::{
     format_short_time_with_today, sender_name_color, truncate_preview, BG_BUBBLE_IN, BG_BUBBLE_OUT,
     BG_CHAT_CANVAS, BG_HEADER, BG_SIDEBAR, TEXT_MUTED,
@@ -812,7 +813,7 @@ impl WahaDeskApp {
                     DUR_DRAWER,
                 );
                 let drawer_h = (284.0 * sticker_t)
-                    .max(56.0 * emoji_t)
+                    .max(EMOJI_PICKER_H * emoji_t)
                     .max(186.0 * attach_t);
                 // Composer grows upward with multiline text (max ~5 rows).
                 let composer_rows = (self.composer_text.matches('\n').count() + 1).clamp(1, 5);
@@ -1984,11 +1985,7 @@ impl WahaDeskApp {
                                                         egui::vec2(bubble_rect.width(), 12.0),
                                                         egui::Sense::hover(),
                                                     );
-                                                    let pill_w = measure_text_width(
-                                                        ctx,
-                                                        react,
-                                                        font_regular(12.0),
-                                                    ) + 14.0;
+                                                    let pill_w = 30.0;
                                                     let pill = egui::Rect::from_min_size(
                                                         egui::pos2(
                                                             strip.left() + 8.0,
@@ -2004,13 +2001,7 @@ impl WahaDeskApp {
                                                         egui::Stroke::new(2.0_f32, BG_CHAT_CANVAS),
                                                         egui::StrokeKind::Outside,
                                                     );
-                                                    ui.painter().text(
-                                                        pill.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        react,
-                                                        font_regular(12.0),
-                                                        TEXT_PRIMARY,
-                                                    );
+                                                    paint_emoji_centered(ui, pill, react, 16.0);
                                                 }
 
                                                 // Context menu: reaction row + actions,
@@ -2039,13 +2030,7 @@ impl WahaDeskApp {
                                                                     egui::CursorIcon::PointingHand,
                                                                 );
                                                             }
-                                                            ui.painter().text(
-                                                                er.center(),
-                                                                egui::Align2::CENTER_CENTER,
-                                                                emoji,
-                                                                font_regular(19.0),
-                                                                TEXT_PRIMARY,
-                                                            );
+                                                            paint_emoji_centered(ui, er, emoji, 24.0);
                                                             if eresp
                                                                 .on_hover_text("Beri reaksi")
                                                                 .clicked()

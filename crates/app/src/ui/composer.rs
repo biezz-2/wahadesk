@@ -2,6 +2,7 @@ use eframe::egui;
 
 use crate::theme::*;
 use crate::ui::anim::{anim_bool, fade, DUR_COMPOSER_ACTION, DUR_HOVER, DUR_TRAY};
+use crate::ui::emoji::render_emoji_picker;
 use crate::ui::helpers::truncate_preview;
 use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::message_bubble::measure_wrapped_text;
@@ -22,9 +23,9 @@ pub enum ComposerAction {
     OpenWritingHelp,
 }
 
-pub const QUICK_EMOJIS: &[&str] = &[
-    "😀", "😂", "😊", "😍", "🙏", "👍", "🔥", "🎉", "❤️", "✅", "🤝", "📌", "💡", "😅", "🙌", "🚀",
-];
+/// Total height reserved for the emoji picker tray (frame + picker),
+/// shared with `conversation.rs` canvas reservation.
+pub const EMOJI_PICKER_H: f32 = 404.0;
 
 /// Animation ids shared with `conversation.rs` (which reserves canvas space
 /// for the drawers, so it must read the same animation progress).
@@ -103,7 +104,9 @@ pub fn render_composer_bar(
     let emoji_t = anim_bool(&ctx, emoji_drawer_anim_id(), *show_emoji_picker, DUR_TRAY);
     let attach_t = anim_bool(&ctx, attach_drawer_anim_id(), *show_attach_menu, DUR_TRAY);
 
-    // Quick Emoji Picker Tray above composer (slide-up + fade)
+    // Full emoji picker tray above composer (slide-up + fade): search,
+    // category tabs, skin tone and recent (issue 6). Sprites are bundled
+    // Twemoji, not OS-font glyphs.
     if emoji_t > 0.01 {
         ui.add_space((1.0 - emoji_t) * 10.0);
         egui::Frame::new()
@@ -114,22 +117,11 @@ pub fn render_composer_bar(
                     .fill(BG_POPOVER)
                     .corner_radius(egui::CornerRadius::same(12))
                     .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            for &em in QUICK_EMOJIS {
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new(em).size(18.0))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text("Sisipkan emoji")
-                                    .clicked()
-                                {
-                                    action = ComposerAction::InsertEmoji(em.to_string());
-                                }
-                            }
+                        ui.horizontal(|ui| {
+                            ui.label(rich_semibold("Emoji", 13.0, TEXT_PRIMARY));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -140,6 +132,10 @@ pub fn render_composer_bar(
                                 },
                             );
                         });
+                        ui.add_space(4.0);
+                        if let Some(seq) = render_emoji_picker(ui, EMOJI_PICKER_H - 52.0) {
+                            action = ComposerAction::InsertEmoji(seq);
+                        }
                     });
             });
         ui.add_space(4.0 * emoji_t);
