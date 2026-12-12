@@ -2,7 +2,8 @@ use chrono::{Duration, Local, Utc};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use wahadesk_core::{
-    Account, Chat, ConnectionKind, Message, MessageDirection, SecurityEvent, WahaInstance,
+    Account, Chat, ConnectionKind, EngineHealth, Message, MessageDirection, SecurityEvent,
+    WahaInstance,
 };
 
 use crate::ui::{
@@ -34,6 +35,7 @@ pub(crate) enum DemoScreen {
     MediaHubTautan,
     Settings,
     IconSheet,
+    StatusBanner,
 }
 
 impl DemoScreen {
@@ -61,6 +63,7 @@ impl DemoScreen {
             }
             "settings" | "setelan" => Some(Self::Settings),
             "icon_sheet" | "design_sheet" | "f1" => Some(Self::IconSheet),
+            "status_banner" | "l26" | "banner" => Some(Self::StatusBanner),
             _ => None,
         }
     }
@@ -292,6 +295,13 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            community_jid: Some("120363000000000099@g.us".to_string()),
+            description: Some(
+                "Grup utama komunitas komunitas demo — diskusi Rust, UI, & engineering."
+                    .to_string(),
+            ),
+            participant_count: 148,
+            is_favorite: true,
             ..Default::default()
         },
         Chat {
@@ -305,6 +315,8 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            community_jid: Some("120363000000000099@g.us".to_string()),
+            participant_count: 42,
             ..Default::default()
         },
         Chat {
@@ -481,6 +493,9 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 direction: MessageDirection::Inbound,
                 msg_type: "document".to_string(),
                 body: "Benchmark_WahaDesk_v3.pdf".to_string(),
+                file_name: Some("Benchmark_WahaDesk_v3.pdf".to_string()),
+                file_size: Some(245_760),
+                mime_type: Some("application/pdf".to_string()),
                 media_ref: None,
                 ack: 3,
                 timestamp: now_ts - 360,
@@ -553,6 +568,9 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 direction: MessageDirection::Inbound,
                 msg_type: "document".to_string(),
                 body: "Invoice_Desember_2026.docx".to_string(),
+                file_name: Some("Invoice_Desember_2026.docx".to_string()),
+                file_size: Some(20_480),
+                mime_type: Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_string()),
                 media_ref: None,
                 ack: 3,
                 timestamp: now_ts - 12_000,
@@ -734,6 +752,7 @@ pub(crate) struct DemoScreenPreset {
     pub(crate) media_hub_open: bool,
     pub(crate) media_hub_tab: MediaHubTab,
     pub(crate) show_design_sheet: bool,
+    pub(crate) engine_health: EngineHealth,
 }
 
 impl DemoScreenPreset {
@@ -753,6 +772,7 @@ impl DemoScreenPreset {
             media_hub_open: false,
             media_hub_tab: MediaHubTab::Media,
             show_design_sheet: false,
+            engine_health: EngineHealth::Healthy,
         };
         match screen {
             DemoScreen::Login => {
@@ -812,9 +832,33 @@ impl DemoScreenPreset {
             DemoScreen::IconSheet => {
                 p.show_design_sheet = true;
             }
+            DemoScreen::StatusBanner => {
+                p.engine_health = EngineHealth::Reconnecting {
+                    attempt: 2,
+                    next_in_s: 5,
+                };
+            }
         }
         p
     }
+}
+
+/// Generates `count` synthetic chats for virtualization stress tests (Gerbang F4: 5,000 chats at 60 fps).
+#[allow(dead_code)]
+pub(crate) fn generate_bulk_demo_chats(count: usize) -> Vec<Chat> {
+    let now_ts = Local::now().timestamp();
+    (0..count)
+        .map(|i| Chat {
+            account_id: DEMO_ACCOUNT_ID.to_string(),
+            chat_id: format!("628000000{:04}@s.whatsapp.net", i % 10_000),
+            name: format!("Kontak Uji #{i:04}"),
+            unread_count: if i % 7 == 0 { (i % 5) as i64 + 1 } else { 0 },
+            last_message_ts: Some(now_ts - (i as i64 * 60)),
+            last_message_preview: Some(format!("Pesan uji sintetis ke-{i} untuk uji scroll 60fps")),
+            is_pinned: i < 2,
+            ..Default::default()
+        })
+        .collect()
 }
 
 #[cfg(test)]
