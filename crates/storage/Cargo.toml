@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 thiserror.workspace = true
+uuid.workspace = true
 wahadesk-core = { path = "../core" }
 
 [dev-dependencies]

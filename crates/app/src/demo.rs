@@ -178,6 +178,7 @@ impl DemoStore {
             quoted_sender,
             quoted_body,
             reaction: None,
+            ..Default::default()
         };
         self.messages_by_chat
             .entry(chat_id.to_string())
@@ -263,6 +264,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: true,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -275,6 +277,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: true,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -289,6 +292,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -301,6 +305,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -313,6 +318,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -325,6 +331,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -337,6 +344,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -349,6 +357,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -361,6 +370,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: true,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -373,6 +383,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: true,
             is_pinned: false,
             is_channel: false,
+            ..Default::default()
         },
         Chat {
             account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -385,6 +396,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             is_archived: false,
             is_pinned: false,
             is_channel: true,
+            ..Default::default()
         },
     ];
 
@@ -413,6 +425,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 quoted_sender: None,
                 quoted_body: None,
                 reaction: None,
+                ..Default::default()
             },
             Message {
                 account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -437,6 +450,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                         .to_string(),
                 ),
                 reaction: Some("🔥".to_string()),
+                ..Default::default()
             },
             Message {
                 account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -458,6 +472,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 quoted_sender: None,
                 quoted_body: None,
                 reaction: None,
+                ..Default::default()
             },
             Message {
                 account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -478,6 +493,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 quoted_sender: None,
                 quoted_body: None,
                 reaction: None,
+                ..Default::default()
             },
             Message {
                 account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -499,6 +515,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 quoted_sender: None,
                 quoted_body: None,
                 reaction: Some("👍".to_string()),
+                ..Default::default()
             },
             Message {
                 account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -521,6 +538,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                     "Kalau strip symbols + lto = true + opt-level = 'z'...".to_string(),
                 ),
                 reaction: None,
+                ..Default::default()
             },
         ],
     );
@@ -547,6 +565,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 quoted_sender: None,
                 quoted_body: None,
                 reaction: None,
+                ..Default::default()
             },
             Message {
                 account_id: DEMO_ACCOUNT_ID.to_string(),
@@ -568,6 +587,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 quoted_sender: None,
                 quoted_body: None,
                 reaction: None,
+                ..Default::default()
             },
         ],
     );
@@ -594,6 +614,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             quoted_sender: None,
             quoted_body: None,
             reaction: None,
+            ..Default::default()
         }],
     );
 
@@ -618,6 +639,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
             quoted_sender: None,
             quoted_body: None,
             reaction: None,
+            ..Default::default()
         }],
     );
 

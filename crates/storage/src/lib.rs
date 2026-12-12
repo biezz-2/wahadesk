@@ -1,16 +1,31 @@
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use thiserror::Error;
+use uuid::Uuid;
 use wahadesk_core::{
-    Account, Chat, ConnectionKind, Message, MessageDirection, SecurityEvent, SyncCursor,
-    WahaInstance,
+    Account, Chat, ChatLabel, ConnectionKind, MediaHubItem, MediaHubSort, MediaHubTabKind, Message,
+    MessageDirection, SecurityEvent, SyncCursor, WahaInstance,
 };
 
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
 pub const MAX_PAGE_SIZE: i64 = 200;
+
+/// F2-02: 7 default local labels matching Screen 13 (`13_filter_daftar_label.png`).
+pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
+    ("Pesanan baru", "#53A6FD"),
+    ("Menunggu pembayaran", "#FFD279"),
+    ("Lunas", "#21C063"),
+    ("Pesanan selesai", "#00A884"),
+    ("Penting", "#FC9775"),
+    ("Tindak lanjut", "#A791FF"),
+    ("Prospek", "#53BDEB"),
+];
+
+const LATEST_MIGRATION_VERSION: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -31,13 +46,18 @@ pub struct Storage {
 
 impl Storage {
     /// Opens SQLite cache with `create_if_missing`, `foreign_keys`, WAL, `secure_delete`,
-    /// and owner-only permissions on Unix (PRD Bagian 10, fixes A7).
+    /// automatic pre-migration backup (§3.5), and owner-only permissions on Unix.
     pub async fn open(db_path: &Path) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
+
+        let existed_before = db_path.exists()
+            && std::fs::metadata(db_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
 
         let opts = SqliteConnectOptions::new()
             .filename(db_path)
@@ -59,6 +79,34 @@ impl Storage {
             }
         }
 
+        // §3.5: Automatic pre-migration backup when upgrading an existing database.
+        if existed_before {
+            let current_ver: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+            if current_ver < LATEST_MIGRATION_VERSION {
+                // Flush WAL frames before copying the file so backup is self-consistent.
+                let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .execute(&pool)
+                    .await;
+                let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+                let backup_name = format!(
+                    "{}.pre_v{}_{}.bak",
+                    db_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("cache.db"),
+                    LATEST_MIGRATION_VERSION,
+                    stamp
+                );
+                let backup_path = db_path.with_file_name(backup_name);
+                let _ = std::fs::copy(db_path, backup_path);
+            }
+        }
+
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool })
     }
@@ -76,6 +124,10 @@ impl Storage {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
     pub async fn upsert_instance(&self, inst: &WahaInstance) -> Result<(), StorageError> {
@@ -139,8 +191,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Upserts an account while enforcing FR-010: the same WhatsApp `me_id` cannot bind to
-    /// two different instances simultaneously.
+    /// Upserts an account while enforcing FR-010 and seeding default local labels (F2-02).
     pub async fn upsert_account(&self, acc: &Account) -> Result<(), StorageError> {
         if let Some(ref me_id) = acc.me_id {
             let existing =
@@ -179,6 +230,8 @@ impl Storage {
         .bind(acc.updated_at.to_rfc3339())
         .execute(&self.pool)
         .await?;
+
+        self.seed_default_labels(&acc.id).await?;
         Ok(())
     }
 
@@ -211,7 +264,7 @@ impl Storage {
         Ok(out)
     }
 
-    /// Deletes an account and cascades deletion of all chats, messages, cursors, and seen_events (FR-017).
+    /// Deletes an account and cascades deletion of all chats, messages, cursors, labels, and seen_events (FR-017).
     pub async fn delete_account_and_data(&self, account_id: &str) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM accounts WHERE id = ?1")
             .bind(account_id)
@@ -220,10 +273,61 @@ impl Storage {
         Ok(())
     }
 
+    fn row_to_chat(row: &sqlx::sqlite::SqliteRow) -> Result<Chat, StorageError> {
+        Ok(Chat {
+            account_id: row.try_get("account_id")?,
+            chat_id: row.try_get("chat_id")?,
+            name: row.try_get("name")?,
+            unread_count: row.try_get("unread_count")?,
+            last_message_ts: row.try_get("last_message_ts")?,
+            last_message_preview: row.try_get("last_message_preview")?,
+            picture_ref: row.try_get("picture_ref")?,
+            is_archived: row.try_get::<i64, _>("is_archived")? != 0,
+            is_pinned: row.try_get::<i64, _>("is_pinned")? != 0,
+            is_channel: row.try_get::<i64, _>("is_channel")? != 0,
+            is_favorite: row.try_get::<i64, _>("is_favorite")? != 0,
+            muted_until: row.try_get("muted_until")?,
+            is_locked: row.try_get::<i64, _>("is_locked")? != 0,
+            community_jid: row.try_get("community_jid")?,
+            description: row.try_get("description")?,
+            participant_count: row.try_get("participant_count")?,
+        })
+    }
+
+    fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message, StorageError> {
+        Ok(Message {
+            account_id: row.try_get("account_id")?,
+            message_id: row.try_get("message_id")?,
+            chat_id: row.try_get("chat_id")?,
+            direction: MessageDirection::from_str_lossy(&row.try_get::<String, _>("direction")?),
+            msg_type: row.try_get("msg_type")?,
+            body: row.try_get("body")?,
+            media_ref: row.try_get("media_ref")?,
+            ack: row.try_get("ack")?,
+            timestamp: row.try_get("timestamp")?,
+            is_edited: row.try_get::<i64, _>("is_edited")? != 0,
+            is_revoked: row.try_get::<i64, _>("is_revoked")? != 0,
+            sender_jid: row.try_get("sender_jid")?,
+            sender_name: row.try_get("sender_name")?,
+            sender_phone: row.try_get("sender_phone")?,
+            quoted_id: row.try_get("quoted_id")?,
+            quoted_sender: row.try_get("quoted_sender")?,
+            quoted_body: row.try_get("quoted_body")?,
+            reaction: row.try_get("reaction")?,
+            is_starred: row.try_get::<i64, _>("is_starred")? != 0,
+            file_name: row.try_get("file_name")?,
+            file_size: row.try_get("file_size")?,
+            mime_type: row.try_get("mime_type")?,
+            duration_s: row.try_get("duration_s")?,
+            is_view_once: row.try_get::<i64, _>("is_view_once")? != 0,
+            expires_at: row.try_get("expires_at")?,
+        })
+    }
+
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), StorageError> {
         sqlx::query(
-            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO chats (account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(account_id, chat_id) DO UPDATE SET
                name = CASE
                  WHEN excluded.name IS NOT NULL AND excluded.name != '' AND excluded.name != excluded.chat_id
@@ -236,7 +340,16 @@ impl Storage {
                picture_ref = COALESCE(excluded.picture_ref, chats.picture_ref),
                is_archived = MAX(chats.is_archived, excluded.is_archived),
                is_pinned = MAX(chats.is_pinned, excluded.is_pinned),
-               is_channel = MAX(chats.is_channel, excluded.is_channel)",
+               is_channel = MAX(chats.is_channel, excluded.is_channel),
+               is_favorite = MAX(chats.is_favorite, excluded.is_favorite),
+               muted_until = COALESCE(excluded.muted_until, chats.muted_until),
+               is_locked = MAX(chats.is_locked, excluded.is_locked),
+               community_jid = COALESCE(excluded.community_jid, chats.community_jid),
+               description = COALESCE(excluded.description, chats.description),
+               participant_count = CASE
+                 WHEN excluded.participant_count > 0 THEN excluded.participant_count
+                 ELSE chats.participant_count
+               END",
         )
         .bind(&chat.account_id)
         .bind(&chat.chat_id)
@@ -248,12 +361,37 @@ impl Storage {
         .bind(if chat.is_archived { 1i64 } else { 0i64 })
         .bind(if chat.is_pinned { 1i64 } else { 0i64 })
         .bind(if chat.is_channel { 1i64 } else { 0i64 })
+        .bind(if chat.is_favorite { 1i64 } else { 0i64 })
+        .bind(chat.muted_until)
+        .bind(if chat.is_locked { 1i64 } else { 0i64 })
+        .bind(&chat.community_jid)
+        .bind(&chat.description)
+        .bind(chat.participant_count)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Paginated chats capped at 50 items per page (FR-006).
+    pub async fn get_chat(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+    ) -> Result<Option<Chat>, StorageError> {
+        let row = sqlx::query(
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count
+             FROM chats WHERE account_id = ?1 AND chat_id = ?2",
+        )
+        .bind(account_id)
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some(Self::row_to_chat(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Paginated chats capped at `MAX_PAGE_SIZE` items per page (FR-006).
     pub async fn list_chats(
         &self,
         account_id: &str,
@@ -264,7 +402,7 @@ impl Storage {
         let safe_offset = offset.max(0);
 
         let rows = sqlx::query(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count
              FROM chats
              WHERE account_id = ?1
              ORDER BY is_pinned DESC, COALESCE(last_message_ts, 0) DESC, name ASC
@@ -278,24 +416,425 @@ impl Storage {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(Chat {
+            out.push(Self::row_to_chat(&row)?);
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // F2-04: Persistent chat flags & metadata mutators
+    // -------------------------------------------------------------------------
+
+    pub async fn set_chat_favorite(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        is_favorite: bool,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET is_favorite = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(if is_favorite { 1i64 } else { 0i64 })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_muted(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        muted_until: Option<i64>,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET muted_until = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(muted_until)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_archived(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        is_archived: bool,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET is_archived = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(if is_archived { 1i64 } else { 0i64 })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_pinned(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        is_pinned: bool,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET is_pinned = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(if is_pinned { 1i64 } else { 0i64 })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_locked(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        is_locked: bool,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET is_locked = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(if is_locked { 1i64 } else { 0i64 })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_chat_group_metadata(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        description: Option<&str>,
+        community_jid: Option<&str>,
+        participant_count: i64,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE chats
+             SET description = COALESCE(?3, description),
+                 community_jid = COALESCE(?4, community_jid),
+                 participant_count = CASE WHEN ?5 > 0 THEN ?5 ELSE participant_count END
+             WHERE account_id = ?1 AND chat_id = ?2",
+        )
+        .bind(account_id)
+        .bind(chat_id)
+        .bind(description)
+        .bind(community_jid)
+        .bind(participant_count)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_chat_messages(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+    ) -> Result<u64, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let deleted = sqlx::query("DELETE FROM messages WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        sqlx::query(
+            "UPDATE chats SET last_message_preview = NULL, unread_count = 0 WHERE account_id = ?1 AND chat_id = ?2",
+        )
+        .bind(account_id)
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    pub async fn set_message_starred(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        is_starred: bool,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE messages SET is_starred = ?3 WHERE account_id = ?1 AND message_id = ?2",
+        )
+        .bind(account_id)
+        .bind(message_id)
+        .bind(if is_starred { 1i64 } else { 0i64 })
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_message_ack(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        ack: i64,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE messages SET ack = MAX(ack, ?3) WHERE account_id = ?1 AND message_id = ?2",
+        )
+        .bind(account_id)
+        .bind(message_id)
+        .bind(ack)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // F2-02 & F2-04: Persistent Labels & Chat-Label mapping
+    // -------------------------------------------------------------------------
+
+    pub async fn seed_default_labels(&self, account_id: &str) -> Result<(), StorageError> {
+        let now = Utc::now().timestamp();
+        for (idx, (name, color)) in DEFAULT_SEED_LABELS.iter().enumerate() {
+            let id = format!("lbl-{account_id}-{idx}");
+            sqlx::query(
+                "INSERT OR IGNORE INTO labels (id, account_id, name, color_hex, is_local, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            )
+            .bind(id)
+            .bind(account_id)
+            .bind(name)
+            .bind(color)
+            .bind(now + idx as i64)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_labels(&self, account_id: &str) -> Result<Vec<ChatLabel>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, account_id, name, color_hex, is_local, created_at
+             FROM labels WHERE account_id = ?1 ORDER BY created_at ASC, name ASC",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ChatLabel {
+                id: row.try_get("id")?,
                 account_id: row.try_get("account_id")?,
-                chat_id: row.try_get("chat_id")?,
                 name: row.try_get("name")?,
-                unread_count: row.try_get("unread_count")?,
-                last_message_ts: row.try_get("last_message_ts")?,
-                last_message_preview: row.try_get("last_message_preview")?,
-                picture_ref: row.try_get("picture_ref")?,
-                is_archived: row.try_get::<i64, _>("is_archived")? != 0,
-                is_pinned: row.try_get::<i64, _>("is_pinned")? != 0,
-                is_channel: row.try_get::<i64, _>("is_channel")? != 0,
+                color_hex: row.try_get("color_hex")?,
+                is_local: row.try_get::<i64, _>("is_local")? != 0,
+                created_at: row.try_get("created_at")?,
             });
         }
         Ok(out)
     }
 
+    pub async fn create_label(
+        &self,
+        account_id: &str,
+        name: &str,
+        color_hex: &str,
+    ) -> Result<ChatLabel, StorageError> {
+        let trimmed = name.trim();
+        let id = format!("lbl-{}", Uuid::new_v4());
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO labels (id, account_id, name, color_hex, is_local, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+        )
+        .bind(&id)
+        .bind(account_id)
+        .bind(trimmed)
+        .bind(color_hex)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(ChatLabel {
+            id,
+            account_id: account_id.to_string(),
+            name: trimmed.to_string(),
+            color_hex: color_hex.to_string(),
+            is_local: true,
+            created_at: now,
+        })
+    }
+
+    pub async fn delete_label(&self, account_id: &str, label_id: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM labels WHERE account_id = ?1 AND id = ?2")
+            .bind(account_id)
+            .bind(label_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Toggles assignment of `label_id` on `chat_id`. Returns `true` if now assigned, `false` if removed.
+    pub async fn toggle_chat_label(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        label_id: &str,
+    ) -> Result<bool, StorageError> {
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM chat_labels WHERE account_id = ?1 AND chat_id = ?2 AND label_id = ?3",
+        )
+        .bind(account_id)
+        .bind(chat_id)
+        .bind(label_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if existing.is_some() {
+            sqlx::query(
+                "DELETE FROM chat_labels WHERE account_id = ?1 AND chat_id = ?2 AND label_id = ?3",
+            )
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(label_id)
+            .execute(&self.pool)
+            .await?;
+            Ok(false)
+        } else {
+            sqlx::query(
+                "INSERT INTO chat_labels (account_id, chat_id, label_id, assigned_at) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(label_id)
+            .bind(Utc::now().timestamp())
+            .execute(&self.pool)
+            .await?;
+            Ok(true)
+        }
+    }
+
+    pub async fn list_chat_labels_map(
+        &self,
+        account_id: &str,
+    ) -> Result<HashMap<String, Vec<String>>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT cl.chat_id, l.name
+             FROM chat_labels cl
+             INNER JOIN labels l ON l.id = cl.label_id
+             WHERE cl.account_id = ?1",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for row in rows {
+            let cid: String = row.try_get("chat_id")?;
+            let name: String = row.try_get("name")?;
+            map.entry(cid).or_default().push(name);
+        }
+        Ok(map)
+    }
+
+    // -------------------------------------------------------------------------
+    // F2-04 & F7-05: Cross-chat Media Hub query (keyset pagination, locked exclusion)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_media_hub_items(
+        &self,
+        account_id: &str,
+        chat_id: Option<&str>,
+        tab: MediaHubTabKind,
+        query: Option<&str>,
+        sort: MediaHubSort,
+        cursor_ts: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<MediaHubItem>, StorageError> {
+        let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
+        let q_pattern = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|q| format!("%{}%", q.replace('%', "\\%").replace('_', "\\_")));
+
+        let type_clause = match tab {
+            MediaHubTabKind::Media => "m.msg_type IN ('image', 'video', 'gif', 'sticker')",
+            MediaHubTabKind::Documents => "m.msg_type = 'document'",
+            MediaHubTabKind::Links => "(m.body LIKE '%https://%' OR m.body LIKE '%http://%')",
+        };
+
+        // When browsing global Media Hub (`chat_id.is_none()`), always exclude locked chats (F7-05).
+        let chat_clause = if chat_id.is_some() {
+            "m.chat_id = ?2"
+        } else {
+            "COALESCE(c.is_locked, 0) = 0"
+        };
+
+        let cursor_clause = match (cursor_ts, sort) {
+            (Some(_), MediaHubSort::Oldest) => "AND m.timestamp > ?4",
+            (Some(_), _) => "AND m.timestamp < ?4",
+            (None, _) => "",
+        };
+
+        let order_clause = match sort {
+            MediaHubSort::Newest => "m.timestamp DESC, m.message_id DESC",
+            MediaHubSort::Oldest => "m.timestamp ASC, m.message_id ASC",
+            MediaHubSort::NameAsc => "LOWER(COALESCE(m.file_name, m.body)) ASC, m.timestamp DESC",
+            MediaHubSort::SizeDesc => "COALESCE(m.file_size, 0) DESC, m.timestamp DESC",
+        };
+
+        let sql = format!(
+            "SELECT m.account_id, m.message_id, m.chat_id,
+                    COALESCE(c.name, m.chat_id) AS chat_name,
+                    m.sender_name, m.msg_type, m.body, m.media_ref,
+                    m.file_name, m.file_size, m.mime_type, m.duration_s, m.timestamp
+             FROM messages m
+             LEFT JOIN chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
+             WHERE m.account_id = ?1
+               AND m.is_view_once = 0
+               AND m.is_revoked = 0
+               AND {chat_clause}
+               AND {type_clause}
+               AND (?3 IS NULL OR m.body LIKE ?3 ESCAPE '\\' OR COALESCE(m.file_name, '') LIKE ?3 ESCAPE '\\' OR COALESCE(c.name, '') LIKE ?3 ESCAPE '\\')
+               {cursor_clause}
+             ORDER BY {order_clause}
+             LIMIT ?5"
+        );
+
+        let rows = sqlx::query(&sql)
+            .bind(account_id)
+            .bind(chat_id.unwrap_or(""))
+            .bind(q_pattern)
+            .bind(cursor_ts.unwrap_or(0))
+            .bind(capped_limit)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(MediaHubItem {
+                account_id: row.try_get("account_id")?,
+                message_id: row.try_get("message_id")?,
+                chat_id: row.try_get("chat_id")?,
+                chat_name: row.try_get("chat_name")?,
+                sender_name: row.try_get("sender_name")?,
+                msg_type: row.try_get("msg_type")?,
+                body: row.try_get("body")?,
+                media_ref: row.try_get("media_ref")?,
+                file_name: row.try_get("file_name")?,
+                file_size_bytes: row.try_get("file_size")?,
+                mime_type: row.try_get("mime_type")?,
+                duration_s: row.try_get("duration_s")?,
+                timestamp: row.try_get("timestamp")?,
+            });
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Messages CRUD + View-Once / Ephemeral enforcement (F2-07)
+    // -------------------------------------------------------------------------
+
     /// Idempotent message upsert keyed by `(account_id, message_id)` (FR-007, FR-009).
+    /// Enforces F2-07: view-once messages are NEVER persisted locally.
     pub async fn upsert_message(&self, msg: &Message) -> Result<(), StorageError> {
+        if msg.is_view_once {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
         Self::upsert_message_with_tx(&mut tx, msg).await?;
         tx.commit().await?;
@@ -306,9 +845,13 @@ impl Storage {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         msg: &Message,
     ) -> Result<(), StorageError> {
+        // F2-07 hard defense-in-depth: never persist view-once content locally.
+        if msg.is_view_once {
+            return Ok(());
+        }
         sqlx::query(
-            "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 0, ?24)
              ON CONFLICT(account_id, message_id) DO UPDATE SET
                msg_type = excluded.msg_type,
                body = excluded.body,
@@ -322,7 +865,13 @@ impl Storage {
                quoted_id = COALESCE(excluded.quoted_id, messages.quoted_id),
                quoted_sender = COALESCE(excluded.quoted_sender, messages.quoted_sender),
                quoted_body = COALESCE(excluded.quoted_body, messages.quoted_body),
-               reaction = COALESCE(excluded.reaction, messages.reaction)",
+               reaction = COALESCE(excluded.reaction, messages.reaction),
+               is_starred = MAX(messages.is_starred, excluded.is_starred),
+               file_name = COALESCE(excluded.file_name, messages.file_name),
+               file_size = COALESCE(excluded.file_size, messages.file_size),
+               mime_type = COALESCE(excluded.mime_type, messages.mime_type),
+               duration_s = COALESCE(excluded.duration_s, messages.duration_s),
+               expires_at = COALESCE(excluded.expires_at, messages.expires_at)",
         )
         .bind(&msg.account_id)
         .bind(&msg.message_id)
@@ -342,13 +891,17 @@ impl Storage {
         .bind(&msg.quoted_sender)
         .bind(&msg.quoted_body)
         .bind(&msg.reaction)
+        .bind(if msg.is_starred { 1i64 } else { 0i64 })
+        .bind(&msg.file_name)
+        .bind(msg.file_size)
+        .bind(&msg.mime_type)
+        .bind(msg.duration_s)
+        .bind(msg.expires_at)
         .execute(&mut **tx)
         .await?;
         Ok(())
     }
 
-    /// Updates chat metadata from an incoming/outgoing message without overwriting
-    /// existing contact names with raw JIDs or clobbering `is_pinned` / `is_archived` (B-01).
     async fn upsert_chat_from_message_with_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         msg: &Message,
@@ -420,10 +973,6 @@ impl Storage {
         Ok(())
     }
 
-    /// Atomically processes an incoming/outbound message event inside a single SQLite
-    /// transaction: checks/inserts `seen_events`, upserts message, updates chat metadata
-    /// without clobbering pin/archive/name (B-01), and advances `sync_cursors` (B-02).
-    /// Returns `Ok(true)` if newly processed, `Ok(false)` if already seen.
     pub async fn process_incoming_message_tx(
         &self,
         account_id: &str,
@@ -433,6 +982,9 @@ impl Storage {
         contact_name: Option<&str>,
         is_active_chat: bool,
     ) -> Result<bool, StorageError> {
+        if msg.is_view_once {
+            return Ok(false);
+        }
         let mut tx = self.pool.begin().await?;
 
         let seen_res = sqlx::query(
@@ -468,7 +1020,6 @@ impl Storage {
         Ok(true)
     }
 
-    /// Atomically processes a message edit/revoke event inside a single SQLite transaction (B-02).
     pub async fn process_message_mutation_tx(
         &self,
         account_id: &str,
@@ -476,6 +1027,9 @@ impl Storage {
         seen_at_ts: i64,
         msg: &Message,
     ) -> Result<bool, StorageError> {
+        if msg.is_view_once {
+            return Ok(false);
+        }
         let mut tx = self.pool.begin().await?;
 
         let seen_res = sqlx::query(
@@ -497,7 +1051,6 @@ impl Storage {
         Ok(true)
     }
 
-    /// Resets unread count to 0 when the user opens a chat.
     pub async fn mark_chat_read(
         &self,
         account_id: &str,
@@ -511,7 +1064,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Paginated conversation history capped at 50 messages per page (FR-007).
+    /// Paginated conversation history capped at `MAX_PAGE_SIZE` messages per page.
     pub async fn list_messages(
         &self,
         account_id: &str,
@@ -523,9 +1076,9 @@ impl Storage {
         let safe_offset = offset.max(0);
 
         let rows = sqlx::query(
-            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at
              FROM messages
-             WHERE account_id = ?1 AND chat_id = ?2
+             WHERE account_id = ?1 AND chat_id = ?2 AND is_view_once = 0
              ORDER BY timestamp DESC
              LIMIT ?3 OFFSET ?4",
         )
@@ -538,34 +1091,44 @@ impl Storage {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(Message {
-                account_id: row.try_get("account_id")?,
-                message_id: row.try_get("message_id")?,
-                chat_id: row.try_get("chat_id")?,
-                direction: MessageDirection::from_str_lossy(
-                    &row.try_get::<String, _>("direction")?,
-                ),
-                msg_type: row.try_get("msg_type")?,
-                body: row.try_get("body")?,
-                media_ref: row.try_get("media_ref")?,
-                ack: row.try_get("ack")?,
-                timestamp: row.try_get("timestamp")?,
-                is_edited: row.try_get::<i64, _>("is_edited")? != 0,
-                is_revoked: row.try_get::<i64, _>("is_revoked")? != 0,
-                sender_jid: row.try_get("sender_jid")?,
-                sender_name: row.try_get("sender_name")?,
-                sender_phone: row.try_get("sender_phone")?,
-                quoted_id: row.try_get("quoted_id")?,
-                quoted_sender: row.try_get("quoted_sender")?,
-                quoted_body: row.try_get("quoted_body")?,
-                reaction: row.try_get("reaction")?,
-            });
+            out.push(Self::row_to_message(&row)?);
         }
         out.reverse();
         Ok(out)
     }
 
-    /// Parameterized local search across cached messages for a single account (FR-013, BOLA-safe).
+    /// Keyset-paginated older messages (`timestamp < before_ts`) for fast large-chat scrolling (§3.7).
+    pub async fn list_messages_before(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        before_ts: i64,
+        limit: i64,
+    ) -> Result<Vec<Message>, StorageError> {
+        let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
+        let rows = sqlx::query(
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at
+             FROM messages
+             WHERE account_id = ?1 AND chat_id = ?2 AND is_view_once = 0 AND timestamp < ?3
+             ORDER BY timestamp DESC
+             LIMIT ?4",
+        )
+        .bind(account_id)
+        .bind(chat_id)
+        .bind(before_ts)
+        .bind(capped_limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(Self::row_to_message(&row)?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Parameterized local LIKE search across cached messages (FR-013, BOLA-safe).
     pub async fn search_messages(
         &self,
         account_id: &str,
@@ -576,9 +1139,9 @@ impl Storage {
         let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
 
         let rows = sqlx::query(
-            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at
              FROM messages
-             WHERE account_id = ?1 AND body LIKE ?2 ESCAPE '\\'
+             WHERE account_id = ?1 AND is_view_once = 0 AND body LIKE ?2 ESCAPE '\\'
              ORDER BY timestamp DESC
              LIMIT ?3",
         )
@@ -590,33 +1153,80 @@ impl Storage {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(Message {
-                account_id: row.try_get("account_id")?,
-                message_id: row.try_get("message_id")?,
-                chat_id: row.try_get("chat_id")?,
-                direction: MessageDirection::from_str_lossy(
-                    &row.try_get::<String, _>("direction")?,
-                ),
-                msg_type: row.try_get("msg_type")?,
-                body: row.try_get("body")?,
-                media_ref: row.try_get("media_ref")?,
-                ack: row.try_get("ack")?,
-                timestamp: row.try_get("timestamp")?,
-                is_edited: row.try_get::<i64, _>("is_edited")? != 0,
-                is_revoked: row.try_get::<i64, _>("is_revoked")? != 0,
-                sender_jid: row.try_get("sender_jid")?,
-                sender_name: row.try_get("sender_name")?,
-                sender_phone: row.try_get("sender_phone")?,
-                quoted_id: row.try_get("quoted_id")?,
-                quoted_sender: row.try_get("quoted_sender")?,
-                quoted_body: row.try_get("quoted_body")?,
-                reaction: row.try_get("reaction")?,
-            });
+            out.push(Self::row_to_message(&row)?);
         }
         Ok(out)
     }
 
-    /// Records a WebSocket event ID for idempotent dedupe. Returns `true` if the event is new.
+    /// Full-text search via `messages_fts` (SQLite FTS5) with safe phrase escaping (§3.7, F2-07).
+    pub async fn search_messages_fts(
+        &self,
+        account_id: &str,
+        query_text: &str,
+        exclude_locked: bool,
+        limit: i64,
+    ) -> Result<Vec<Message>, StorageError> {
+        let terms: Vec<String> = query_text
+            .split_whitespace()
+            .map(|tok| {
+                let clean: String = tok
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                clean
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\"{s}\"*"))
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = terms.join(" AND ");
+        let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
+
+        let lock_clause = if exclude_locked {
+            "AND COALESCE(c.is_locked, 0) = 0"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT m.account_id, m.message_id, m.chat_id, m.direction, m.msg_type, m.body, m.media_ref, m.ack, m.timestamp, m.is_edited, m.is_revoked, m.sender_jid, m.sender_name, m.sender_phone, m.quoted_id, m.quoted_sender, m.quoted_body, m.reaction, m.is_starred, m.file_name, m.file_size, m.mime_type, m.duration_s, m.is_view_once, m.expires_at
+             FROM messages_fts f
+             INNER JOIN messages m ON m.account_id = f.account_id AND m.message_id = f.message_id
+             LEFT JOIN chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
+             WHERE f.account_id = ?1
+               AND messages_fts MATCH ?2
+               AND m.is_view_once = 0
+               {lock_clause}
+             ORDER BY m.timestamp DESC
+             LIMIT ?3"
+        );
+
+        let rows = sqlx::query(&sql)
+            .bind(account_id)
+            .bind(fts_query)
+            .bind(capped_limit)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(Self::row_to_message(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// F2-07: Deletes locally expired ephemeral messages (FTS5 delete trigger removes index rows automatically).
+    pub async fn purge_expired_messages(&self, now_ts: i64) -> Result<u64, StorageError> {
+        let deleted =
+            sqlx::query("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1")
+                .bind(now_ts)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        Ok(deleted)
+    }
+
     pub async fn record_seen_event(
         &self,
         account_id: &str,
@@ -664,7 +1274,6 @@ impl Storage {
         Ok(row.map(|r| r.get::<i64, _>("last_synced_ts")))
     }
 
-    /// Prunes messages and seen_events older than `retention_days` (PRD Bagian 10).
     pub async fn prune_older_than(&self, retention_days: i64) -> Result<u64, StorageError> {
         let cutoff = Utc::now().timestamp() - retention_days.max(1) * 86_400;
         let msg_del = sqlx::query("DELETE FROM messages WHERE timestamp < ?1")
@@ -764,6 +1373,20 @@ mod tests {
         }
     }
 
+    fn sample_account(id: &str, inst: &str, me_id: Option<&str>) -> Account {
+        Account {
+            id: id.into(),
+            instance_id: inst.into(),
+            session_name: "default".into(),
+            me_id: me_id.map(str::to_string),
+            display_name: Some("Uji".into()),
+            status: "WORKING".into(),
+            engine_name: Some("GOWS".into()),
+            read_only: false,
+            updated_at: Utc::now(),
+        }
+    }
+
     #[tokio::test]
     async fn duplicate_me_id_across_instances_is_blocked() {
         let storage = Storage::open_in_memory().await.unwrap();
@@ -776,31 +1399,23 @@ mod tests {
             .await
             .unwrap();
 
-        let acc1 = Account {
-            id: "acc-1".into(),
-            instance_id: "inst-1".into(),
-            session_name: "default".into(),
-            me_id: Some("6281234567890@c.us".into()),
-            display_name: Some("Pribadi".into()),
-            status: "WORKING".into(),
-            engine_name: Some("NOWEB".into()),
-            read_only: false,
-            updated_at: Utc::now(),
-        };
-        storage.upsert_account(&acc1).await.unwrap();
+        storage
+            .upsert_account(&sample_account(
+                "acc-1",
+                "inst-1",
+                Some("6280000000001@c.us"),
+            ))
+            .await
+            .unwrap();
 
-        let acc2 = Account {
-            id: "acc-2".into(),
-            instance_id: "inst-2".into(),
-            session_name: "default".into(),
-            me_id: Some("6281234567890@c.us".into()),
-            display_name: Some("Duplikat".into()),
-            status: "WORKING".into(),
-            engine_name: Some("WEBJS".into()),
-            read_only: false,
-            updated_at: Utc::now(),
-        };
-        let err = storage.upsert_account(&acc2).await.unwrap_err();
+        let err = storage
+            .upsert_account(&sample_account(
+                "acc-2",
+                "inst-2",
+                Some("6280000000001@c.us"),
+            ))
+            .await
+            .unwrap_err();
         assert!(matches!(err, StorageError::DuplicatePhoneNumber(_)));
     }
 
@@ -812,39 +1427,24 @@ mod tests {
             .await
             .unwrap();
         storage
-            .upsert_account(&Account {
-                id: "acc-1".into(),
-                instance_id: "inst-1".into(),
-                session_name: "default".into(),
-                me_id: Some("6281111111111@c.us".into()),
-                display_name: None,
-                status: "WORKING".into(),
-                engine_name: Some("GOWS".into()),
-                read_only: false,
-                updated_at: Utc::now(),
-            })
+            .upsert_account(&sample_account(
+                "acc-1",
+                "inst-1",
+                Some("6280000000002@c.us"),
+            ))
             .await
             .unwrap();
 
         let msg = Message {
             account_id: "acc-1".into(),
             message_id: "msg-001".into(),
-            chat_id: "6282222222222@c.us".into(),
+            chat_id: "6280000000003@c.us".into(),
             direction: MessageDirection::Inbound,
             msg_type: "text".into(),
             body: "Halo dunia".into(),
-            media_ref: None,
             ack: 1,
             timestamp: Utc::now().timestamp(),
-            is_edited: false,
-            is_revoked: false,
-            sender_jid: None,
-            sender_name: None,
-            sender_phone: None,
-            quoted_id: None,
-            quoted_sender: None,
-            quoted_body: None,
-            reaction: None,
+            ..Default::default()
         };
 
         let mut new_count = 0usize;
@@ -861,7 +1461,7 @@ mod tests {
         assert_eq!(new_count, 1);
 
         let msgs = storage
-            .list_messages("acc-1", "6282222222222@c.us", 50, 0)
+            .list_messages("acc-1", "6280000000003@c.us", 50, 0)
             .await
             .unwrap();
         assert_eq!(msgs.len(), 1);
@@ -875,17 +1475,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .upsert_account(&Account {
-                id: "acc-1".into(),
-                instance_id: "inst-1".into(),
-                session_name: "default".into(),
-                me_id: None,
-                display_name: None,
-                status: "WORKING".into(),
-                engine_name: None,
-                read_only: false,
-                updated_at: Utc::now(),
-            })
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
             .await
             .unwrap();
 
@@ -897,23 +1487,13 @@ mod tests {
                 direction: MessageDirection::Inbound,
                 msg_type: "text".into(),
                 body: "Kontrak proyek WahaDesk".into(),
-                media_ref: None,
                 ack: 2,
                 timestamp: Utc::now().timestamp(),
-                is_edited: false,
-                is_revoked: false,
-                sender_jid: None,
-                sender_name: None,
-                sender_phone: None,
-                quoted_id: None,
-                quoted_sender: None,
-                quoted_body: None,
-                reaction: None,
+                ..Default::default()
             })
             .await
             .unwrap();
 
-        // SQLi payload must not drop tables or return unauthorized rows
         let sqli = storage
             .search_messages("acc-1", "' OR 1=1; DROP TABLE messages; --", 50)
             .await
@@ -926,7 +1506,6 @@ mod tests {
             .unwrap();
         assert_eq!(normal.len(), 1);
 
-        // FR-017 wipe
         storage.delete_account_and_data("acc-1").await.unwrap();
         let after_wipe = storage.list_messages("acc-1", "c1", 50, 0).await.unwrap();
         assert!(after_wipe.is_empty());
@@ -940,32 +1519,25 @@ mod tests {
             .await
             .unwrap();
         storage
-            .upsert_account(&Account {
-                id: "acc-1".into(),
-                instance_id: "inst-1".into(),
-                session_name: "default".into(),
-                me_id: Some("6281111111111@c.us".into()),
-                display_name: None,
-                status: "WORKING".into(),
-                engine_name: Some("GOWS".into()),
-                read_only: false,
-                updated_at: Utc::now(),
-            })
+            .upsert_account(&sample_account(
+                "acc-1",
+                "inst-1",
+                Some("6280000000004@c.us"),
+            ))
             .await
             .unwrap();
 
         storage
             .upsert_chat(&Chat {
                 account_id: "acc-1".into(),
-                chat_id: "6289999999999@s.whatsapp.net".into(),
+                chat_id: "6280000000005@s.whatsapp.net".into(),
                 name: "Joko Contoh".into(),
                 unread_count: 2,
                 last_message_ts: Some(100),
                 last_message_preview: Some("Pesan lama".into()),
-                picture_ref: None,
                 is_archived: true,
                 is_pinned: true,
-                is_channel: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -973,22 +1545,13 @@ mod tests {
         let inbound = Message {
             account_id: "acc-1".into(),
             message_id: "m-new".into(),
-            chat_id: "6289999999999@s.whatsapp.net".into(),
+            chat_id: "6280000000005@s.whatsapp.net".into(),
             direction: MessageDirection::Inbound,
             msg_type: "text".into(),
             body: "Halo baru".into(),
-            media_ref: None,
             ack: 1,
             timestamp: 200,
-            is_edited: false,
-            is_revoked: false,
-            sender_jid: None,
-            sender_name: None,
-            sender_phone: None,
-            quoted_id: None,
-            quoted_sender: None,
-            quoted_body: None,
-            reaction: None,
+            ..Default::default()
         };
 
         let processed = storage
@@ -1013,47 +1576,26 @@ mod tests {
         let msg = Message {
             account_id: "missing-acc".into(),
             message_id: "m-retry".into(),
-            chat_id: "6283333333333@s.whatsapp.net".into(),
+            chat_id: "6280000000006@s.whatsapp.net".into(),
             direction: MessageDirection::Inbound,
             msg_type: "text".into(),
             body: "Uji rollback".into(),
-            media_ref: None,
             ack: 1,
             timestamp: 300,
-            is_edited: false,
-            is_revoked: false,
-            sender_jid: None,
-            sender_name: None,
-            sender_phone: None,
-            quoted_id: None,
-            quoted_sender: None,
-            quoted_body: None,
-            reaction: None,
+            ..Default::default()
         };
 
-        // Fails due to missing account FK -> transaction rolls back
         let res = storage
             .process_incoming_message_tx("missing-acc", "evt-retry-1", 300, &msg, None, false)
             .await;
         assert!(res.is_err());
 
-        // Now create the account and replay the exact same event_id -> must succeed as new!
         storage
             .upsert_instance(&sample_instance("inst-1"))
             .await
             .unwrap();
         storage
-            .upsert_account(&Account {
-                id: "missing-acc".into(),
-                instance_id: "inst-1".into(),
-                session_name: "default".into(),
-                me_id: None,
-                display_name: None,
-                status: "WORKING".into(),
-                engine_name: None,
-                read_only: false,
-                updated_at: Utc::now(),
-            })
+            .upsert_account(&sample_account("missing-acc", "inst-1", None))
             .await
             .unwrap();
 
@@ -1062,5 +1604,290 @@ mod tests {
             .await
             .unwrap();
         assert!(replayed);
+    }
+
+    #[tokio::test]
+    async fn gerbang_f2_favorites_mute_labels_persist_across_reopen_and_legacy_upgrade_backs_up() {
+        let dir = std::env::temp_dir().join(format!("wahadesk_f2_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("cache.db");
+
+        // 1) Simulate a legacy pre-0004 database (only migrations 0001..0003)
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../migrations/0001_initial_schema.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../migrations/0002_chat_flags.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../migrations/0003_message_sender_quote.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            // Insert dummy legacy migration records matching sqlx migrator checksums
+            let migrator = sqlx::migrate!("./migrations");
+            for m in migrator.iter().take(3) {
+                sqlx::query(
+                    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?1, ?2, 1, ?3, 1)",
+                )
+                .bind(m.version)
+                .bind(&*m.description)
+                .bind(&*m.checksum)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            pool.close().await;
+        }
+
+        // 2) Open with Storage::open -> must create automatic pre-v4 backup AND run migration 0004!
+        {
+            let storage = Storage::open(&db_path).await.unwrap();
+            let has_backup = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains(".pre_v4_"));
+            assert!(has_backup, "Automatic pre-migration backup must be created");
+
+            storage
+                .upsert_instance(&sample_instance("inst-1"))
+                .await
+                .unwrap();
+            storage
+                .upsert_account(&sample_account(
+                    "acc-1",
+                    "inst-1",
+                    Some("6280000000010@c.us"),
+                ))
+                .await
+                .unwrap();
+
+            // Verify 7 seeded default labels (F2-02)
+            let labels = storage.list_labels("acc-1").await.unwrap();
+            assert_eq!(labels.len(), 7);
+            assert_eq!(labels[0].name, "Pesanan baru");
+            assert!(labels.iter().all(|l| l.is_local));
+
+            storage
+                .upsert_chat(&Chat {
+                    account_id: "acc-1".into(),
+                    chat_id: "6280000000011@s.whatsapp.net".into(),
+                    name: "Klien Uji".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            storage
+                .set_chat_favorite("acc-1", "6280000000011@s.whatsapp.net", true)
+                .await
+                .unwrap();
+            storage
+                .set_chat_muted("acc-1", "6280000000011@s.whatsapp.net", Some(-1))
+                .await
+                .unwrap();
+            let assigned = storage
+                .toggle_chat_label("acc-1", "6280000000011@s.whatsapp.net", &labels[0].id)
+                .await
+                .unwrap();
+            assert!(assigned);
+        }
+
+        // 3) Reopen fresh Storage instance (simulating app restart) -> verify state survives!
+        {
+            let reopened = Storage::open(&db_path).await.unwrap();
+            let chat = reopened
+                .get_chat("acc-1", "6280000000011@s.whatsapp.net")
+                .await
+                .unwrap()
+                .expect("chat persists after restart");
+            assert!(chat.is_favorite);
+            assert_eq!(chat.muted_until, Some(-1));
+            assert!(chat.is_muted_at(Utc::now().timestamp()));
+
+            let lbl_map = reopened.list_chat_labels_map("acc-1").await.unwrap();
+            assert_eq!(
+                lbl_map.get("6280000000011@s.whatsapp.net"),
+                Some(&vec!["Pesanan baru".to_string()])
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f2_07_view_once_never_stored_and_expired_ephemeral_purged_from_fts() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: "c-ephem".into(),
+                name: "Uji Privasi".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // View-once message must be silently dropped and never stored
+        let vo = Message {
+            account_id: "acc-1".into(),
+            message_id: "m-vo".into(),
+            chat_id: "c-ephem".into(),
+            direction: MessageDirection::Inbound,
+            msg_type: "image".into(),
+            body: "rahasia-sekali-lihat".into(),
+            timestamp: 1_000,
+            is_view_once: true,
+            ..Default::default()
+        };
+        storage.upsert_message(&vo).await.unwrap();
+        assert!(storage
+            .list_messages("acc-1", "c-ephem", 50, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .search_messages_fts("acc-1", "rahasia", true, 50)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Ephemeral message is indexed before expiry, then purged from both messages and FTS after expiry
+        let ephem = Message {
+            account_id: "acc-1".into(),
+            message_id: "m-ephem".into(),
+            chat_id: "c-ephem".into(),
+            direction: MessageDirection::Inbound,
+            msg_type: "text".into(),
+            body: "kode sementara unik alpha99".into(),
+            timestamp: 1_000,
+            expires_at: Some(1_500),
+            ..Default::default()
+        };
+        storage.upsert_message(&ephem).await.unwrap();
+        let before = storage
+            .search_messages_fts("acc-1", "alpha99", true, 50)
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 1);
+
+        let purged = storage.purge_expired_messages(1_600).await.unwrap();
+        assert_eq!(purged, 1);
+
+        let after_msgs = storage
+            .list_messages("acc-1", "c-ephem", 50, 0)
+            .await
+            .unwrap();
+        assert!(after_msgs.is_empty());
+        let after_fts = storage
+            .search_messages_fts("acc-1", "alpha99", true, 50)
+            .await
+            .unwrap();
+        assert!(after_fts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn media_hub_global_excludes_locked_chats_and_sorts_cleanly() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: "c-open".into(),
+                name: "Terbuka".into(),
+                is_locked: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: "c-locked".into(),
+                name: "Terkunci".into(),
+                is_locked: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        storage
+            .upsert_message(&Message {
+                account_id: "acc-1".into(),
+                message_id: "d1".into(),
+                chat_id: "c-open".into(),
+                msg_type: "document".into(),
+                body: "Invoice_A.pdf".into(),
+                file_name: Some("Invoice_A.pdf".into()),
+                file_size: Some(20_480),
+                timestamp: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        storage
+            .upsert_message(&Message {
+                account_id: "acc-1".into(),
+                message_id: "d2".into(),
+                chat_id: "c-locked".into(),
+                msg_type: "document".into(),
+                body: "Rahasia.pdf".into(),
+                file_name: Some("Rahasia.pdf".into()),
+                file_size: Some(99_999),
+                timestamp: 200,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let global_docs = storage
+            .list_media_hub_items(
+                "acc-1",
+                None,
+                MediaHubTabKind::Documents,
+                None,
+                MediaHubSort::SizeDesc,
+                None,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(global_docs.len(), 1);
+        assert_eq!(global_docs[0].message_id, "d1");
+        assert_eq!(global_docs[0].chat_name, "Terbuka");
+        assert_eq!(global_docs[0].file_size_bytes, Some(20_480));
     }
 }

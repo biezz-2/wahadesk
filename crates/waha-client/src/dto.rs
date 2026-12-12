@@ -94,6 +94,7 @@ impl ChatOverviewDto {
             is_archived: self.archived,
             is_pinned: self.pinned,
             is_channel,
+            ..Default::default()
         }
     }
 }
@@ -131,6 +132,18 @@ pub struct MessageDto {
     pub quoted_body: Option<String>,
     #[serde(default)]
     pub reaction: Option<String>,
+    #[serde(rename = "fileName", default)]
+    pub file_name: Option<String>,
+    #[serde(rename = "fileSize", default)]
+    pub file_size: Option<i64>,
+    #[serde(rename = "mimeType", default)]
+    pub mime_type: Option<String>,
+    #[serde(rename = "durationS", default)]
+    pub duration_s: Option<i64>,
+    #[serde(rename = "isViewOnce", default)]
+    pub is_view_once: bool,
+    #[serde(rename = "expiresAt", default)]
+    pub expires_at: Option<i64>,
 }
 
 impl MessageDto {
@@ -163,6 +176,13 @@ impl MessageDto {
             quoted_sender: self.quoted_sender.filter(|s| !s.is_empty()),
             quoted_body: self.quoted_body.filter(|s| !s.is_empty()),
             reaction: self.reaction.filter(|s| !s.is_empty()),
+            is_starred: false,
+            file_name: self.file_name.filter(|s| !s.is_empty()),
+            file_size: self.file_size,
+            mime_type: self.mime_type.filter(|s| !s.is_empty()),
+            duration_s: self.duration_s,
+            is_view_once: self.is_view_once,
+            expires_at: self.expires_at.filter(|ts| *ts > 0),
         }
     }
 }
