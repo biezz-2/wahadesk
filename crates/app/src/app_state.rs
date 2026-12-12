@@ -13,8 +13,8 @@ use crate::ui::{
 use crate::voice::VoiceRecorder;
 use crate::worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
 use wahadesk_core::{
-    Account, Chat, ConnectionKind, ConnectionTestResult, Message, MessageDirection, SecurityEvent,
-    WahaInstance,
+    Account, Chat, ConnectionKind, ConnectionTestResult, EngineCapabilities, EngineHealth,
+    FeatureFlags, Message, MessageDirection, SecurityEvent, WahaInstance,
 };
 use wahadesk_storage::DEFAULT_RETENTION_DAYS;
 use wahadesk_waha_client::{SendOutcome, WsAuthMode};
@@ -110,6 +110,17 @@ pub(crate) struct WahaDeskApp {
     pub(crate) media_hub_tab: MediaHubTab,
     pub(crate) media_viewer: crate::ui::media_viewer::InAppMediaViewer,
     pub(crate) show_design_sheet: bool,
+
+    // F3 / §3.3 / §3.6 state: capabilities, engine health, feature flags, rail popovers
+    pub(crate) feature_flags: FeatureFlags,
+    pub(crate) engine_health: EngineHealth,
+    pub(crate) engine_capabilities: EngineCapabilities,
+    pub(crate) sync_progress: Option<f32>,
+    pub(crate) show_assistant_rail_icon: bool,
+    pub(crate) assistant_activation_open: bool,
+    pub(crate) profile_popover_open: bool,
+    pub(crate) profile_popover_anchor: egui::Pos2,
+    pub(crate) last_sync_ts: Option<i64>,
 }
 
 impl WahaDeskApp {
@@ -190,6 +201,15 @@ impl WahaDeskApp {
             media_hub_tab: MediaHubTab::Media,
             media_viewer: crate::ui::media_viewer::InAppMediaViewer::default(),
             show_design_sheet: false,
+            feature_flags: FeatureFlags::default(),
+            engine_health: EngineHealth::Connecting,
+            engine_capabilities: EngineCapabilities::embedded_go(),
+            sync_progress: None,
+            show_assistant_rail_icon: true,
+            assistant_activation_open: false,
+            profile_popover_open: false,
+            profile_popover_anchor: egui::pos2(64.0, 820.0),
+            last_sync_ts: None,
         }
     }
 
@@ -280,7 +300,37 @@ impl WahaDeskApp {
             media_hub_tab: preset.media_hub_tab,
             media_viewer: crate::ui::media_viewer::InAppMediaViewer::default(),
             show_design_sheet: preset.show_design_sheet,
+            feature_flags: FeatureFlags::default(),
+            engine_health: EngineHealth::Healthy,
+            engine_capabilities: EngineCapabilities::embedded_go(),
+            sync_progress: if preset.bootstrapping {
+                Some(0.42)
+            } else {
+                None
+            },
+            show_assistant_rail_icon: true,
+            assistant_activation_open: false,
+            profile_popover_open: false,
+            profile_popover_anchor: egui::pos2(64.0, 820.0),
+            last_sync_ts: Some(Local::now().timestamp()),
         }
+    }
+
+    /// F3-05: Enforces the "Stay logged in" checkbox when the desktop window closes.
+    /// Returns `true` if a non-persistent session cleanup was triggered.
+    pub(crate) fn handle_exit_cleanup(&mut self) -> bool {
+        if self.stay_logged_in {
+            return false;
+        }
+        let accounts: Vec<String> = self.accounts.iter().map(|a| a.id.clone()).collect();
+        for acc_id in accounts {
+            self.send_cmd(AppCommand::LogoutAccount { account_id: acc_id });
+        }
+        self.selected_account_id = None;
+        self.selected_chat_id = None;
+        self.chats.clear();
+        self.messages.clear();
+        true
     }
 
     pub(crate) fn send_cmd(&mut self, cmd: AppCommand) {
@@ -555,6 +605,7 @@ impl WahaDeskApp {
                     {
                         self.selected_account_id = Some(account_id);
                         self.chats = chats;
+                        self.last_sync_ts = Some(Local::now().timestamp());
                     }
                 }
                 AppEvent::MessagesLoaded {
@@ -724,6 +775,17 @@ impl WahaDeskApp {
                     }
                 }
                 AppEvent::WsStatusChanged { instance_id, state } => {
+                    self.engine_health = match &state {
+                        WsConnectionState::Connected => EngineHealth::Healthy,
+                        WsConnectionState::Reconnecting {
+                            attempt,
+                            backoff_secs,
+                        } => EngineHealth::Reconnecting {
+                            attempt: *attempt,
+                            next_in_s: *backoff_secs as u32,
+                        },
+                        WsConnectionState::Disconnected => EngineHealth::Offline,
+                    };
                     self.ws_states.insert(instance_id, state);
                 }
                 AppEvent::SendResult { outcome, .. } => {
@@ -940,6 +1002,10 @@ impl eframe::App for WahaDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.render_ui(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.handle_exit_cleanup();
+    }
 }
 
 impl WahaDeskApp {
@@ -964,7 +1030,7 @@ impl WahaDeskApp {
             return;
         }
 
-        // Screen 2: WhatsApp Web — Loading (Sinkronisasi) during initial bootstrap
+        // Screen 05: WhatsApp Web — Loading (Sinkronisasi) during initial bootstrap (F3-06)
         if self.bootstrapping {
             egui::CentralPanel::default()
                 .frame(
@@ -975,7 +1041,8 @@ impl WahaDeskApp {
                 .show(ctx, |ui| {
                     crate::ui::login_loading::render_loading_screen(
                         ui,
-                        "Menyinkronkan sesi, kontak, dan pesan lokal Anda...",
+                        self.sync_progress,
+                        "Jangan tutup jendela ini. Pesan Anda sedang diunduh.",
                     );
                 });
             return;
@@ -1019,6 +1086,11 @@ impl WahaDeskApp {
                 crate::ui::login_loading::LoginAction::OpenRemoteSettings => {
                     self.nav_tab = NavTab::Settings;
                     self.settings_section = SettingsSection::AccountsAndDevices;
+                }
+                crate::ui::login_loading::LoginAction::OpenHelp => {
+                    ctx.open_url(egui::OpenUrl::new_tab(
+                        "https://faq.whatsapp.com/1317564962315842",
+                    ));
                 }
                 crate::ui::login_loading::LoginAction::CancelToChats => {
                     self.explicit_qr_mode = false;
@@ -1076,25 +1148,38 @@ impl WahaDeskApp {
             .filter(|c| c.is_channel || c.chat_id.ends_with("@newsletter"))
             .count();
         let archived_count = self.chats.iter().filter(|c| c.is_archived).count();
-        let account_initial = self
+        let account_name = self
             .current_account()
             .and_then(|a| a.display_name.as_deref().or(Some(a.session_name.as_str())))
-            .and_then(|s| s.chars().next())
-            .unwrap_or('A')
-            .to_uppercase()
+            .unwrap_or("Anda")
             .to_string();
+        let account_photo = self
+            .current_account()
+            .and_then(|a| a.me_id.as_deref())
+            .and_then(|jid| self.avatar_textures.get(jid));
+        let show_calls_tab =
+            self.feature_flags.calls_audio && self.engine_capabilities.supports_any_calls();
 
         match crate::ui::nav_rail::render_nav_rail(
             ctx,
-            self.nav_tab,
-            total_unread,
-            unviewed_statuses,
-            channels_count,
-            archived_count,
-            &account_initial,
+            &crate::ui::nav_rail::NavRailParams {
+                active_tab: self.nav_tab,
+                total_unread,
+                unviewed_status_count: unviewed_statuses,
+                channels_count,
+                archived_count,
+                account_name: &account_name,
+                account_photo,
+                engine_health: &self.engine_health,
+                show_assistant_icon: self.show_assistant_rail_icon,
+                assistant_enabled: self.feature_flags.assistant,
+                show_calls_tab,
+                profile_popover_open: self.profile_popover_open,
+            },
         ) {
             crate::ui::nav_rail::NavRailAction::SelectTab(tab) => {
                 self.nav_tab = tab;
+                self.profile_popover_open = false;
                 if tab == NavTab::Settings {
                     self.right_drawer = RightDrawerMode::None;
                     self.send_cmd(AppCommand::LoadSecurityEvents);
@@ -1107,6 +1192,17 @@ impl WahaDeskApp {
             }
             crate::ui::nav_rail::NavRailAction::OpenMediaHub => {
                 self.media_hub_open = true;
+            }
+            crate::ui::nav_rail::NavRailAction::ClickAssistant => {
+                if self.feature_flags.assistant {
+                    self.nav_tab = NavTab::Assistant;
+                } else {
+                    self.assistant_activation_open = true;
+                }
+            }
+            crate::ui::nav_rail::NavRailAction::ToggleProfilePopover(pos) => {
+                self.profile_popover_anchor = pos;
+                self.profile_popover_open = !self.profile_popover_open;
             }
             crate::ui::nav_rail::NavRailAction::None => {}
         }
@@ -1141,8 +1237,165 @@ impl WahaDeskApp {
         match self.nav_tab {
             NavTab::Settings => self.render_settings_view(ctx),
             NavTab::Status => self.render_status_tab(ctx),
+            NavTab::Assistant | NavTab::Calls => {
+                self.render_chats_view(ctx);
+            }
             NavTab::Chats | NavTab::Channels | NavTab::Communities | NavTab::Archived => {
                 self.render_chats_view(ctx);
+            }
+        }
+
+        // F3-08: Assistant Activation Modal when clicked while assistant is disabled
+        if self.assistant_activation_open {
+            egui::Window::new("Asisten WahaDesk")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(theme::rich_semibold(
+                        "Asisten AI WahaDesk saat ini nonaktif",
+                        15.0,
+                        theme::TEXT_BRIGHT,
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(theme::rich_regular(
+                        "Kompatibel OpenAI & Anthropic (atau model lokal Ollama/LM Studio). Seluruh alat tulis nonaktif secara default, dan chat terkunci selalu dikecualikan.",
+                        13.0,
+                        theme::TEXT_SECONDARY,
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Buka Setelan Asisten").clicked() {
+                            self.assistant_activation_open = false;
+                            self.nav_tab = NavTab::Settings;
+                            self.settings_section = SettingsSection::General;
+                        }
+                        if ui.button("Sembunyikan Ikon di Rail").clicked() {
+                            self.show_assistant_rail_icon = false;
+                            self.assistant_activation_open = false;
+                        }
+                        if ui.button("Tutup").clicked() {
+                            self.assistant_activation_open = false;
+                        }
+                    });
+                });
+        }
+
+        // F3-07 & D1: Profile, Multi-Account & Connection Status Popover from Rail Avatar
+        if self.profile_popover_open {
+            let mut close_pop = false;
+            let mut switch_acc: Option<String> = None;
+            let mut open_accounts = false;
+            egui::Area::new(egui::Id::new("rail_profile_status_popover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(
+                    72.0,
+                    (self.profile_popover_anchor.y - 230.0).max(20.0),
+                ))
+                .show(ctx, |ui| {
+                    let resp = egui::Frame::new()
+                        .fill(theme::BG_POPOVER)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(270.0);
+                            ui.label(theme::rich_semibold(
+                                &account_name,
+                                14.5,
+                                theme::TEXT_BRIGHT,
+                            ));
+                            let health_lbl = match &self.engine_health {
+                                EngineHealth::Healthy => "Terhubung (Sehat)".to_string(),
+                                EngineHealth::Connecting => "Menyambungkan...".to_string(),
+                                EngineHealth::Reconnecting { attempt, next_in_s } => {
+                                    format!("Mencoba ulang #{attempt} ({next_in_s} dtk)")
+                                }
+                                EngineHealth::Syncing { progress_pct } => match progress_pct {
+                                    Some(p) => format!("Menyinkronkan ({p}%)"),
+                                    None => "Menyinkronkan pesan...".to_string(),
+                                },
+                                EngineHealth::Offline => "Offline (Tidak ada internet)".to_string(),
+                                EngineHealth::LoggedOut => "Perangkat keluar".to_string(),
+                                EngineHealth::TemporaryBan { .. } => {
+                                    "Akun dibatasi sementara".to_string()
+                                }
+                                EngineHealth::EngineCrashed => "Mesin berhenti".to_string(),
+                            };
+                            ui.label(theme::rich_regular(
+                                format!("Status: {health_lbl}"),
+                                12.0,
+                                theme::TEXT_SECONDARY,
+                            ));
+                            if let Some(sync_ts) = self.last_sync_ts {
+                                if let Some(dt) = Local.timestamp_opt(sync_ts, 0).single() {
+                                    ui.label(theme::rich_regular(
+                                        format!("Sinkron terakhir: {}", dt.format("%H:%M:%S")),
+                                        11.5,
+                                        theme::TEXT_DIM,
+                                    ));
+                                }
+                            }
+                            ui.add_space(8.0);
+                            if self.accounts.len() > 1 {
+                                ui.label(theme::rich_medium(
+                                    "Ganti Akun",
+                                    11.5,
+                                    theme::TEXT_SECONDARY,
+                                ));
+                                for acc in &self.accounts {
+                                    let active = self.selected_account_id.as_deref()
+                                        == Some(acc.id.as_str());
+                                    let lbl =
+                                        acc.display_name.as_deref().unwrap_or(&acc.session_name);
+                                    if ui.selectable_label(active, lbl).clicked() {
+                                        switch_acc = Some(acc.id.clone());
+                                        close_pop = true;
+                                    }
+                                }
+                                ui.add_space(6.0);
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Kelola Akun").clicked() {
+                                    open_accounts = true;
+                                    close_pop = true;
+                                }
+                                if ui.small_button("Salin Diagnostik").clicked() {
+                                    let diag = format!(
+                                        "WahaDesk v0.2.0 | health={:?} | remote={} | accounts={}",
+                                        self.engine_health,
+                                        self.engine_capabilities.remote_waha,
+                                        self.accounts.len()
+                                    );
+                                    ctx.copy_text(diag);
+                                    self.banner_info =
+                                        Some("Log diagnostik tersensor disalin.".into());
+                                    close_pop = true;
+                                }
+                            });
+                        });
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        || (ui.input(|i| i.pointer.any_click())
+                            && !resp.response.rect.contains(
+                                ui.input(|i| i.pointer.interact_pos().unwrap_or_default()),
+                            ))
+                    {
+                        close_pop = true;
+                    }
+                });
+            if let Some(aid) = switch_acc {
+                self.selected_account_id = Some(aid.clone());
+                self.selected_chat_id = None;
+                self.messages.clear();
+                self.send_cmd(AppCommand::SelectAccount { account_id: aid });
+            }
+            if open_accounts {
+                self.nav_tab = NavTab::Settings;
+                self.settings_section = SettingsSection::AccountsAndDevices;
+            }
+            if close_pop {
+                self.profile_popover_open = false;
             }
         }
 
@@ -1399,6 +1652,26 @@ mod tests {
         );
         assert!(hub_app.media_hub_open);
         assert_eq!(hub_app.media_hub_tab, MediaHubTab::Documents);
+    }
+
+    #[test]
+    fn f3_05_stay_logged_in_false_clears_session_on_exit() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(
+            ctx,
+            DemoConfig {
+                screen: DemoScreen::Chat,
+            },
+        );
+        assert!(app.stay_logged_in);
+        assert!(!app.handle_exit_cleanup());
+        assert!(!app.chats.is_empty());
+
+        app.stay_logged_in = false;
+        assert!(app.handle_exit_cleanup());
+        assert!(app.selected_account_id.is_none());
+        assert!(app.chats.is_empty());
+        assert!(app.messages.is_empty());
     }
 
     #[test]

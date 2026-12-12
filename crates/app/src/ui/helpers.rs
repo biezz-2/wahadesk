@@ -14,7 +14,9 @@ pub(crate) const BG_BUBBLE_IN: egui::Color32 = BUBBLE_IN;
 pub(crate) const TEXT_MUTED: egui::Color32 = TEXT_SECONDARY;
 
 pub(crate) fn build_qr_texture(ctx: &egui::Context, qr_raw: &str) -> Option<egui::TextureHandle> {
-    let code = QrCode::new(qr_raw.as_bytes()).ok()?;
+    let code = QrCode::with_error_correction_level(qr_raw.as_bytes(), qrcode::EcLevel::H)
+        .or_else(|_| QrCode::new(qr_raw.as_bytes()))
+        .ok()?;
     let width = code.width();
     let quiet = 4usize;
     let scale = 6usize;

@@ -6,19 +6,18 @@ pub enum LoginAction {
     None,
     RefreshQr,
     OpenRemoteSettings,
+    OpenHelp,
     CancelToChats,
 }
 
-/// Screen 1: WhatsApp Web — Login (Light Mode 1440x900)
-/// Exact FigCraft layout:
-/// - Canvas: #FCF5EB
-/// - Top Header: 64px, pad [16, 40], Brand Lockup (32x32 green emblem + "WahaDesk")
-/// - Center Wrapper: vertical gap 24px
-///   - Download Promo Card: 880x90, #FFFFFF, 1px #111B21 border, radius 25
-///   - Main Login Card: 880x364, #FFFFFF, 1px #111B21 border, radius 25, pad [44, 52], gap 48
-///     - Left: "Scan to log in" + Steps 1-2-3 circular outlined badges + "Stay logged in on this device" + "Gunakan WAHA Remote >"
-///     - Right: 228x228 QR box + Refresh / Kembali buttons
-///   - Login Footer: E2EE lock caption
+/// Screen 01: WhatsApp Web — Login (Light Mode 1440x900) — F3-02, F3-03, F3-04
+/// - Canvas: `#FCF5EB`
+/// - Header: 64px (`pad 16/40`), emblem `32x32` + wordmark `#25D366`
+/// - Promo Card: `880x90`, `r=24`, `#FFFFFF`, stroke `1px #111B21`, `pad 20/32`, badge `48x48 #D9FDD3 r=12`, btn `132x44 #25D366 r=22`
+/// - Login Card: `880x364`, `r=24`, `pad 44/52`, `gap 48`
+///   - Left `486px`: "Scan to log in" 30px, subheading `#54656F`, 3 steps `24x24`, "Butuh bantuan? ↗" `#008069`, "Gunakan WAHA Remote ›"
+///   - Right `240px`: QR `240x240` stroke `#E9EDEF` `r=12`, optional center badge `48x48` (ECC H), checkbox `18x18 #008069`, refresh button
+/// - Footer: 2 lines with `Icon::Lock`
 pub fn render_login_screen(
     ui: &mut egui::Ui,
     session_name: &str,
@@ -34,7 +33,7 @@ pub fn render_login_screen(
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
-            // 1. Login Top Header (64px)
+            // F3-02: Login Top Header (64px, pad 16/40)
             egui::Frame::new()
                 .fill(LOGIN_BG)
                 .inner_margin(egui::Margin::symmetric(40, 16))
@@ -47,21 +46,16 @@ pub fn render_login_screen(
                             egui::Sense::hover(),
                         );
                         ui.painter()
-                            .circle_filled(rect.center(), 16.0, ACCENT_GREEN);
+                            .circle_filled(rect.center(), 16.0, BRAND_WA_GREEN);
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
                             "W",
-                            egui::FontId::proportional(17.0),
+                            font_bold(16.0),
                             egui::Color32::WHITE,
                         );
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("WahaDesk")
-                                .strong()
-                                .size(20.0)
-                                .color(ACCENT_GREEN),
-                        );
+                        ui.add_space(8.0);
+                        ui.label(rich_bold("WahaDesk", 20.0, BRAND_WA_GREEN));
 
                         if has_other_connected {
                             ui.with_layout(
@@ -69,11 +63,11 @@ pub fn render_login_screen(
                                 |ui| {
                                     if ui
                                         .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Kembali ke Chat")
-                                                    .size(13.0)
-                                                    .color(LOGIN_TEXT),
-                                            )
+                                            egui::Button::new(rich_medium(
+                                                "Kembali ke Chat",
+                                                13.0,
+                                                LOGIN_TEXT,
+                                            ))
                                             .fill(LOGIN_CARD)
                                             .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
                                             .corner_radius(egui::CornerRadius::same(18))
@@ -89,31 +83,35 @@ pub fn render_login_screen(
                     });
                 });
 
-            // 2. Center Wrapper
+            // Center Wrapper
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    ui.add_space(16.0);
+                    ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
-                        let card_w = (ui.available_width() - 80.0).clamp(620.0, 880.0);
+                        let card_w = (ui.available_width() - 80.0).clamp(620.0, LOGIN_CARD_W);
+                        let radius = LOGIN_CARD_RADIUS as u8;
 
-                        // Download / Embedded Info Promo Card (880x90)
+                        // F3-03: Promo Card (880x90, r=24, #FFFFFF, stroke 1px #111B21, pad 20/32)
                         egui::Frame::new()
                             .fill(LOGIN_CARD)
-                            .corner_radius(egui::CornerRadius::same(25))
+                            .corner_radius(egui::CornerRadius::same(radius))
                             .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
                             .inner_margin(egui::Margin::symmetric(32, 20))
                             .show(ui, |ui| {
                                 ui.set_width(card_w - 64.0);
+                                ui.set_min_height(50.0);
                                 ui.horizontal(|ui| {
                                     let (ic, _) = ui.allocate_exact_size(
-                                        egui::vec2(44.0, 44.0),
+                                        egui::vec2(48.0, 48.0),
                                         egui::Sense::hover(),
                                     );
-                                    ui.painter().circle_filled(
-                                        ic.center(),
-                                        22.0,
-                                        egui::Color32::from_rgb(0xE7, 0xFC, 0xE3),
+                                    ui.painter().rect_filled(ic, 12.0, ACTIVE_PILL_TEXT);
+                                    ui.painter().rect_stroke(
+                                        ic,
+                                        12.0,
+                                        egui::Stroke::new(1.0_f32, LOGIN_BORDER),
+                                        egui::StrokeKind::Inside,
                                     );
                                     paint_icon(
                                         ui,
@@ -124,37 +122,33 @@ pub fn render_login_screen(
                                         ),
                                         LOGIN_TEXT,
                                     );
-                                    ui.add_space(14.0);
+                                    ui.add_space(16.0);
                                     ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("WahaDesk Desktop Native")
-                                                .strong()
-                                                .size(16.0)
-                                                .color(LOGIN_TEXT),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Terhubung langsung secara lokal tanpa Docker, atau gunakan server WAHA Remote.",
-                                            )
-                                            .size(13.0)
-                                            .color(LOGIN_SUBTEXT),
-                                        );
+                                        ui.label(rich_semibold(
+                                            "WahaDesk Desktop untuk Windows",
+                                            15.5,
+                                            LOGIN_TEXT,
+                                        ));
+                                        ui.label(rich_regular(
+                                            "Klien tidak resmi — berjalan lokal tanpa Docker atau terhubung ke WAHA Remote.",
+                                            13.0,
+                                            LOGIN_SUBTEXT,
+                                        ));
                                     });
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
                                                 .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("WAHA Remote")
-                                                            .strong()
-                                                            .size(13.0)
-                                                            .color(LOGIN_TEXT),
-                                                    )
-                                                    .fill(ACCENT_GREEN)
+                                                    egui::Button::new(rich_semibold(
+                                                        "WAHA Remote",
+                                                        13.0,
+                                                        LOGIN_TEXT,
+                                                    ))
+                                                    .fill(BRAND_WA_GREEN)
                                                     .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
                                                     .corner_radius(egui::CornerRadius::same(22))
-                                                    .min_size(egui::vec2(148.0, 44.0)),
+                                                    .min_size(egui::vec2(132.0, 44.0)),
                                                 )
                                                 .clicked()
                                             {
@@ -167,10 +161,10 @@ pub fn render_login_screen(
 
                         ui.add_space(24.0);
 
-                        // Main Login Card (880x364)
+                        // F3-04: Main Login Card (880x364, r=24, pad 44/52, gap 48)
                         egui::Frame::new()
                             .fill(LOGIN_CARD)
-                            .corner_radius(egui::CornerRadius::same(25))
+                            .corner_radius(egui::CornerRadius::same(radius))
                             .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
                             .inner_margin(egui::Margin::symmetric(52, 44))
                             .show(ui, |ui| {
@@ -178,35 +172,31 @@ pub fn render_login_screen(
                                 ui.set_min_height(276.0);
 
                                 ui.horizontal_top(|ui| {
-                                    // Left column: heading + steps 1-2-3
+                                    // Left column (486px target)
+                                    let left_w = (card_w - 104.0 - LOGIN_QR_SIZE - 48.0).clamp(260.0, 486.0);
                                     ui.vertical(|ui| {
-                                        let left_w = (card_w - 104.0 - 276.0).max(260.0);
                                         ui.set_width(left_w);
 
-                                        ui.label(
-                                            egui::RichText::new("Scan to log in")
-                                                .size(30.0)
-                                                .color(LOGIN_TEXT),
-                                        );
+                                        ui.label(rich_regular("Scan to log in", 30.0, LOGIN_TEXT));
                                         ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "Sesi: {session_name} • Hubungkan WhatsApp Anda"
-                                            ))
-                                            .size(13.5)
-                                            .color(LOGIN_SUBTEXT),
-                                        );
-                                        ui.add_space(22.0);
+                                        ui.label(rich_regular(
+                                            format!(
+                                                "Sesi: {session_name} · Tautkan perangkat WhatsApp Anda dengan aman."
+                                            ),
+                                            14.0,
+                                            LOGIN_SUBTEXT,
+                                        ));
+                                        ui.add_space(24.0);
 
                                         let steps = [
-                                            ("1", "Buka WhatsApp di telepon Anda"),
+                                            ("1", "Buka WhatsApp di kamera/telepon Anda"),
                                             (
                                                 "2",
-                                                "Ketuk Menu (⋮) di Android, atau Pengaturan di iPhone",
+                                                "Ketuk Menu atau Pengaturan lalu pilih Perangkat tertaut",
                                             ),
                                             (
                                                 "3",
-                                                "Ketuk Perangkat tertaut, lalu Tautkan perangkat dan arahkan ke QR ini",
+                                                "Ketuk Tautkan perangkat dan arahkan ke kode QR di samping",
                                             ),
                                         ];
                                         for (num, text) in steps {
@@ -217,42 +207,49 @@ pub fn render_login_screen(
                                                 );
                                                 ui.painter().circle_stroke(
                                                     r.center(),
-                                                    11.0_f32,
-                                                    egui::Stroke::new(
-                                                        1.2_f32,
-                                                        egui::Color32::from_rgb(0x86, 0x96, 0xA0),
-                                                    ),
+                                                    11.5_f32,
+                                                    egui::Stroke::new(1.0_f32, LOGIN_BORDER),
                                                 );
                                                 ui.painter().text(
                                                     r.center(),
                                                     egui::Align2::CENTER_CENTER,
                                                     num,
-                                                    egui::FontId::proportional(12.0),
+                                                    font_medium(12.0),
                                                     LOGIN_TEXT,
                                                 );
-                                                ui.add_space(10.0);
+                                                ui.add_space(12.0);
                                                 ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(text)
-                                                            .size(15.0)
-                                                            .color(LOGIN_TEXT),
-                                                    )
+                                                    egui::Label::new(rich_regular(
+                                                        text, 15.0, LOGIN_TEXT,
+                                                    ))
                                                     .wrap(),
                                                 );
                                             });
-                                            ui.add_space(12.0);
+                                            ui.add_space(14.0);
                                         }
 
-                                        ui.add_space(12.0);
+                                        ui.add_space(10.0);
                                         if ui
                                             .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(
-                                                        "Gunakan WAHA Remote (HTTPS)  >",
-                                                    )
-                                                    .size(13.5)
-                                                    .color(ACCENT_TEAL),
-                                                )
+                                                egui::Button::new(rich_medium(
+                                                    "Butuh bantuan? ↗",
+                                                    13.5,
+                                                    BRAND_TEAL_DARK,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = LoginAction::OpenHelp;
+                                        }
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(rich_semibold(
+                                                    "Gunakan WAHA Remote ›",
+                                                    13.5,
+                                                    LOGIN_TEXT,
+                                                ))
                                                 .frame(false),
                                             )
                                             .clicked()
@@ -261,68 +258,119 @@ pub fn render_login_screen(
                                         }
                                     });
 
-                                    ui.add_space(40.0);
+                                    ui.add_space(48.0);
 
-                                    // Right column: 228x228 QR box
+                                    // Right column (240px): QR 240x240 + center badge 48x48 + checkbox 18x18 #008069 + refresh
                                     ui.vertical_centered(|ui| {
-                                        if let Some(tex) = qr_texture {
-                                            egui::Frame::new()
-                                                .fill(egui::Color32::WHITE)
-                                                .corner_radius(egui::CornerRadius::same(12))
-                                                .stroke(egui::Stroke::new(
-                                                    1.0_f32,
-                                                    egui::Color32::from_rgb(0xE2, 0xE6, 0xEA),
-                                                ))
-                                                .inner_margin(egui::Margin::same(8))
-                                                .show(ui, |ui| {
-                                                    ui.image((
+                                        ui.set_width(LOGIN_QR_SIZE + 16.0);
+                                        let qr_box_resp = egui::Frame::new()
+                                            .fill(egui::Color32::WHITE)
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_LIGHT_QR))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(ui, |ui| {
+                                                if let Some(tex) = qr_texture {
+                                                    let img_resp = ui.image((
                                                         tex.id(),
-                                                        egui::vec2(240.0, 240.0),
+                                                        egui::vec2(LOGIN_QR_SIZE, LOGIN_QR_SIZE),
                                                     ));
-                                                });
-                                        } else {
-                                            egui::Frame::new()
-                                                .fill(egui::Color32::from_rgb(0xF5, 0xF7, 0xF8))
-                                                .corner_radius(egui::CornerRadius::same(12))
-                                                .inner_margin(egui::Margin::same(12))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_size(egui::vec2(228.0, 228.0));
-                                                    ui.centered_and_justified(|ui| {
-                                                        ui.vertical_centered(|ui| {
-                                                            ui.spinner();
-                                                            ui.add_space(8.0);
-                                                            ui.label(
-                                                                egui::RichText::new("Memuat QR...")
-                                                                    .size(13.0)
-                                                                    .color(LOGIN_SUBTEXT),
-                                                            );
-                                                        });
-                                                    });
-                                                });
-                                        }
+                                                    // Optional 48x48 center emblem (safe with ECC Level H)
+                                                    let c = img_resp.rect.center();
+                                                    ui.painter().circle_filled(
+                                                        c,
+                                                        24.0,
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        c,
+                                                        20.0,
+                                                        LOGIN_BORDER,
+                                                    );
+                                                    ui.painter().text(
+                                                        c,
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "W",
+                                                        font_bold(18.0),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                } else {
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(LOGIN_QR_SIZE, LOGIN_QR_SIZE),
+                                                        egui::Layout::centered_and_justified(
+                                                            egui::Direction::TopDown,
+                                                        ),
+                                                        |ui| {
+                                                            ui.vertical_centered(|ui| {
+                                                                ui.add_space(92.0);
+                                                                ui.spinner();
+                                                                ui.add_space(8.0);
+                                                                ui.label(rich_regular(
+                                                                    "Memuat kode QR...",
+                                                                    13.0,
+                                                                    LOGIN_SUBTEXT,
+                                                                ));
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        let _ = qr_box_resp;
 
-                                        ui.add_space(12.0);
-                                        ui.checkbox(
-                                            stay_logged_in,
-                                            egui::RichText::new("Stay logged in on this device")
-                                                .size(13.0)
-                                                .color(LOGIN_TEXT),
-                                        );
+                                        ui.add_space(14.0);
+                                        // Custom 18x18 #008069 checkbox (F3-04 & F3-05)
+                                        ui.horizontal(|ui| {
+                                            let (cb_rect, cb_resp) = ui.allocate_exact_size(
+                                                egui::vec2(18.0, 18.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if *stay_logged_in {
+                                                ui.painter().rect_filled(
+                                                    cb_rect,
+                                                    4.0,
+                                                    BRAND_TEAL_DARK,
+                                                );
+                                                paint_icon(
+                                                    ui,
+                                                    Icon::Check,
+                                                    cb_rect.shrink(3.0),
+                                                    egui::Color32::WHITE,
+                                                );
+                                            } else {
+                                                ui.painter().rect_stroke(
+                                                    cb_rect,
+                                                    4.0,
+                                                    egui::Stroke::new(1.5_f32, LOGIN_SUBTEXT),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
+                                            ui.add_space(8.0);
+                                            let lbl_resp = ui
+                                                .add(
+                                                    egui::Label::new(rich_regular(
+                                                        "Tetap masuk di perangkat ini",
+                                                        13.0,
+                                                        LOGIN_TEXT,
+                                                    ))
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                            if cb_resp.clicked() || lbl_resp.clicked() {
+                                                *stay_logged_in = !*stay_logged_in;
+                                            }
+                                        });
+
                                         ui.add_space(10.0);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("↻ Segarkan QR")
-                                                        .size(12.5)
-                                                        .color(LOGIN_TEXT),
-                                                )
-                                                .fill(egui::Color32::from_rgb(0xF0, 0xF2, 0xF5))
-                                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xD1, 0xD7, 0xDB)))
-                                                .corner_radius(egui::CornerRadius::same(17))
-                                                .min_size(egui::vec2(138.0, 34.0)),
-                                            )
-                                            .clicked()
-                                        {
+                                        let ref_resp = ui.add(
+                                            egui::Button::new(rich_medium(
+                                                "Segarkan QR",
+                                                12.5,
+                                                LOGIN_TEXT,
+                                            ))
+                                            .fill(egui::Color32::from_rgb(0xF0, 0xF2, 0xF5))
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_LIGHT_QR))
+                                            .corner_radius(egui::CornerRadius::same(17))
+                                            .min_size(egui::vec2(138.0, 34.0)),
+                                        );
+                                        if ref_resp.clicked() {
                                             action = LoginAction::RefreshQr;
                                         }
                                     });
@@ -331,17 +379,21 @@ pub fn render_login_screen(
 
                         ui.add_space(24.0);
 
-                        // Login Footer
+                        // F3-04: 2-line Footer with Lock icon
+                        ui.label(rich_regular(
+                            "Klien desktop tidak resmi (WahaDesk). Pastikan akun sesuai kebijakan penggunaan Anda.",
+                            13.0,
+                            LOGIN_TEXT,
+                        ));
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             inline_icon(ui, Icon::Lock, 13.0, LOGIN_SUBTEXT);
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Pesan pribadi Anda terenkripsi secara end-to-end",
-                                )
-                                .size(12.5)
-                                .color(LOGIN_SUBTEXT),
-                            );
+                            ui.add_space(5.0);
+                            ui.label(rich_regular(
+                                "Pesan pribadi Anda terenkripsi secara end-to-end · Privasi Lokal",
+                                12.0,
+                                LOGIN_SUBTEXT,
+                            ));
                         });
                         ui.add_space(28.0);
                     });
@@ -351,19 +403,20 @@ pub fn render_login_screen(
     action
 }
 
-/// Screen 2: WhatsApp Web — Loading (Sinkronisasi)
-/// Exact FigCraft layout:
-/// - Canvas: #161717
-/// - Center stack (420x260, gap 18):
-///   - WA Logo Mark (56x56, #2A2F32, circle/rounded)
-///   - Progress Track (340x4, #2A2F32 track, #21C063 animated bar)
-///   - Title "WahaDesk" (#E9EDEF, 18px)
-///   - E2EE row (Lock icon + "Terenkripsi secara end-to-end")
-///   - Sync Subtitle (#8696A0, 13px)
-pub fn render_loading_screen(ui: &mut egui::Ui, subtitle: &str) {
+/// Screen 05: WhatsApp Web — Loading (Sinkronisasi) — F3-06
+/// - Canvas: `#161717`
+/// - Center stack (`420x260`, `gap 18`):
+///   - Logo `56x56` (`#2A2F32`, `r=14`, glyph `#8696A0`)
+///   - Progress track `340x4` (`#2A2F32`) with `#21C063` real progress (`Some(0..=1)`) or smooth indeterminate sweep
+///   - Title `"WahaDesk"` (`18px` SemiBold)
+///   - E2EE row (`Icon::Lock` + `"Terenkripsi secara end-to-end"`)
+///   - `"Jangan tutup jendela ini. Pesan Anda sedang diunduh."`
+pub fn render_loading_screen(ui: &mut egui::Ui, progress: Option<f32>, subtitle: &str) {
     let time = ui.input(|i| i.time) as f32;
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(33));
+    if progress.is_none() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
 
     egui::Frame::new()
         .fill(BG_SURFACE)
@@ -371,64 +424,81 @@ pub fn render_loading_screen(ui: &mut egui::Ui, subtitle: &str) {
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    // WA Logo Mark (56x56, #2A2F32)
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(logo_rect.center(), 28.0, BG_SELECTED);
-                    ui.painter().text(
-                        logo_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "W",
-                        egui::FontId::proportional(26.0),
-                        ACCENT_GREEN,
-                    );
-
-                    ui.add_space(22.0);
-
-                    // Progress Track (340x4, #2A2F32) + Animated #21C063 fill
-                    let (track_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(340.0, 4.0), egui::Sense::hover());
-                    ui.painter().rect_filled(track_rect, 2.0, BG_SELECTED);
-                    let frac = (time * 0.45) % 1.0;
-                    let bar_w = 110.0;
-                    let start_x = track_rect.left() + frac * (track_rect.width() + bar_w) - bar_w;
-                    let bar_rect = egui::Rect::from_min_max(
-                        egui::pos2(start_x.max(track_rect.left()), track_rect.top()),
-                        egui::pos2(
-                            (start_x + bar_w).min(track_rect.right()),
-                            track_rect.bottom(),
-                        ),
-                    );
-                    if bar_rect.width() > 0.0 {
-                        ui.painter().rect_filled(bar_rect, 2.0, ACCENT_GREEN);
-                    }
-
-                    ui.add_space(18.0);
-                    ui.label(
-                        egui::RichText::new("WahaDesk")
-                            .strong()
-                            .size(18.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        inline_icon(ui, Icon::Lock, 13.0, TEXT_SECONDARY);
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("Terenkripsi secara end-to-end")
-                                .size(12.5)
-                                .color(TEXT_SECONDARY),
+                ui.allocate_ui_with_layout(
+                    egui::vec2(420.0, 260.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        // Logo 56x56 (#2A2F32, r=14, glyph #8696A0)
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+                        ui.painter().rect_filled(logo_rect, 14.0, BG_SELECTED);
+                        ui.painter().text(
+                            logo_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "WD",
+                            font_bold(20.0),
+                            TEXT_SECONDARY,
                         );
-                    });
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(subtitle)
-                            .size(12.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                });
+
+                        ui.add_space(18.0);
+
+                        // Progress Track (340x4, #2A2F32) + #21C063 fill
+                        let (track_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(340.0, 4.0), egui::Sense::hover());
+                        ui.painter().rect_filled(track_rect, 2.0, BG_SELECTED);
+                        if let Some(pct) = progress {
+                            let clamped = pct.clamp(0.0, 1.0);
+                            let fill_w = track_rect.width() * clamped;
+                            if fill_w > 0.0 {
+                                let bar = egui::Rect::from_min_size(
+                                    track_rect.min,
+                                    egui::vec2(fill_w, track_rect.height()),
+                                );
+                                ui.painter().rect_filled(bar, 2.0, ACCENT_GREEN);
+                            }
+                        } else {
+                            let frac = (time * 0.45) % 1.0;
+                            let bar_w = 112.0;
+                            let start_x =
+                                track_rect.left() + frac * (track_rect.width() + bar_w) - bar_w;
+                            let bar_rect = egui::Rect::from_min_max(
+                                egui::pos2(start_x.max(track_rect.left()), track_rect.top()),
+                                egui::pos2(
+                                    (start_x + bar_w).min(track_rect.right()),
+                                    track_rect.bottom(),
+                                ),
+                            );
+                            if bar_rect.width() > 0.0 {
+                                ui.painter().rect_filled(bar_rect, 2.0, ACCENT_GREEN);
+                            }
+                        }
+
+                        ui.add_space(18.0);
+                        ui.label(rich_semibold("WahaDesk", 18.0, TEXT_PRIMARY));
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            inline_icon(ui, Icon::Lock, 13.0, TEXT_SECONDARY);
+                            ui.add_space(5.0);
+                            ui.label(rich_regular(
+                                "Terenkripsi secara end-to-end",
+                                12.5,
+                                TEXT_SECONDARY,
+                            ));
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(rich_regular(
+                            if subtitle.is_empty() {
+                                "Jangan tutup jendela ini. Pesan Anda sedang diunduh."
+                            } else {
+                                subtitle
+                            },
+                            12.5,
+                            TEXT_SECONDARY,
+                        ));
+                    },
+                );
             });
         });
 }

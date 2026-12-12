@@ -156,6 +156,11 @@ impl WahaDeskApp {
                     SettingsSection::General => {
                         ui.heading("General");
                         ui.add_space(10.0);
+                        ui.checkbox(
+                            &mut self.show_assistant_rail_icon,
+                            "Tampilkan ikon Asisten WahaDesk di bilah navigasi kiri (F3-08)",
+                        );
+                        ui.add_space(10.0);
                         ui.strong("Lokasi Penyimpanan Media & Stiker (di luar SQLite)");
                         ui.colored_label(
                             TEXT_MUTED,
