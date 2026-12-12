@@ -195,6 +195,11 @@ pub enum AppCommand {
         account_id: String,
         payload: StatusPostPayload,
     },
+    PostStatusMediaFile {
+        account_id: String,
+        path: PathBuf,
+        caption: String,
+    },
     LoadMediaHub {
         account_id: String,
         chat_id: Option<String>,
@@ -2151,6 +2156,78 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             }
                                             Err(e) => emit(AppEvent::Error(format!(
                                                 "Gagal mempublikasikan status: {e}"
+                                            ))),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::PostStatusMediaFile {
+                                account_id,
+                                path,
+                                caption,
+                            } => {
+                                let bytes = match tokio::fs::read(&path).await {
+                                    Ok(b) if b.len() <= MAX_MEDIA_BODY_BYTES => b,
+                                    Ok(_) => {
+                                        emit(AppEvent::Error(
+                                            "Ukuran file status melebihi batas maksimum.".into(),
+                                        ));
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal membaca berkas status: {e}"
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                let filename = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("status.bin")
+                                    .to_string();
+                                let ext = path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let (media_kind, mimetype) = match ext.as_str() {
+                                    "mp4" | "mov" | "webm" => ("video", "video/mp4"),
+                                    "png" => ("image", "image/png"),
+                                    "webp" => ("image", "image/webp"),
+                                    _ => ("image", "image/jpeg"),
+                                };
+                                use base64::Engine as _;
+                                let payload = StatusPostPayload::Media {
+                                    media_kind: media_kind.to_string(),
+                                    filename,
+                                    mimetype: mimetype.to_string(),
+                                    data_base64: base64::engine::general_purpose::STANDARD
+                                        .encode(&bytes),
+                                    caption,
+                                };
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        match client.post_status(&acc.session_name, &payload).await {
+                                            Ok(_) => {
+                                                emit(AppEvent::StatusNotice(
+                                                    "Status media berhasil dipublikasikan.".into(),
+                                                ));
+                                                if let Ok(list) =
+                                                    client.list_statuses(&acc.session_name).await
+                                                {
+                                                    emit(AppEvent::StatusesLoaded(list));
+                                                }
+                                            }
+                                            Err(e) => emit(AppEvent::Error(format!(
+                                                "Gagal mempublikasikan status media: {e}"
                                             ))),
                                         }
                                     }
