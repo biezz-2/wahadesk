@@ -150,7 +150,8 @@ impl WahaDeskApp {
                                     if ui.selectable_label(selected, text).clicked() {
                                         self.selected_account_id = Some(acc.id.clone());
                                         self.selected_chat_id = None;
-                                        self.messages.clear();
+                                        self.messages_cache.clear();
+                                        self.clear_active_messages();
                                         // Ganti akun: filter label & pencarian akun
                                         // lama tidak berlaku; label dimuat ulang
                                         // lewat SelectAccount di send_cmd.
@@ -674,15 +675,10 @@ impl WahaDeskApp {
                                 row_resp.hovered(),
                                 DUR_HOVER,
                             );
-                            let selected_t = anim_bool(
-                                ui.ctx(),
-                                egui::Id::new((
-                                    "wahadesk_chat_row_selected",
-                                    chat.chat_id.as_str(),
-                                )),
-                                is_selected,
-                                DUR_TAB,
-                            );
+                            // Seleksi tampil instan (tanpa fade masuk)
+                            // agar highlight + hilangnya badge unread
+                            // tidak terlambat; hover tetap fade.
+                            let selected_t = if is_selected { 1.0 } else { 0.0 };
                             if hover_t > 0.01 && selected_t < 0.99 {
                                 ui.painter().rect_filled(
                                     row_rect,
@@ -1033,6 +1029,9 @@ impl WahaDeskApp {
                     self.chat_options_opened_at = now_secs;
                 } else if let Some(cid) = clicked_chat_id {
                     self.open_chat(cid, window_focused);
+                    // Frame berikutnya segera: badge unread hilang dan
+                    // seleksi tampil tanpa menunggu input lain.
+                    ui.ctx().request_repaint();
                 }
             });
 

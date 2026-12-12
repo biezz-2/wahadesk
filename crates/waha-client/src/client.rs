@@ -778,6 +778,33 @@ impl WahaClient {
         Ok(parsed.id.unwrap_or_default())
     }
 
+    /// Read receipt WAHA resmi: tandai seluruh pesan chat dibaca.
+    /// POST /api/{session}/chats/{chatId}/messages/read
+    /// (docs waha.devlike.pro/docs/how-to/chats/).
+    pub async fn mark_chat_read(
+        &self,
+        session: &str,
+        chat_id: &str,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "chats", chat_id, "messages", "read"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        Ok(())
+    }
+
     pub async fn sync_chat_state(
         &self,
         session: &str,
@@ -878,6 +905,49 @@ mod tests {
         let sessions = client.list_sessions(true).await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].engine_name.as_deref(), Some("GOWS"));
+    }
+
+    #[tokio::test]
+    async fn mark_chat_read_posts_to_waha_read_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let _ = tx.send(req.lines().next().unwrap_or_default().to_string());
+                let body = "{}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let client = WahaClient::new(
+            &format!("http://{addr}"),
+            ConnectionKind::Local,
+            "test-key".into(),
+            None,
+        )
+        .unwrap();
+        client
+            .mark_chat_read("default", "628123@s.whatsapp.net")
+            .await
+            .unwrap();
+        let request_line = rx.await.unwrap();
+        assert!(
+            request_line.starts_with("POST /api/default/chats/"),
+            "request line: {request_line}"
+        );
+        assert!(
+            request_line.contains("/messages/read"),
+            "request line: {request_line}"
+        );
     }
 
     #[test]

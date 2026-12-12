@@ -379,6 +379,12 @@ impl WahaDeskApp {
                     .map(|c| c.is_locked)
                     .unwrap_or(false);
                 let locked_behind_pin = is_locked_chat && !self.unlocked_chats.contains(&chat_id);
+                // Guard P0: pesan aktif yang bukan milik chat terpilih
+                // tidak pernah dirender (kanvas kosong/skeleton saja).
+                if self.messages_chat_id.as_deref() != Some(chat_id.as_str()) {
+                    self.messages.clear();
+                    self.messages_chat_id = Some(chat_id.clone());
+                }
 
                 // F4-15: Only mark active chat read when window actually has OS focus and chat is unlocked
                 if Self::should_send_read_receipt(
@@ -391,6 +397,14 @@ impl WahaDeskApp {
                 ) {
                     if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
                         c.unread_count = 0;
+                    }
+                    // Jendela kembali fokus saat chat terbuka: kirim
+                    // read receipt nyata (sekali, karena unread kini 0).
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        self.send_cmd(AppCommand::MarkChatRead {
+                            account_id: acc_id,
+                            chat_id: chat_id.clone(),
+                        });
                     }
                 }
 
@@ -739,6 +753,7 @@ impl WahaDeskApp {
                                             self.unlocked_chats.insert(chat_id.clone());
                                             self.pin_input.clear();
                                             self.pin_error = None;
+                                            self.focus_composer_pending = true;
                                         } else {
                                             self.pin_error = Some(
                                                 "PIN salah. Coba lagi atau ubah PIN di Setelan."
@@ -896,6 +911,43 @@ impl WahaDeskApp {
                             });
                         }
                         ui.add_space(12.0);
+
+                        // Kanvas kosong yang jujur: skeleton halus saat
+                        // memuat, galat + petunjuk klik ulang saat gagal.
+                        // Tidak pernah bubble chat sebelumnya.
+                        if self.messages.is_empty() {
+                            if let Some(err) = self.messages_load_error.clone() {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(rich_regular(
+                                        format!("Gagal memuat pesan: {err}"),
+                                        13.0,
+                                        TEXT_SECONDARY,
+                                    ));
+                                    ui.label(rich_regular(
+                                        "Klik chat ini lagi untuk mencoba ulang.",
+                                        12.0,
+                                        TEXT_SECONDARY,
+                                    ));
+                                });
+                                ui.add_space(12.0);
+                            } else if self.awaiting_initial_messages {
+                                for (w, h) in [(220.0, 44.0), (300.0, 44.0), (180.0, 44.0)] {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(24.0);
+                                        let (r, _) = ui.allocate_exact_size(
+                                            egui::vec2(w, h),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            r,
+                                            10.0,
+                                            fade(BG_HOVER_SUBTLE, 0.55),
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                            }
+                        }
 
                         let max_bubble_w = (ui.available_width() * 0.66).clamp(240.0, BUBBLE_MAX_W);
                         let is_multi_party = is_group || is_channel;
@@ -2163,6 +2215,7 @@ impl WahaDeskApp {
                     &mut self.show_emoji_picker,
                     self.show_sticker_drawer,
                     self.feature_flags.assistant,
+                    &mut self.focus_composer_pending,
                 );
 
                 // F4-17: Keep per-chat draft synchronized live

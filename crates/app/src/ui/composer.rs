@@ -83,9 +83,12 @@ pub fn render_composer_bar(
     show_emoji_picker: &mut bool,
     show_sticker_drawer: bool,
     show_writing_help_btn: bool,
+    focus_pending: &mut bool,
 ) -> ComposerAction {
     let mut action = ComposerAction::None;
     let ctx = ui.ctx().clone();
+    // Fokus sekali setelah buka chat; baca-saja tidak pernah difokuskan.
+    let want_focus = std::mem::take(focus_pending) && !is_read_only;
     // Baca-saja: tray lampiran/emoji tidak boleh tampil sama sekali
     // (sebelumnya tray dirender sebelum cek read-only di bawah).
     if is_read_only {
@@ -420,7 +423,10 @@ pub fn render_composer_bar(
                                 .hint_text(rich_regular("Ketik pesan", 15.0, TEXT_SECONDARY))
                                 .font(font_regular(15.0)),
                         );
-                        input_focused = edit.has_focus();
+                        if want_focus && !sending_in_flight {
+                            edit.request_focus();
+                        }
+                        input_focused = edit.has_focus() || want_focus;
                         if edit.has_focus() && enter_without_shift && !composer_text.trim().is_empty()
                         {
                             // Remove trailing newline inserted by Enter before sending
