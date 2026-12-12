@@ -32,6 +32,7 @@ pub struct GroupInfoUiState {
 pub fn render_right_drawer(
     ctx: &egui::Context,
     mode: RightDrawerMode,
+    animated_width: f32,
     chat: Option<&Chat>,
     group_meta: Option<&GroupMetadata>,
     my_jid: Option<&str>,
@@ -50,7 +51,7 @@ pub fn render_right_drawer(
 
     egui::SidePanel::right("figcraft_right_drawer")
         .resizable(false)
-        .exact_width(RIGHT_DRAWER_W)
+        .exact_width(animated_width.max(1.0))
         .frame(
             egui::Frame::new()
                 .fill(BG_SURFACE)

@@ -94,6 +94,8 @@ pub(crate) struct WahaDeskApp {
     pub(crate) bootstrapping: bool,
     pub(crate) explicit_qr_mode: bool,
     pub(crate) right_drawer: RightDrawerMode,
+    /// Last non-None drawer mode, kept so the close slide can render content.
+    pub(crate) drawer_last_mode: RightDrawerMode,
     pub(crate) drawer_search_query: String,
     pub(crate) calendar: CalendarPickerState,
     pub(crate) chat_options_open: bool,
@@ -233,6 +235,7 @@ impl WahaDeskApp {
             bootstrapping: true,
             explicit_qr_mode: false,
             right_drawer: RightDrawerMode::None,
+            drawer_last_mode: RightDrawerMode::GroupInfo,
             drawer_search_query: String::new(),
             calendar: CalendarPickerState::default(),
             chat_options_open: false,
@@ -373,6 +376,11 @@ impl WahaDeskApp {
             bootstrapping: preset.bootstrapping,
             explicit_qr_mode: preset.explicit_qr_mode,
             right_drawer: preset.right_drawer,
+            drawer_last_mode: if preset.right_drawer == RightDrawerMode::None {
+                RightDrawerMode::GroupInfo
+            } else {
+                preset.right_drawer
+            },
             drawer_search_query: String::new(),
             calendar: preset.calendar,
             chat_options_open: preset.chat_options_open,
@@ -2805,15 +2813,30 @@ impl WahaDeskApp {
         }
 
         // Col 4: Right Drawer (412px, #161717) — Info Grup (Screen 04) or Cari Pesan + Kalender (Screens 10 & 11)
-        if !matches!(self.nav_tab, NavTab::Settings | NavTab::Status)
-            && self.right_drawer != RightDrawerMode::None
-        {
+        // WhatsApp-style drawer slide: 200 ms ease-out, content kept while closing.
+        if self.right_drawer != RightDrawerMode::None {
+            self.drawer_last_mode = self.right_drawer;
+        }
+        let drawer_open = !matches!(self.nav_tab, NavTab::Settings | NavTab::Status)
+            && self.right_drawer != RightDrawerMode::None;
+        let drawer_t = crate::ui::anim::anim_bool(
+            ctx,
+            egui::Id::new("right_drawer_slide"),
+            drawer_open,
+            crate::ui::anim::DUR_DRAWER,
+        );
+        if drawer_t > 0.01 {
+            let drawer_mode = if drawer_open {
+                self.right_drawer
+            } else {
+                self.drawer_last_mode
+            };
             let active_chat = self.current_chat().cloned();
             let active_meta = active_chat
                 .as_ref()
                 .and_then(|c| self.group_metadata.get(&c.chat_id))
                 .cloned();
-            if self.right_drawer == RightDrawerMode::GroupInfo {
+            if drawer_mode == RightDrawerMode::GroupInfo {
                 if let (Some(acc_id), Some(ch)) =
                     (self.selected_account_id.clone(), active_chat.as_ref())
                 {
@@ -2831,7 +2854,8 @@ impl WahaDeskApp {
                 .map(|s| s.to_string());
             match crate::ui::right_drawer::render_right_drawer(
                 ctx,
-                self.right_drawer,
+                drawer_mode,
+                crate::theme::RIGHT_DRAWER_W * drawer_t,
                 active_chat.as_ref(),
                 active_meta.as_ref(),
                 my_jid.as_deref(),
@@ -2874,6 +2898,41 @@ impl WahaDeskApp {
             NavTab::Calls => self.render_calls_tab(ctx),
             NavTab::Chats | NavTab::Channels | NavTab::Communities | NavTab::Archived => {
                 self.render_chats_view(ctx);
+            }
+        }
+
+        // WhatsApp-style tab crossfade: 160 ms fade over the content columns
+        // whenever the rail tab changes (rail itself stays solid).
+        {
+            let now = ctx.input(|i| i.time);
+            let tab_key = egui::Id::new("nav_tab_fade");
+            let (prev_tab, changed_at) = ctx.data_mut(|d| {
+                let entry = d.get_temp_mut_or_insert_with::<(NavTab, f64)>(tab_key, || {
+                    (self.nav_tab, now - 1.0)
+                });
+                if entry.0 != self.nav_tab {
+                    *entry = (self.nav_tab, now);
+                }
+                *entry
+            });
+            let _ = prev_tab;
+            let t = crate::ui::anim::entrance(ctx, changed_at, crate::ui::anim::DUR_TAB);
+            if t < 1.0 {
+                let screen = ctx.screen_rect();
+                let content = egui::Rect::from_min_max(
+                    egui::pos2(screen.left() + crate::theme::NAV_RAIL_W, screen.top()),
+                    screen.max,
+                );
+                let alpha = ((1.0 - t) * 255.0) as u8;
+                ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("nav_tab_fade_overlay"),
+                ))
+                .rect_filled(
+                    content,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0x16, 0x17, 0x17, alpha),
+                );
             }
         }
 
@@ -3540,12 +3599,7 @@ mod tests {
     #[test]
     fn demo_app_initializes_and_handles_send_without_worker() {
         let ctx = egui::Context::default();
-        let mut app = WahaDeskApp::new_demo(
-            ctx,
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
         assert!(!app.bootstrapping);
         assert!(app.selected_chat_id.is_some());
         let before = app.messages.len();
@@ -3565,29 +3619,14 @@ mod tests {
     #[test]
     fn demo_app_switches_screens_cleanly() {
         let ctx = egui::Context::default();
-        let login_app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::Login,
-            },
-        );
+        let login_app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Login));
         assert!(login_app.explicit_qr_mode);
         assert!(login_app.qr_texture.is_some());
 
-        let loading_app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::Loading,
-            },
-        );
+        let loading_app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Loading));
         assert!(loading_app.bootstrapping);
 
-        let hub_app = WahaDeskApp::new_demo(
-            ctx,
-            DemoConfig {
-                screen: DemoScreen::MediaHubDokumen,
-            },
-        );
+        let hub_app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::MediaHubDokumen));
         assert!(hub_app.media_hub_open);
         assert_eq!(hub_app.media_hub_tab, MediaHubTab::Documents);
     }
@@ -3595,12 +3634,7 @@ mod tests {
     #[test]
     fn f3_05_stay_logged_in_false_clears_session_on_exit() {
         let ctx = egui::Context::default();
-        let mut app = WahaDeskApp::new_demo(
-            ctx,
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
         assert!(app.stay_logged_in);
         assert!(!app.handle_exit_cleanup());
         assert!(!app.chats.is_empty());
@@ -3639,7 +3673,7 @@ mod tests {
             let ctx = egui::Context::default();
             crate::theme::configure_fonts(&ctx);
             crate::theme::apply_figcraft_dark_theme(&ctx);
-            let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig { screen });
+            let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(screen));
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -3668,12 +3702,7 @@ mod tests {
     #[test]
     fn f4_per_chat_drafts_persist_across_chat_switches() {
         let ctx = egui::Context::default();
-        let mut app = WahaDeskApp::new_demo(
-            ctx,
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
         let first_chat = app.selected_chat_id.clone().unwrap();
         let second_chat = app
             .chats
@@ -3700,12 +3729,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::configure_fonts(&ctx);
         crate::theme::apply_figcraft_dark_theme(&ctx);
-        let mut app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Chat));
         app.chats = crate::demo::generate_bulk_demo_chats(5_000);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -3748,12 +3772,8 @@ mod tests {
             let ctx = egui::Context::default();
             crate::theme::configure_fonts(&ctx);
             crate::theme::apply_figcraft_dark_theme(&ctx);
-            let mut app = WahaDeskApp::new_demo(
-                ctx.clone(),
-                DemoConfig {
-                    screen: DemoScreen::StatusBanner,
-                },
-            );
+            let mut app =
+                WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::StatusBanner));
             app.engine_health = health;
             app.unhealthy_since = Some(-10.0);
             let raw = egui::RawInput {
@@ -3774,12 +3794,7 @@ mod tests {
         crate::theme::configure_fonts(&ctx);
         crate::theme::apply_figcraft_dark_theme(&ctx);
 
-        let mut app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::InfoGrup,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::InfoGrup));
         let grup_demo_id = app.selected_chat_id.clone().unwrap();
         let meta = app
             .group_metadata
@@ -3847,12 +3862,7 @@ mod tests {
     fn f6_every_chat_menu_action_and_label_creation_works_with_zero_dummy_notify() {
         use crate::ui::overlays::ChatMenuAction;
         let ctx = egui::Context::default();
-        let mut app = WahaDeskApp::new_demo(
-            ctx,
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
         let cid = app.selected_chat_id.clone().unwrap();
 
         app.apply_chat_menu_action(ChatMenuAction::OpenGroupInfo);
@@ -3938,12 +3948,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::configure_fonts(&ctx);
         crate::theme::apply_figcraft_dark_theme(&ctx);
-        let mut app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Chat));
         // D2: Assistant MUST be disabled by default
         assert!(!app.feature_flags.assistant);
 
@@ -4003,12 +4008,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::configure_fonts(&ctx);
         crate::theme::apply_figcraft_dark_theme(&ctx);
-        let mut app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Chat));
         // §3.6: Calls MUST default OFF
         assert!(!app.feature_flags.calls_audio);
         assert!(!app.feature_flags.calls_video);
@@ -4085,12 +4085,7 @@ mod tests {
     fn f11_02_keyboard_shortcuts_ctrl_f_alt_arrows_and_esc() {
         let ctx = egui::Context::default();
         crate::theme::configure_fonts(&ctx);
-        let mut app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Chat));
         let initial_chat = app.selected_chat_id.clone();
         assert!(initial_chat.is_some());
 
@@ -4148,12 +4143,7 @@ mod tests {
     fn f11_03_app_lock_blocks_ui_until_argon2id_pin_verified() {
         let ctx = egui::Context::default();
         crate::theme::configure_fonts(&ctx);
-        let mut app = WahaDeskApp::new_demo(
-            ctx.clone(),
-            DemoConfig {
-                screen: DemoScreen::Chat,
-            },
-        );
+        let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Chat));
         app.local_pin_hash = Some(crate::pin_lock::hash_pin_argon2id("9042").unwrap());
         app.app_lock_enabled = true;
         app.app_locked = true;
