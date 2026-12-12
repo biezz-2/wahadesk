@@ -273,6 +273,16 @@ pub enum AppCommand {
     SelectChat {
         account_id: String,
         chat_id: String,
+        /// UI sudah menerapkan syarat fokus+terbuka+tidak terkunci
+        /// (should_send_read_receipt); worker tidak menandai dibaca
+        /// tanpa syarat ini.
+        send_read_receipt: bool,
+    },
+    /// Tandai dibaca + read receipt saja (tanpa reload pesan), mis.
+    /// jendela kembali fokus saat chat sudah terbuka.
+    MarkChatRead {
+        account_id: String,
+        chat_id: String,
     },
     StartNewChat {
         account_id: String,
@@ -516,10 +526,12 @@ impl std::fmt::Debug for AppCommand {
             Self::SelectChat {
                 account_id,
                 chat_id,
+                send_read_receipt,
             } => f
                 .debug_struct("SelectChat")
                 .field("account_id", account_id)
                 .field("chat_id", chat_id)
+                .field("send_read_receipt", send_read_receipt)
                 .finish(),
             _ => f.write_str("AppCommand(..)"),
         }
@@ -596,6 +608,12 @@ pub enum AppEvent {
         chat_id: String,
         messages: Vec<Message>,
         from_cache: bool,
+    },
+    /// Muat pesan gagal; UI menampilkan galat jujur, bukan pesan basi.
+    MessagesLoadFailed {
+        account_id: String,
+        chat_id: String,
+        error: String,
     },
     IncomingMessage {
         account_id: String,
@@ -718,7 +736,10 @@ impl ActiveWs {
 /// dihormati (dokumen tetap dokumen walau png, audio tetap audio walau
 /// m4a/opus, foto webp tidak jadi stiker); tanpa override, ekstensi
 /// menentukan jenis (mp4/gif = video/gif, bukan dokumen octet-stream).
-pub(crate) fn classify_media(ext: &str, kind_override: Option<&str>) -> (&'static str, &'static str) {
+pub(crate) fn classify_media(
+    ext: &str,
+    kind_override: Option<&str>,
+) -> (&'static str, &'static str) {
     fn mime_for_ext(ext: &str) -> &'static str {
         match ext {
             "jpg" | "jpeg" => "image/jpeg",
@@ -787,9 +808,7 @@ pub(crate) fn classify_media(ext: &str, kind_override: Option<&str>) -> (&'stati
         _ => match ext {
             "jpg" | "jpeg" | "png" | "webp" | "bmp" => ("image", mime_for_ext(ext)),
             "gif" => ("gif", "image/gif"),
-            "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "3gp" => {
-                ("video", mime_for_ext(ext))
-            }
+            "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "3gp" => ("video", mime_for_ext(ext)),
             "mp3" | "m4a" | "aac" | "flac" | "amr" => ("audio", mime_for_ext(ext)),
             "ogg" | "opus" | "wav" => ("voice", mime_for_ext(ext)),
             _ => ("document", mime_for_ext(ext)),
@@ -799,9 +818,7 @@ pub(crate) fn classify_media(ext: &str, kind_override: Option<&str>) -> (&'stati
 
 /// Payload `message.ack` dari engine: {"id","chatId","ack"} (varian
 /// snake_case WAHA remote juga diterima).
-pub(crate) fn parse_ack_payload(
-    payload: &serde_json::Value,
-) -> Option<(String, String, i64)> {
+pub(crate) fn parse_ack_payload(payload: &serde_json::Value) -> Option<(String, String, i64)> {
     let message_id = payload
         .get("id")
         .or_else(|| payload.get("messageId"))
@@ -815,9 +832,10 @@ pub(crate) fn parse_ack_payload(
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let ack = payload
-        .get("ack")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+    let ack = payload.get("ack").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })?;
     Some((chat_id, message_id, ack))
 }
 
@@ -862,6 +880,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
             let mut client_cache: HashMap<String, WahaClient> = HashMap::new();
             let mut active_account_id: Option<String> = None;
             let mut active_chat_id: Option<String> = None;
+            // Backfill chat aktif berjalan di latar; ganti chat
+            // membatalkannya agar tidak menahan perintah berikutnya.
+            let mut backfill_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut managed_media_dir: PathBuf = data_dir.join("media");
 
             loop {
@@ -894,6 +915,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             &acc_id,
                                             &chat_id,
                                             &emit,
+                                            false,
                                         )
                                         .await;
                                     }
@@ -934,6 +956,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         &acc_id,
                                         &chat_id,
                                         &emit,
+                                        false,
                                     )
                                     .await;
                                 }
@@ -1553,29 +1576,69 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                             AppCommand::SelectChat {
                                 account_id,
                                 chat_id,
+                                send_read_receipt,
                             } => {
                                 active_account_id = Some(account_id.clone());
                                 active_chat_id = Some(chat_id.clone());
-                                let _ = storage.mark_chat_read(&account_id, &chat_id).await;
-
-                                if let Ok(cached) = storage.list_messages(&account_id, &chat_id, 50, 0).await {
-                                    emit(AppEvent::MessagesLoaded {
+                                // Backfill chat sebelumnya dibatalkan:
+                                // tidak menahan SelectChat berikutnya.
+                                if let Some(task) = backfill_task.take() {
+                                    task.abort();
+                                }
+                                // Cache lokal dulu (instan), galat jujur
+                                // bila gagal — bukan diam/basi.
+                                match storage.list_messages(&account_id, &chat_id, 50, 0).await {
+                                    Ok(cached) => emit(AppEvent::MessagesLoaded {
                                         account_id: account_id.clone(),
                                         chat_id: chat_id.clone(),
                                         messages: cached,
                                         from_cache: true,
-                                    });
+                                    }),
+                                    Err(e) => emit(AppEvent::MessagesLoadFailed {
+                                        account_id: account_id.clone(),
+                                        chat_id: chat_id.clone(),
+                                        error: e.to_string(),
+                                    }),
                                 }
-
-                                backfill_chat(
-                                    &storage,
-                                    &keyring,
-                                    embedded_api_key.as_deref(),
-                                    &account_id,
-                                    &chat_id,
-                                    &emit,
-                                )
-                                .await;
+                                // Mark-read HANYA bila syarat UI terpenuhi
+                                // (fokus + terbuka + tidak terkunci).
+                                if send_read_receipt {
+                                    spawn_read_receipt(
+                                        storage.clone(),
+                                        keyring.clone(),
+                                        embedded_api_key.clone(),
+                                        account_id.clone(),
+                                        chat_id.clone(),
+                                        evt_tx.clone(),
+                                        ctx.clone(),
+                                    );
+                                }
+                                // Backfill remote di latar (head-of-line
+                                // blocking hilang); emit membangunkan UI
+                                // via request_repaint di closure emit.
+                                backfill_task = Some(spawn_backfill(
+                                    storage.clone(),
+                                    keyring.clone(),
+                                    embedded_api_key.clone(),
+                                    account_id,
+                                    chat_id,
+                                    evt_tx.clone(),
+                                    ctx.clone(),
+                                ));
+                            }
+                            AppCommand::MarkChatRead {
+                                account_id,
+                                chat_id,
+                            } => {
+                                spawn_read_receipt(
+                                    storage.clone(),
+                                    keyring.clone(),
+                                    embedded_api_key.clone(),
+                                    account_id,
+                                    chat_id,
+                                    evt_tx.clone(),
+                                    ctx.clone(),
+                                );
                             }
                             AppCommand::StartNewChat {
                                 account_id,
@@ -1698,6 +1761,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     &account_id,
                                                     &chat_id,
                                                     &emit,
+                                                    false,
                                                 )
                                                 .await;
                                             }
@@ -3921,7 +3985,71 @@ async fn handle_waha_ws_event<F>(
     }
 }
 
-async fn backfill_chat<F>(
+/// Backfill di task latar: perintah worker berikutnya (termasuk
+/// SelectChat chat lain) tidak menunggu jaringan. Pemanggil menyimpan
+/// JoinHandle dan meng-abort-nya saat ganti chat.
+#[allow(clippy::too_many_arguments)]
+fn spawn_backfill(
+    storage: Storage,
+    keyring: KeyringStore,
+    embedded_api_key: Option<String>,
+    account_id: String,
+    chat_id: String,
+    evt_tx: std_mpsc::Sender<AppEvent>,
+    ctx: egui::Context,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let emit = |ev: AppEvent| {
+            let _ = evt_tx.send(ev);
+            ctx.request_repaint();
+        };
+        backfill_chat(
+            &storage,
+            &keyring,
+            embedded_api_key.as_deref(),
+            &account_id,
+            &chat_id,
+            &emit,
+            true,
+        )
+        .await;
+    })
+}
+
+/// Read receipt di task latar agar klik chat tidak menunggu jaringan.
+#[allow(clippy::too_many_arguments)]
+fn spawn_read_receipt(
+    storage: Storage,
+    keyring: KeyringStore,
+    embedded_api_key: Option<String>,
+    account_id: String,
+    chat_id: String,
+    evt_tx: std_mpsc::Sender<AppEvent>,
+    ctx: egui::Context,
+) {
+    tokio::spawn(async move {
+        let emit = |ev: AppEvent| {
+            let _ = evt_tx.send(ev);
+            ctx.request_repaint();
+        };
+        send_read_receipt(
+            &storage,
+            &keyring,
+            embedded_api_key.as_deref(),
+            &account_id,
+            &chat_id,
+            &emit,
+        )
+        .await;
+    });
+}
+
+/// Tandai dibaca lokal + kirim read receipt nyata. Cabang capability:
+/// engine embedded memakai appstate `mark_read` (endpoints_f2.go),
+/// WAHA remote memakai endpoint resmi
+/// POST /api/{session}/chats/{chatId}/messages/read.
+/// Kegagalan dilaporkan jujur (StatusNotice), tidak diklaim sukses.
+async fn send_read_receipt<F>(
     storage: &Storage,
     keyring: &KeyringStore,
     embedded_api_key: Option<&str>,
@@ -3931,45 +4059,118 @@ async fn backfill_chat<F>(
 ) where
     F: Fn(AppEvent),
 {
+    let _ = storage.mark_chat_read(account_id, chat_id).await;
     let Some(acc) = find_account(storage, account_id).await else {
+        emit(AppEvent::StatusNotice(
+            "Pesan ditandai dibaca lokal; read receipt tidak terkirim (akun tidak ditemukan)."
+                .into(),
+        ));
         return;
     };
-    let Ok(client) =
-        build_client_for_instance(storage, keyring, embedded_api_key, &acc.instance_id).await
-    else {
+    let client =
+        match build_client_for_instance(storage, keyring, embedded_api_key, &acc.instance_id).await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                emit(AppEvent::StatusNotice(format!(
+                    "Pesan ditandai dibaca lokal; read receipt tidak terkirim ({e})."
+                )));
+                return;
+            }
+        };
+    let result: Result<(), String> = if acc.instance_id == EMBEDDED_INSTANCE_ID {
+        match client
+            .sync_chat_state(
+                &acc.session_name,
+                chat_id,
+                &ChatAppStateMutation::MarkRead { read: true },
+            )
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("engine lokal tidak menyinkronkan mark-read".to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    } else {
+        client
+            .mark_chat_read(&acc.session_name, chat_id)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = result {
+        emit(AppEvent::StatusNotice(format!(
+            "Pesan ditandai dibaca lokal; read receipt gagal terkirim: {e}"
+        )));
+    }
+}
+
+async fn backfill_chat<F>(
+    storage: &Storage,
+    keyring: &KeyringStore,
+    embedded_api_key: Option<&str>,
+    account_id: &str,
+    chat_id: &str,
+    emit: &F,
+    report_error: bool,
+) where
+    F: Fn(AppEvent),
+{
+    let fail = |error: String| {
+        if report_error {
+            emit(AppEvent::MessagesLoadFailed {
+                account_id: account_id.to_string(),
+                chat_id: chat_id.to_string(),
+                error,
+            });
+        }
+    };
+    let Some(acc) = find_account(storage, account_id).await else {
+        fail("akun tidak ditemukan".to_string());
         return;
     };
+    let client =
+        match build_client_for_instance(storage, keyring, embedded_api_key, &acc.instance_id).await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                fail(e);
+                return;
+            }
+        };
     let since_ts = storage
         .get_sync_cursor(account_id, chat_id)
         .await
         .ok()
         .flatten();
-    if let Ok(msgs) = client
+    match client
         .list_messages(&acc.id, &acc.session_name, chat_id, 50, None)
         .await
     {
-        let mut max_ts = since_ts.unwrap_or(0);
-        for m in &msgs {
-            max_ts = max_ts.max(m.timestamp);
-            let _ = storage.upsert_message(m).await;
-        }
-        if max_ts > 0 {
-            let _ = storage
-                .upsert_sync_cursor(&SyncCursor {
+        Ok(msgs) => {
+            let mut max_ts = since_ts.unwrap_or(0);
+            for m in &msgs {
+                max_ts = max_ts.max(m.timestamp);
+                let _ = storage.upsert_message(m).await;
+            }
+            if max_ts > 0 {
+                let _ = storage
+                    .upsert_sync_cursor(&SyncCursor {
+                        account_id: account_id.to_string(),
+                        chat_id: chat_id.to_string(),
+                        last_synced_ts: max_ts,
+                    })
+                    .await;
+            }
+            if let Ok(fresh) = storage.list_messages(account_id, chat_id, 50, 0).await {
+                emit(AppEvent::MessagesLoaded {
                     account_id: account_id.to_string(),
                     chat_id: chat_id.to_string(),
-                    last_synced_ts: max_ts,
-                })
-                .await;
+                    messages: fresh,
+                    from_cache: false,
+                });
+            }
         }
-        if let Ok(fresh) = storage.list_messages(account_id, chat_id, 50, 0).await {
-            emit(AppEvent::MessagesLoaded {
-                account_id: account_id.to_string(),
-                chat_id: chat_id.to_string(),
-                messages: fresh,
-                from_cache: false,
-            });
-        }
+        Err(e) => fail(e.to_string()),
     }
 }
 

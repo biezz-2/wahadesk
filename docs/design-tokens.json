@@ -51,7 +51,7 @@
       "BG_ELEVATED": "#202222",
       "BG_INPUT": "#242626",
       "BG_POPOVER": "#232626",
-      "BG_SELECTED": "#2A2F32",
+      "BG_SELECTED": "#2A2A2A",
       "BG_TABLE_HEADER": "#1A1C1C",
       "BG_TABLE_ROW_ALT": "#1B1E1E",
       "BG_MEDIA_CARD": "#1F2222",
@@ -93,14 +93,14 @@
       "ACTIVE_PILL_TEXT": "#D9FDD3"
     },
     "text": {
-      "TEXT_PRIMARY": "#E9EDEF",
+      "TEXT_PRIMARY": "#FAFAFA",
       "TEXT_BRIGHT": "#FAFAFA",
-      "TEXT_SECONDARY": "#8696A0",
-      "TEXT_MUTED": "#AEBAC1",
-      "TEXT_DIM": "#667781",
-      "TEXT_SNIPPET": "#D1D7DB",
+      "TEXT_SECONDARY": "#959595",
+      "TEXT_MUTED": "#BDBDBD",
+      "TEXT_DIM": "#757575",
+      "TEXT_SNIPPET": "#D6D6D6",
       "TEXT_CAL_OVERFLOW": "#3B4A54",
-      "ICON_MUTED": "rgba(255,255,255,0.60)"
+      "ICON_MUTED": "#959595"
     },
     "login_light": {
       "LOGIN_BG": "#FCF5EB",

@@ -1,7 +1,10 @@
 use eframe::egui;
 
 use crate::theme::*;
-use crate::ui::anim::{anim_bool, fade, DUR_COMPOSER_ACTION, DUR_HOVER, DUR_TRAY};
+use crate::ui::anim::{
+    anim_bool, anim_bool_asym, anim_hover, fade, DUR_COMPOSER_ACTION, DUR_HOVER, DUR_TRAY,
+    DUR_TRAY_EXIT,
+};
 use crate::ui::emoji::render_emoji_picker;
 use crate::ui::helpers::truncate_preview;
 use crate::ui::icons::{icon_button, paint_icon, Icon};
@@ -69,7 +72,7 @@ fn attach_row(ui: &mut egui::Ui, icon: Icon, label: &str, alpha: f32) -> bool {
 /// F4-16 & F4-17: Floating pill composer (52px pill r=26 #242626, footer
 /// margin 14, shadow blur 8 @0.20) with WhatsApp motion: emoji/attach
 /// drawers slide up + fade (DUR_TRAY), mic <-> send crossfades/scales
-/// (DUR_COMPOSER_ACTION), focus ring fades in (DUR_HOVER).
+/// (DUR_COMPOSER_ACTION), focus ring fades in/out (90/150 ms).
 #[allow(clippy::too_many_arguments)]
 pub fn render_composer_bar(
     ui: &mut egui::Ui,
@@ -85,9 +88,12 @@ pub fn render_composer_bar(
     show_emoji_picker: &mut bool,
     show_sticker_drawer: bool,
     show_writing_help_btn: bool,
+    focus_pending: &mut bool,
 ) -> ComposerAction {
     let mut action = ComposerAction::None;
     let ctx = ui.ctx().clone();
+    // Fokus sekali setelah buka chat; baca-saja tidak pernah difokuskan.
+    let want_focus = std::mem::take(focus_pending) && !is_read_only;
     // Baca-saja: tray lampiran/emoji tidak boleh tampil sama sekali
     // (sebelumnya tray dirender sebelum cek read-only di bawah).
     if is_read_only {
@@ -101,8 +107,20 @@ pub fn render_composer_bar(
         *show_attach_menu = false;
     }
 
-    let emoji_t = anim_bool(&ctx, emoji_drawer_anim_id(), *show_emoji_picker, DUR_TRAY);
-    let attach_t = anim_bool(&ctx, attach_drawer_anim_id(), *show_attach_menu, DUR_TRAY);
+    let emoji_t = anim_bool_asym(
+        &ctx,
+        emoji_drawer_anim_id(),
+        *show_emoji_picker,
+        DUR_TRAY,
+        DUR_TRAY_EXIT,
+    );
+    let attach_t = anim_bool_asym(
+        &ctx,
+        attach_drawer_anim_id(),
+        *show_attach_menu,
+        DUR_TRAY,
+        DUR_TRAY_EXIT,
+    );
 
     // Full emoji picker tray above composer (slide-up + fade): search,
     // category tabs, skin tone and recent (issue 6). Sprites are bundled
@@ -178,10 +196,16 @@ pub fn render_composer_bar(
         ui.add_space(4.0 * attach_t);
     }
 
-    // Outer composer footer area (margin 14 left/right like WhatsApp)
+    // Outer composer footer area (margin 14 kiri/kanan, bawah 12,
+    // atas 4; total reservasi 68 = pill 52 + 4 + 12)
     egui::Frame::new()
         .fill(BG_SURFACE)
-        .inner_margin(egui::Margin::symmetric(14, 8))
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 14,
+            top: 4,
+            bottom: 12,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
@@ -425,7 +449,10 @@ pub fn render_composer_bar(
                             edit.request_focus();
                             *focus_request = false;
                         }
-                        input_focused = edit.has_focus();
+                        if want_focus && !sending_in_flight {
+                            edit.request_focus();
+                        }
+                        input_focused = edit.has_focus() || want_focus;
                         if edit.has_focus() && enter_without_shift && !composer_text.trim().is_empty()
                         {
                             // Remove trailing newline inserted by Enter before sending
@@ -505,12 +532,11 @@ pub fn render_composer_bar(
                     });
                 });
 
-            // Soft focus ring around the pill (fade in/out, DUR_HOVER)
-            let focus_t = anim_bool(
+            // Soft focus ring around the pill (fade masuk 90/keluar 150 ms)
+            let focus_t = anim_hover(
                 &ctx,
                 egui::Id::new("composer_focus_ring"),
                 input_focused,
-                DUR_HOVER,
             );
             if focus_t > 0.01 {
                 ui.painter().rect_stroke(

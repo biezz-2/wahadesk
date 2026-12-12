@@ -51,9 +51,22 @@ pub fn render_right_drawer(
     calendar: &mut CalendarPickerState,
     focus_search: &mut bool,
 ) -> RightDrawerAction {
-    if mode == RightDrawerMode::None {
+    // Animasi keluar: pemanggil mengecilkan `animated_width` selama
+    // DUR_DRAWER_EXIT setelah mode menjadi None; mode terakhir disimpan
+    // di data sementara agar isi drawer tetap tergambar selama slide
+    // keluar (sebelumnya drawer hilang seketika saat ditutup).
+    let last_mode_id = egui::Id::new("wahadesk_right_drawer_last_mode");
+    let mode = if mode != RightDrawerMode::None {
+        ctx.data_mut(|d| d.insert_temp(last_mode_id, mode));
+        mode
+    } else if animated_width > 4.0 {
+        match ctx.data_mut(|d| d.get_temp::<RightDrawerMode>(last_mode_id)) {
+            Some(m) if m != RightDrawerMode::None => m,
+            _ => return RightDrawerAction::None,
+        }
+    } else {
         return RightDrawerAction::None;
-    }
+    };
 
     let mut action = RightDrawerAction::None;
 
@@ -71,6 +84,27 @@ pub fn render_right_drawer(
                 [rect.left_top(), rect.left_bottom()],
                 egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
             );
+
+            // Isi dirender pada lebar tetap RIGHT_DRAWER_W yang menempel
+            // di tepi kanan dan di-clip ke panel yang sedang menganimasi,
+            // jadi teks/baris tidak reflow selama slide masuk/keluar
+            // (sebelumnya lebar isi mengikuti animated_width).
+            let content_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - RIGHT_DRAWER_W, rect.top()),
+                egui::vec2(RIGHT_DRAWER_W, rect.height()),
+            );
+            let mut content_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(content_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            content_ui.set_clip_rect(rect);
+            // Selama slide, bagian isi yang masih ter-clip tidak boleh
+            // menangkap klik di atas percakapan.
+            if animated_width < RIGHT_DRAWER_W - 1.0 {
+                content_ui.disable();
+            }
+            let ui = &mut content_ui;
 
             match mode {
                 RightDrawerMode::GroupInfo => {
@@ -501,6 +535,49 @@ fn render_group_info_drawer(
                                 }
                             }
                         });
+                    }
+                    // Pintu langsung tab Dokumen/Tautan di Media Hub.
+                    ui.add_space(10.0);
+                    for (label, count, tab, icon) in [
+                        ("Dokumen", doc_count, MediaHubTab::Documents, Icon::Document),
+                        ("Tautan", link_count, MediaHubTab::Links, Icon::Link),
+                    ] {
+                        let (row_r, row_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 40.0),
+                            egui::Sense::click(),
+                        );
+                        if row_resp.hovered() {
+                            ui.painter().rect_filled(row_r, 8.0, BG_HOVER_SUBTLE);
+                        }
+                        paint_icon(
+                            ui,
+                            icon,
+                            egui::Rect::from_center_size(
+                                egui::pos2(row_r.left() + 18.0, row_r.center().y),
+                                egui::vec2(20.0, 20.0),
+                            ),
+                            ICON_MUTED,
+                        );
+                        ui.painter().text(
+                            egui::pos2(row_r.left() + 42.0, row_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            font_regular(14.0),
+                            TEXT_PRIMARY,
+                        );
+                        ui.painter().text(
+                            egui::pos2(row_r.right() - 8.0, row_r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{count}"),
+                            font_regular(13.0),
+                            TEXT_SECONDARY,
+                        );
+                        if row_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = RightDrawerAction::OpenMediaHub(tab);
+                        }
                     }
                 });
 
@@ -1142,7 +1219,8 @@ fn render_calendar_popover(
                                 let is_prev_month = day_offset < 0;
                                 let is_next_month = day_offset >= days_in_month;
                                 let is_curr_month = !is_prev_month && !is_next_month;
-                                let is_sel = cal.selected_date == Some((date.year(), date.month(), date.day()));
+                                let is_sel = cal.selected_date
+                                    == Some((date.year(), date.month(), date.day()));
                                 let has_msg = dates_with_msgs.contains(&date);
 
                                 let (r, resp) = ui.allocate_exact_size(

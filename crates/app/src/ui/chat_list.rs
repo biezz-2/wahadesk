@@ -8,7 +8,9 @@ use crate::theme::{
     BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W, TEXT_BRIGHT,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::anim::{anim_bool, anim_value, fade, lerp_color, DUR_HOVER, DUR_POPOVER, DUR_TAB};
+use crate::ui::anim::{
+    anim_bool, anim_hover, fade, lerp_color, popover_alpha, DUR_POPOVER, DUR_POPOVER_EXIT, DUR_TAB,
+};
 use crate::ui::avatar::{paint_circle_avatar, paint_stacked_community_avatar};
 use crate::ui::helpers::{format_short_time_with_today, BG_HEADER};
 use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
@@ -85,11 +87,10 @@ impl WahaDeskApp {
                                         egui::vec2(36.0, 36.0),
                                         egui::Sense::click(),
                                     );
-                                    let fab_t = anim_bool(
+                                    let fab_t = anim_hover(
                                         ui.ctx(),
                                         fab_resp.id.with("wahadesk_new_chat_fab_hover"),
                                         fab_resp.hovered(),
-                                        DUR_HOVER,
                                     );
                                     ui.painter().circle_filled(
                                         fab_r.center(),
@@ -151,7 +152,8 @@ impl WahaDeskApp {
                                     if ui.selectable_label(selected, text).clicked() {
                                         self.selected_account_id = Some(acc.id.clone());
                                         self.selected_chat_id = None;
-                                        self.messages.clear();
+                                        self.messages_cache.clear();
+                                        self.clear_active_messages();
                                         // Ganti akun: filter label & pencarian akun
                                         // lama tidak berlaku; label dimuat ulang
                                         // lewat SelectAccount di send_cmd.
@@ -230,19 +232,18 @@ impl WahaDeskApp {
                 });
                 let search_focused =
                     search_id.is_some() && ctx.memory(|m| m.focused()) == search_id;
-                let focus_t = anim_bool(
+                let focus_t = anim_hover(
                     ctx,
                     egui::Id::new("wahadesk_sidebar_search_focus"),
                     search_focused,
-                    DUR_HOVER,
                 );
-                let clear_t = anim_bool(
+                let clear_t = anim_hover(
                     ctx,
                     egui::Id::new("wahadesk_sidebar_search_clear"),
                     !self.search_query.is_empty(),
-                    DUR_HOVER,
                 );
-                egui::Frame::new()
+                let mut search_x_rect: Option<egui::Rect> = None;
+                let pill_resp = egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 4))
                     .show(ui, |ui| {
                         egui::Frame::new()
@@ -306,12 +307,12 @@ impl WahaDeskApp {
                                             egui::Sense::hover()
                                         },
                                     );
+                                    search_x_rect = Some(x_rect);
                                     if clear_t > 0.01 {
-                                        let x_hover_t = anim_bool(
+                                        let x_hover_t = anim_hover(
                                             ui.ctx(),
                                             x_resp.id.with("wahadesk_search_x_hover"),
                                             x_resp.hovered(),
-                                            DUR_HOVER,
                                         );
                                         if x_hover_t > 0.01 {
                                             ui.painter().circle_filled(
@@ -337,22 +338,36 @@ impl WahaDeskApp {
                                         {
                                             self.search_query.clear();
                                             self.search_results.clear();
+                                            resp.request_focus();
                                         }
                                     }
                                 });
                             });
                     });
+                // Seluruh pill pencarian bisa diklik untuk fokus (bukan
+                // hanya area teks); klik tombol x dikecualikan.
+                if let (Some(sid), Some(pos)) = (
+                    search_id,
+                    ctx.input(|i| {
+                        if i.pointer.primary_clicked() {
+                            i.pointer.interact_pos()
+                        } else {
+                            None
+                        }
+                    }),
+                ) {
+                    if pill_resp.response.rect.contains(pos)
+                        && !search_x_rect.is_some_and(|r| r.contains(pos))
+                    {
+                        ctx.memory_mut(|m| m.request_focus(sid));
+                    }
+                }
 
                 // F4-03: Filter Chips (32px, r=16, gap 6) OR Tab Header (Archived / Communities / Channels)
-                let unread_chats = self
-                    .chats
-                    .iter()
-                    .filter(|c| !c.is_archived && c.unread_count > 0)
-                    .count();
                 let group_chats = self
                     .chats
                     .iter()
-                    .filter(|c| !c.is_archived && c.chat_id.ends_with("@g.us"))
+                    .filter(|c| !c.is_archived && !c.is_channel && c.chat_id.ends_with("@g.us"))
                     .count();
                 let archived_chats = self.chats.iter().filter(|c| c.is_archived).count();
 
@@ -498,25 +513,12 @@ impl WahaDeskApp {
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                // Label chip polos seperti WhatsApp (tanpa hitungan).
                                 let pills: &[(ChatFilter, String)] = &[
                                     (ChatFilter::All, "Semua".into()),
-                                    (
-                                        ChatFilter::Unread,
-                                        if unread_chats > 0 {
-                                            format!("Belum dibaca {unread_chats}")
-                                        } else {
-                                            "Belum dibaca".into()
-                                        },
-                                    ),
+                                    (ChatFilter::Unread, "Belum dibaca".into()),
                                     (ChatFilter::Favorites, "Favorit".into()),
-                                    (
-                                        ChatFilter::Groups,
-                                        if group_chats > 0 {
-                                            format!("Grup {group_chats}")
-                                        } else {
-                                            "Grup".into()
-                                        },
-                                    ),
+                                    (ChatFilter::Groups, "Grup".into()),
                                 ];
                                 for (filt, lbl) in pills {
                                     let active =
@@ -568,18 +570,21 @@ impl WahaDeskApp {
                         });
 
                     // F4-04: Dedicated 46px Diarsipkan row (pad 0/22, Icon::Archive 16x16 #21C063, count right)
-                    // Selalu tampil seperti WhatsApp, juga saat arsip kosong,
-                    // agar layar Diarsipkan tetap terjangkau.
+                    // Tampil di daftar utama (juga saat arsip kosong),
+                    // tetapi disembunyikan saat mencari / filter / label
+                    // aktif agar hasil tidak tercampur baris arsip.
+                    if self.search_query.trim().is_empty()
+                        && self.chat_filter == ChatFilter::All
+                        && self.selected_label.is_none()
                     {
                         let (ar, aresp) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 46.0),
                             egui::Sense::click(),
                         );
-                        let ar_hover_t = anim_bool(
+                        let ar_hover_t = anim_hover(
                             ui.ctx(),
                             egui::Id::new("wahadesk_archived_row_hover"),
                             aresp.hovered(),
-                            DUR_HOVER,
                         );
                         if ar_hover_t > 0.01 {
                             ui.painter()
@@ -637,7 +642,7 @@ impl WahaDeskApp {
                         // terarsip); filter lain mengecualikannya.
                         // Bendera saja: channel yang sudah ditinggalkan
                         // (is_channel=false) tidak hidup lagi oleh suffix.
-                        let is_channel = c.is_channel;
+                        let is_channel = c.is_channel || c.chat_id.ends_with("@newsletter");
                         let matches_tab = match self.nav_tab {
                             NavTab::Archived => c.is_archived,
                             NavTab::Channels => !c.is_archived && is_channel,
@@ -652,7 +657,7 @@ impl WahaDeskApp {
                                             || self.favorite_chats.contains(&c.chat_id))
                                 }
                                 ChatFilter::Groups => {
-                                    !c.is_archived && c.chat_id.ends_with("@g.us")
+                                    !c.is_archived && !c.is_channel && c.chat_id.ends_with("@g.us")
                                 }
                             },
                         };
@@ -729,9 +734,89 @@ impl WahaDeskApp {
                 ui.style_mut().spacing.scroll.bar_width = 6.0;
                 let prev_item_spacing = ui.spacing().item_spacing;
                 ui.spacing_mut().item_spacing.y = 0.0;
+                if visible_indices.is_empty() {
+                    // Empty state jujur untuk pencarian/filter/label.
+                    let (empty_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), list_h),
+                        egui::Sense::hover(),
+                    );
+                    let (empty_title, empty_sub) = if !q_lower.is_empty() {
+                        (
+                            format!("Tidak ada hasil untuk \"{}\"", self.search_query.trim()),
+                            "Coba kata kunci lain atau periksa ejaan.".to_string(),
+                        )
+                    } else if self.selected_label.is_some() {
+                        (
+                            "Tidak ada chat dengan label ini".to_string(),
+                            "Chat berlabel ini akan muncul di sini.".to_string(),
+                        )
+                    } else {
+                        match self.nav_tab {
+                            NavTab::Archived => (
+                                "Tidak ada chat diarsipkan".to_string(),
+                                "Chat yang Anda arsipkan akan muncul di sini.".to_string(),
+                            ),
+                            NavTab::Channels => (
+                                "Belum mengikuti saluran".to_string(),
+                                "Saluran WhatsApp yang Anda ikuti akan muncul di sini.".to_string(),
+                            ),
+                            _ => match self.chat_filter {
+                                ChatFilter::Unread => (
+                                    "Tidak ada pesan belum dibaca".to_string(),
+                                    "Semua chat sudah dibaca.".to_string(),
+                                ),
+                                ChatFilter::Favorites => (
+                                    "Belum ada chat favorit".to_string(),
+                                    "Tandai chat sebagai favorit agar muncul di sini.".to_string(),
+                                ),
+                                ChatFilter::Groups => (
+                                    "Tidak ada grup".to_string(),
+                                    "Grup WhatsApp Anda akan muncul di sini.".to_string(),
+                                ),
+                                ChatFilter::All => (
+                                    "Belum ada chat".to_string(),
+                                    "Mulai obrolan baru untuk melihatnya di sini.".to_string(),
+                                ),
+                            },
+                        }
+                    };
+                    paint_icon(
+                        ui,
+                        Icon::Search,
+                        egui::Rect::from_center_size(
+                            egui::pos2(empty_rect.center().x, empty_rect.center().y - 52.0),
+                            egui::vec2(40.0, 40.0),
+                        ),
+                        ICON_MUTED,
+                    );
+                    ui.painter().text(
+                        egui::pos2(empty_rect.center().x, empty_rect.center().y - 8.0),
+                        egui::Align2::CENTER_CENTER,
+                        empty_title,
+                        font_medium(15.0),
+                        TEXT_PRIMARY,
+                    );
+                    ui.painter().text(
+                        egui::pos2(empty_rect.center().x, empty_rect.center().y + 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        empty_sub,
+                        font_regular(13.0),
+                        TEXT_SECONDARY,
+                    );
+                }
                 egui::ScrollArea::vertical()
-                    .id_salt("virtual_chat_list")
-                    .max_height(list_h)
+                    // Ganti tab/filter/label = scroll kembali ke atas.
+                    .id_salt(format!(
+                        "virtual_chat_list_{:?}_{:?}_{}",
+                        self.nav_tab,
+                        self.chat_filter,
+                        self.selected_label.as_deref().unwrap_or("")
+                    ))
+                    .max_height(if visible_indices.is_empty() {
+                        0.0
+                    } else {
+                        list_h
+                    })
                     .auto_shrink([false; 2])
                     .show_rows(ui, 68.0, visible_indices.len(), |ui, row_range| {
                         for row_idx in row_range {
@@ -760,21 +845,15 @@ impl WahaDeskApp {
                                 egui::vec2(ui.available_width(), 68.0),
                                 egui::Sense::click(),
                             );
-                            let hover_t = anim_bool(
+                            let hover_t = anim_hover(
                                 ui.ctx(),
                                 egui::Id::new(("wahadesk_chat_row_hover", chat.chat_id.as_str())),
                                 row_resp.hovered(),
-                                DUR_HOVER,
                             );
-                            let selected_t = anim_bool(
-                                ui.ctx(),
-                                egui::Id::new((
-                                    "wahadesk_chat_row_selected",
-                                    chat.chat_id.as_str(),
-                                )),
-                                is_selected,
-                                DUR_TAB,
-                            );
+                            // Seleksi tampil instan (tanpa fade masuk)
+                            // agar highlight + hilangnya badge unread
+                            // tidak terlambat; hover tetap fade.
+                            let selected_t = if is_selected { 1.0 } else { 0.0 };
                             if hover_t > 0.01 && selected_t < 0.99 {
                                 ui.painter().rect_filled(
                                     row_rect,
@@ -1130,27 +1209,25 @@ impl WahaDeskApp {
                     self.chat_options_opened_at = now_secs;
                 } else if let Some(cid) = clicked_chat_id {
                     self.open_chat(cid, window_focused);
+                    // Frame berikutnya segera: badge unread hilang dan
+                    // seleksi tampil tanpa menunggu input lain.
+                    ui.ctx().request_repaint();
                 }
             });
 
-        // F4-01: Sidebar More (⋮) Popover Menu — entrance fade+scale
-        // 0.96→1 selama DUR_POPOVER dari titik jangkar (tepi kanan tetap).
-        let menu_alpha = if self.sidebar_menu_open {
-            anim_bool(
-                ctx,
-                egui::Id::new("wahadesk_sidebar_menu_entrance"),
-                true,
-                DUR_POPOVER,
-            )
-        } else {
-            anim_value(
-                ctx,
-                egui::Id::new("wahadesk_sidebar_menu_entrance"),
-                0.0,
-                0.0,
-            )
-        };
-        if self.sidebar_menu_open {
+        // F4-01: Sidebar More Popover Menu — masuk fade+skala semu
+        // 0.96->1 selama DUR_POPOVER dari titik jangkar (tepi kanan
+        // tetap), keluar fade DUR_POPOVER_EXIT; selama fase keluar
+        // aksi klik diabaikan.
+        let menu_alpha = popover_alpha(
+            ctx,
+            "wahadesk_sidebar_menu_entrance",
+            self.sidebar_menu_open,
+            DUR_POPOVER,
+            DUR_POPOVER_EXIT,
+        );
+        if let Some(menu_alpha) = menu_alpha {
+            let menu_closing = !self.sidebar_menu_open;
             let menu_scale = 0.96 + 0.04 * menu_alpha;
             let mut close_menu = false;
             egui::Area::new(egui::Id::new("sidebar_more_menu"))
@@ -1177,14 +1254,13 @@ impl WahaDeskApp {
                             ];
                             for &(ic, lbl, code) in items {
                                 let (r, bresp) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 36.0 * menu_scale),
+                                    egui::vec2(ui.available_width(), 36.0),
                                     egui::Sense::click(),
                                 );
-                                let row_hover_t = anim_bool(
+                                let row_hover_t = anim_hover(
                                     ui.ctx(),
                                     bresp.id.with("wahadesk_sidebar_menu_row_hover"),
                                     bresp.hovered(),
-                                    DUR_HOVER,
                                 );
                                 if row_hover_t > 0.01 {
                                     ui.painter().rect_filled(
@@ -1231,7 +1307,7 @@ impl WahaDeskApp {
                                 } else {
                                     bresp
                                 };
-                                if bresp.clicked() {
+                                if bresp.clicked() && !menu_closing {
                                     match code {
                                         1 => self.show_new_chat = true,
                                         2 => {
@@ -1363,11 +1439,10 @@ fn filter_chip_rect(
         active,
         DUR_TAB,
     );
-    let hover_t = anim_bool(
+    let hover_t = anim_hover(
         ui.ctx(),
         egui::Id::new(("wahadesk_filter_chip_hover", salt)),
         resp.hovered(),
-        DUR_HOVER,
     );
     if hover_t > 0.01 && active_t < 0.99 {
         ui.painter().rect_filled(

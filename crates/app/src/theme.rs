@@ -56,7 +56,7 @@ pub const BG_NAV_RAIL: Color32 = Color32::from_rgb(0x1D, 0x1F, 0x1F); // #1D1F1F
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x20, 0x22, 0x22); // #202222
 pub const BG_INPUT: Color32 = Color32::from_rgb(0x24, 0x26, 0x26); // #242626
 pub const BG_POPOVER: Color32 = Color32::from_rgb(0x23, 0x26, 0x26); // #232626
-pub const BG_SELECTED: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x32); // #2A2F32
+pub const BG_SELECTED: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2A); // #2A2A2A (netral)
 pub const BG_TABLE_HEADER: Color32 = Color32::from_rgb(0x1A, 0x1C, 0x1C); // #1A1C1C
 pub const BG_TABLE_ROW_ALT: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x1E); // #1B1E1E
 pub const BG_MEDIA_CARD: Color32 = Color32::from_rgb(0x1F, 0x22, 0x22); // #1F2222
@@ -109,14 +109,14 @@ pub const ACTIVE_PILL_TEXT: Color32 = Color32::from_rgb(0xD9, 0xFD, 0xD3); // #D
 // -----------------------------------------------------------------------------
 // Text
 // -----------------------------------------------------------------------------
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE9, 0xED, 0xEF); // #E9EDEF
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA); // #FAFAFA (netral)
 pub const TEXT_BRIGHT: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA); // #FAFAFA
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x86, 0x96, 0xA0); // #8696A0
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xAE, 0xBA, 0xC1); // #AEBAC1
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x66, 0x77, 0x81); // #667781
-pub const TEXT_SNIPPET: Color32 = Color32::from_rgb(0xD1, 0xD7, 0xDB); // #D1D7DB
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x95, 0x95, 0x95); // #959595 (netral, bukan warisan teal)
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xBD, 0xBD, 0xBD); // #BDBDBD (netral)
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x75, 0x75, 0x75); // #757575 (netral)
+pub const TEXT_SNIPPET: Color32 = Color32::from_rgb(0xD6, 0xD6, 0xD6); // #D6D6D6 (netral)
 pub const TEXT_CAL_OVERFLOW: Color32 = Color32::from_rgb(0x3B, 0x4A, 0x54); // #3B4A54
-pub const ICON_MUTED: Color32 = rgba_const(255, 255, 255, 153); // white @ 0.60
+pub const ICON_MUTED: Color32 = Color32::from_rgb(0x95, 0x95, 0x95); // #959595 ikon nonaktif
 
 // -----------------------------------------------------------------------------
 // Light Mode Login tokens
