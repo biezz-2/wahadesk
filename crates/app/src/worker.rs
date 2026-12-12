@@ -1037,6 +1037,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     is_archived: false,
                                     is_pinned: false,
                                     is_channel: normalized.ends_with("@newsletter"),
+                                    ..Default::default()
                                 };
                                 let _ = storage.upsert_chat(&chat).await;
                                 if let Ok(updated) = storage.list_chats(&account_id, 200, 0).await {
@@ -1166,6 +1167,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             quoted_sender: None,
                                             quoted_body: None,
                                             reaction: None,
+                                            ..Default::default()
                                         };
                                         let _ = storage.upsert_message(&msg).await;
                                         if let Ok(fresh) =
@@ -1301,6 +1303,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     quoted_sender: None,
                                                     quoted_body: None,
                                                     reaction: None,
+                                                    ..Default::default()
                                                 };
                                                 let _ = storage.upsert_message(&msg).await;
                                                 if let Ok(fresh) =
@@ -1373,6 +1376,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                             quoted_sender: None,
                                                             quoted_body: None,
                                                             reaction: None,
+                                                            ..Default::default()
                                                         };
                                                         let _ = storage.upsert_message(&msg).await;
                                                         if let Ok(fresh) =
@@ -1447,6 +1451,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     quoted_sender: None,
                                                     quoted_body: None,
                                                     reaction: None,
+                                                    ..Default::default()
                                                 };
                                                 let _ = storage.upsert_message(&msg).await;
                                                 if let Ok(fresh) =

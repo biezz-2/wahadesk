@@ -359,6 +359,7 @@ impl WahaDeskApp {
                                 is_archived: false,
                                 is_pinned: false,
                                 is_channel: false,
+                                ..Default::default()
                             },
                         );
                     }
@@ -599,6 +600,7 @@ impl WahaDeskApp {
                                     is_archived: false,
                                     is_pinned: false,
                                     is_channel: chat_id.ends_with("@newsletter"),
+                                    ..Default::default()
                                 },
                             );
                         }

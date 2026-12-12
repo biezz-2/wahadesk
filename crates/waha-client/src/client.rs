@@ -14,8 +14,9 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use url::Url;
 use wahadesk_core::{
-    validate_endpoint_url, validate_session_name, Chat, ConnectionKind, ConnectionTestResult,
-    Message, PolicyError, SecretString, SessionInfo,
+    validate_endpoint_url, validate_session_name, Chat, ChatAppStateMutation, CommunitySummary,
+    ConnectionKind, ConnectionTestResult, EngineCapabilities, GroupMetadata, Message, PolicyError,
+    SecretString, SessionInfo, StatusPostPayload,
 };
 
 /// Maximum JSON response size: 5 MB (NFR-06, fixes A6).
@@ -665,6 +666,141 @@ impl WahaClient {
             .map_err(map_reqwest_error)?;
         let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
         Ok(())
+    }
+
+    /// Probes `/api/capabilities` on the target engine. Falls back safely to
+    /// `EngineCapabilities::remote_waha_fallback()` when running against WAHA Remote.
+    pub async fn fetch_capabilities(&self, is_remote: bool) -> EngineCapabilities {
+        if is_remote {
+            return EngineCapabilities::remote_waha_fallback();
+        }
+        let Ok(_permit) = self.limiter.acquire().await else {
+            return EngineCapabilities::embedded_go();
+        };
+        let Ok(url) = self.build_url(&["api", "capabilities"], &[]) else {
+            return EngineCapabilities::embedded_go();
+        };
+        let Ok(headers) = self.auth_headers() else {
+            return EngineCapabilities::embedded_go();
+        };
+        match self.http.get(url).headers(headers).send().await {
+            Ok(resp) => self
+                .read_bounded_json::<EngineCapabilities>(resp)
+                .await
+                .unwrap_or_else(|_| EngineCapabilities::embedded_go()),
+            Err(_) => EngineCapabilities::embedded_go(),
+        }
+    }
+
+    pub async fn get_group_info(
+        &self,
+        session: &str,
+        group_jid: &str,
+    ) -> Result<GroupMetadata, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "groups", group_jid, "info"], &[])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        self.read_bounded_json(resp).await
+    }
+
+    pub async fn list_communities(
+        &self,
+        session: &str,
+    ) -> Result<Vec<CommunitySummary>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "communities"], &[])?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        self.read_bounded_json(resp).await
+    }
+
+    pub async fn leave_group(&self, session: &str, group_jid: &str) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "groups", group_jid, "leave"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        Ok(())
+    }
+
+    pub async fn post_status(
+        &self,
+        session: &str,
+        payload: &StatusPostPayload,
+    ) -> Result<String, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "statuses"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(payload)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let parsed: SendTextResponse = self.read_bounded_json(resp).await?;
+        Ok(parsed.id.unwrap_or_default())
+    }
+
+    pub async fn sync_chat_state(
+        &self,
+        session: &str,
+        chat_jid: &str,
+        mutation: &ChatAppStateMutation,
+    ) -> Result<bool, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "chats", chat_jid, "state"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(mutation)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let val: serde_json::Value = self.read_bounded_json(resp).await?;
+        Ok(val.get("synced").and_then(|v| v.as_bool()).unwrap_or(false))
     }
 }
 

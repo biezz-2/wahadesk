@@ -51,7 +51,7 @@ pub struct Account {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Chat {
     pub account_id: String,
     pub chat_id: String,
@@ -67,11 +67,35 @@ pub struct Chat {
     pub is_pinned: bool,
     #[serde(default)]
     pub is_channel: bool,
+    #[serde(default)]
+    pub is_favorite: bool,
+    /// `None` = not muted, `Some(-1)` = muted forever, `Some(ts)` = muted until Unix timestamp.
+    #[serde(default)]
+    pub muted_until: Option<i64>,
+    #[serde(default)]
+    pub is_locked: bool,
+    #[serde(default)]
+    pub community_jid: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub participant_count: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl Chat {
+    pub fn is_muted_at(&self, now_ts: i64) -> bool {
+        match self.muted_until {
+            Some(ts) if ts < 0 => true,
+            Some(ts) => ts > now_ts,
+            None => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MessageDirection {
+    #[default]
     Inbound,
     Outbound,
 }
@@ -92,7 +116,7 @@ impl MessageDirection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Message {
     pub account_id: String,
     pub message_id: String,
@@ -119,6 +143,119 @@ pub struct Message {
     pub quoted_body: Option<String>,
     #[serde(default)]
     pub reaction: Option<String>,
+    #[serde(default)]
+    pub is_starred: bool,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<i64>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub duration_s: Option<i64>,
+    #[serde(default)]
+    pub is_view_once: bool,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLabel {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
+    pub color_hex: String,
+    pub is_local: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub jid: String,
+    pub name: String,
+    pub phone: String,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMetadata {
+    pub chat_id: String,
+    pub name: String,
+    pub description: String,
+    pub community_jid: Option<String>,
+    pub community_name: Option<String>,
+    pub participant_count: usize,
+    pub members: Vec<GroupMember>,
+    pub is_announcement: bool,
+    pub can_add_group: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunitySummary {
+    pub jid: String,
+    pub name: String,
+    pub description: String,
+    pub announcement_jid: Option<String>,
+    pub joined_subgroups: Vec<String>,
+    pub joinable_subgroups: Vec<GroupMetadata>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaHubTabKind {
+    Media,
+    Documents,
+    Links,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaHubSort {
+    Newest,
+    Oldest,
+    NameAsc,
+    SizeDesc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaHubItem {
+    pub account_id: String,
+    pub message_id: String,
+    pub chat_id: String,
+    pub chat_name: String,
+    pub sender_name: Option<String>,
+    pub msg_type: String,
+    pub body: String,
+    pub media_ref: Option<String>,
+    pub file_name: Option<String>,
+    pub file_size_bytes: Option<i64>,
+    pub mime_type: Option<String>,
+    pub duration_s: Option<i64>,
+    pub timestamp: i64,
+}
+
+/// Feature flags per §3.6 (new features default OFF until explicitly enabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureFlags {
+    pub parity_ui: bool,
+    pub engine_status_banner: bool,
+    pub assistant: bool,
+    pub assistant_mcp_server: bool,
+    pub calls_audio: bool,
+    pub calls_video: bool,
+    pub calls_group: bool,
+}
+
+impl Default for FeatureFlags {
+    fn default() -> Self {
+        Self {
+            parity_ui: true,
+            engine_status_banner: true,
+            assistant: false,
+            assistant_mcp_server: false,
+            calls_audio: false,
+            calls_video: false,
+            calls_group: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

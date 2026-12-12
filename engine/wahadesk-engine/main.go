@@ -116,6 +116,7 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("/ws", eng.handleWS)
+	mux.HandleFunc("/api/capabilities", eng.withAuth(eng.handleCapabilities))
 	mux.HandleFunc("/api/sessions", eng.withAuth(eng.handleSessions))
 	mux.HandleFunc("/api/sessions/", eng.withAuth(eng.handleSessionActions))
 	mux.HandleFunc("/api/sendText", eng.withAuth(eng.handleSendText))
@@ -307,6 +308,10 @@ func initCacheSchema(db *sql.DB) error {
 		`ALTER TABLE messages ADD COLUMN quoted_sender TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN quoted_body TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN reaction TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE messages ADD COLUMN ack INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE messages ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN duration_s INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`,
 	} {
 		_, _ = db.Exec(alter)
 	}
@@ -528,15 +533,19 @@ func (e *Engine) resolveChatName(r *SessionRunner, chatID, fallback string) stri
 }
 
 type extractedMedia struct {
-	msgType      string
-	body         string
-	mime         string
-	filename     string
-	protoB64     string
-	thumbB64     string
-	quotedID     string
-	quotedSender string
-	quotedBody   string
+	msgType       string
+	body          string
+	mime          string
+	filename      string
+	fileSize      int64
+	durationS     int64
+	protoB64      string
+	thumbB64      string
+	quotedID      string
+	quotedSender  string
+	quotedBody    string
+	isViewOnce    bool
+	ephemeralSecs int64
 }
 
 func extractContextQuote(ci *waE2E.ContextInfo) (string, string, string) {
@@ -590,12 +599,20 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 	if m == nil {
 		return extractedMedia{}
 	}
+	if isViewOnceMessage(m) {
+		return extractedMedia{isViewOnce: true}
+	}
+	ephemSecs := extractEphemeralSeconds(m)
+	m = unwrapEphemeral(m)
+	if m == nil {
+		return extractedMedia{}
+	}
 	if s := m.GetConversation(); s != "" {
-		return extractedMedia{msgType: "text", body: s}
+		return extractedMedia{msgType: "text", body: s, ephemeralSecs: ephemSecs}
 	}
 	if ext := m.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
 		qid, qs, qb := extractContextQuote(ext.GetContextInfo())
-		return extractedMedia{msgType: "text", body: ext.GetText(), quotedID: qid, quotedSender: qs, quotedBody: qb}
+		return extractedMedia{msgType: "text", body: ext.GetText(), quotedID: qid, quotedSender: qs, quotedBody: qb, ephemeralSecs: ephemSecs}
 	}
 	if img := m.GetImageMessage(); img != nil {
 		b, _ := proto.Marshal(img)
@@ -609,14 +626,16 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 		}
 		qid, qs, qb := extractContextQuote(img.GetContextInfo())
 		return extractedMedia{
-			msgType:      "image",
-			body:         body,
-			mime:         img.GetMimetype(),
-			protoB64:     base64.StdEncoding.EncodeToString(b),
-			thumbB64:     thumb,
-			quotedID:     qid,
-			quotedSender: qs,
-			quotedBody:   qb,
+			msgType:       "image",
+			body:          body,
+			mime:          img.GetMimetype(),
+			fileSize:      int64(img.GetFileLength()),
+			protoB64:      base64.StdEncoding.EncodeToString(b),
+			thumbB64:      thumb,
+			quotedID:      qid,
+			quotedSender:  qs,
+			quotedBody:    qb,
+			ephemeralSecs: ephemSecs,
 		}
 	}
 	if stk := m.GetStickerMessage(); stk != nil {
@@ -645,11 +664,14 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			thumb = base64.StdEncoding.EncodeToString(vid.GetJPEGThumbnail())
 		}
 		return extractedMedia{
-			msgType:  kind,
-			body:     body,
-			mime:     vid.GetMimetype(),
-			protoB64: base64.StdEncoding.EncodeToString(b),
-			thumbB64: thumb,
+			msgType:       kind,
+			body:          body,
+			mime:          vid.GetMimetype(),
+			fileSize:      int64(vid.GetFileLength()),
+			durationS:     int64(vid.GetSeconds()),
+			protoB64:      base64.StdEncoding.EncodeToString(b),
+			thumbB64:      thumb,
+			ephemeralSecs: ephemSecs,
 		}
 	}
 	if doc := m.GetDocumentMessage(); doc != nil {
@@ -663,11 +685,13 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			body = fname + " — " + cap
 		}
 		return extractedMedia{
-			msgType:  "document",
-			body:     body,
-			mime:     doc.GetMimetype(),
-			filename: fname,
-			protoB64: base64.StdEncoding.EncodeToString(b),
+			msgType:       "document",
+			body:          body,
+			mime:          doc.GetMimetype(),
+			filename:      fname,
+			fileSize:      int64(doc.GetFileLength()),
+			protoB64:      base64.StdEncoding.EncodeToString(b),
+			ephemeralSecs: ephemSecs,
 		}
 	}
 	if aud := m.GetAudioMessage(); aud != nil {
@@ -677,10 +701,13 @@ func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
 			body = "[Audio]"
 		}
 		return extractedMedia{
-			msgType:  "audio",
-			body:     body,
-			mime:     aud.GetMimetype(),
-			protoB64: base64.StdEncoding.EncodeToString(b),
+			msgType:       "audio",
+			body:          body,
+			mime:          aud.GetMimetype(),
+			fileSize:      int64(aud.GetFileLength()),
+			durationS:     int64(aud.GetSeconds()),
+			protoB64:      base64.StdEncoding.EncodeToString(b),
+			ephemeralSecs: ephemSecs,
 		}
 	}
 	return extractedMedia{}
@@ -698,9 +725,11 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		r.latestQR = ""
 		r.mu.Unlock()
 		e.setSessionStatus(r, "STOPPED")
+	case *events.Receipt:
+		e.handleReceiptEvent(r, evt)
 	case *events.Message:
 		em := extractMessageAndMedia(evt.Message)
-		if em.body == "" {
+		if em.isViewOnce || em.body == "" {
 			return
 		}
 		chatID := evt.Info.Chat.ToNonAD().String()
@@ -890,9 +919,13 @@ func (e *Engine) saveMessage(
 		fromMeInt = 1
 		unreadInc = 0
 	}
+	var expiresAt int64
+	if em.ephemeralSecs > 0 && ts > 0 {
+		expiresAt = ts + em.ephemeralSecs
+	}
 	_, _ = e.cacheDB.Exec(`
-		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, media_thumb_b64, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, timestamp)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, media_thumb_b64, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, file_size, duration_s, expires_at, timestamp)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_name, message_id) DO UPDATE SET
 			body = excluded.body,
 			msg_type = excluded.msg_type,
@@ -902,8 +935,11 @@ func (e *Engine) saveMessage(
 			sender_phone = CASE WHEN excluded.sender_phone != '' THEN excluded.sender_phone ELSE messages.sender_phone END,
 			quoted_id = CASE WHEN excluded.quoted_id != '' THEN excluded.quoted_id ELSE messages.quoted_id END,
 			quoted_sender = CASE WHEN excluded.quoted_sender != '' THEN excluded.quoted_sender ELSE messages.quoted_sender END,
-			quoted_body = CASE WHEN excluded.quoted_body != '' THEN excluded.quoted_body ELSE messages.quoted_body END
-	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, senderName, senderPhone, em.quotedID, em.quotedSender, em.quotedBody, ts)
+			quoted_body = CASE WHEN excluded.quoted_body != '' THEN excluded.quoted_body ELSE messages.quoted_body END,
+			file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE messages.file_size END,
+			duration_s = CASE WHEN excluded.duration_s > 0 THEN excluded.duration_s ELSE messages.duration_s END,
+			expires_at = CASE WHEN excluded.expires_at > 0 THEN excluded.expires_at ELSE messages.expires_at END
+	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, senderName, senderPhone, em.quotedID, em.quotedSender, em.quotedBody, em.fileSize, em.durationS, expiresAt, ts)
 
 	if chatID == "status@broadcast" {
 		return
@@ -1216,6 +1252,24 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 	}
 
 	switch {
+	case sub == "communities":
+		e.handleCommunities(w, r, sr)
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/info"):
+		groupJID := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/info")
+		e.handleGroupInfo(w, r, sr, groupJID)
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/leave"):
+		groupJID := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/leave")
+		e.handleLeaveGroup(w, r, sr, groupJID)
+
+	case strings.HasPrefix(sub, "chats/") && strings.HasSuffix(sub, "/state"):
+		chatJID := strings.TrimSuffix(strings.TrimPrefix(sub, "chats/"), "/state")
+		e.handleChatState(w, r, sr, chatJID)
+
+	case sub == "statuses" && r.Method == http.MethodPost:
+		e.handlePostStatus(w, r, sr)
+
 	case sub == "statuses":
 		rows, err := e.cacheDB.Query(`
 			SELECT message_id, from_jid, body, msg_type, media_local_path, timestamp, COALESCE(sender_name, '')
@@ -1441,7 +1495,7 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 50, 1, 50)
 		sinceTS := int64(parseBoundedInt(r.URL.Query().Get("filter.timestamp.gte"), 0, 0, 2147483647))
 		rows, err := e.cacheDB.Query(`
-			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, media_local_path, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, timestamp
+			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, media_local_path, media_filename, media_mime, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, COALESCE(ack, 1), COALESCE(file_size, 0), COALESCE(duration_s, 0), COALESCE(expires_at, 0), timestamp
 			FROM messages
 			WHERE session_name = ? AND chat_id = ? AND timestamp >= ?
 			ORDER BY timestamp DESC LIMIT ?
@@ -1453,10 +1507,10 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		defer rows.Close()
 		out := make([]map[string]any, 0)
 		for rows.Next() {
-			var id, from, to, body, mtype, localPath, sName, sPhone, qID, qSender, qBody, react string
+			var id, from, to, body, mtype, localPath, fname, mime, sName, sPhone, qID, qSender, qBody, react string
 			var fromMe int
-			var ts int64
-			if err := rows.Scan(&id, &from, &to, &fromMe, &body, &mtype, &localPath, &sName, &sPhone, &qID, &qSender, &qBody, &react, &ts); err == nil {
+			var ack, fsize, durS, expAt, ts int64
+			if err := rows.Scan(&id, &from, &to, &fromMe, &body, &mtype, &localPath, &fname, &mime, &sName, &sPhone, &qID, &qSender, &qBody, &react, &ack, &fsize, &durS, &expAt, &ts); err == nil {
 				out = append(out, map[string]any{
 					"id":           id,
 					"from":         chatID,
@@ -1471,9 +1525,14 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 					"fromMe":       fromMe != 0,
 					"body":         body,
 					"timestamp":    ts,
-					"ack":          1,
+					"ack":          ack,
 					"type":         mtype,
 					"mediaRef":     localPath,
+					"fileName":     fname,
+					"fileSize":     fsize,
+					"mimeType":     mime,
+					"durationS":    durS,
+					"expiresAt":    expAt,
 				})
 			}
 		}

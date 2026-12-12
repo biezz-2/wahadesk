@@ -1,8 +1,10 @@
+pub mod backend;
 pub mod client;
 pub mod dto;
 pub mod keyring_store;
 pub mod ws;
 
+pub use backend::WahaEngineBackend;
 pub use client::{
     DownloadedMedia, SendOutcome, WahaClient, WahaClientError, MAX_JSON_BODY_BYTES,
     MAX_MEDIA_BODY_BYTES, MAX_PARALLEL_REQUESTS,
