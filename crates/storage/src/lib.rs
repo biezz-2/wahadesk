@@ -25,7 +25,44 @@ pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Prospek", "#53BDEB"),
 ];
 
-const LATEST_MIGRATION_VERSION: i64 = 4;
+const LATEST_MIGRATION_VERSION: i64 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiProviderRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub model: String,
+    pub secret_ref: String,
+    pub supports_tools: bool,
+    pub consented_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiAuditRecord {
+    pub id: String,
+    pub account_id: String,
+    pub session_id: Option<String>,
+    pub tool_name: String,
+    pub args_summary: String,
+    pub decision: String,
+    pub outcome: String,
+    pub provider_name: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledMessageRecord {
+    pub id: String,
+    pub account_id: String,
+    pub chat_id: String,
+    pub body: String,
+    pub send_at: i64,
+    pub status: String,
+    pub created_at: i64,
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -1354,6 +1391,230 @@ impl Storage {
             .await?;
         Ok(row.map(|r| r.get::<String, _>("value")))
     }
+
+    // -------------------------------------------------------------------------
+    // F8-08 / Migration 0005: AI Assistant providers, policies, audit, schedules
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_ai_provider(&self, rec: &AiProviderRecord) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO ai_providers (id, name, kind, base_url, model, secret_ref, supports_tools, consented_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               kind = excluded.kind,
+               base_url = excluded.base_url,
+               model = excluded.model,
+               secret_ref = excluded.secret_ref,
+               supports_tools = excluded.supports_tools,
+               consented_at = COALESCE(excluded.consented_at, ai_providers.consented_at)",
+        )
+        .bind(&rec.id)
+        .bind(&rec.name)
+        .bind(&rec.kind)
+        .bind(&rec.base_url)
+        .bind(&rec.model)
+        .bind(&rec.secret_ref)
+        .bind(if rec.supports_tools { 1i64 } else { 0i64 })
+        .bind(rec.consented_at)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_ai_providers(&self) -> Result<Vec<AiProviderRecord>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, name, kind, base_url, model, secret_ref, supports_tools, consented_at, created_at
+             FROM ai_providers ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(AiProviderRecord {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                kind: r.try_get("kind")?,
+                base_url: r.try_get("base_url")?,
+                model: r.try_get("model")?,
+                secret_ref: r.try_get("secret_ref")?,
+                supports_tools: r.try_get::<i64, _>("supports_tools")? != 0,
+                consented_at: r.try_get("consented_at")?,
+                created_at: r.try_get("created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_ai_provider(&self, id: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM ai_providers WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_tool_policy(
+        &self,
+        account_id: &str,
+        tool_name: &str,
+        mode: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO ai_tool_policy (account_id, tool_name, mode, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, tool_name) DO UPDATE SET
+               mode = excluded.mode,
+               updated_at = excluded.updated_at",
+        )
+        .bind(account_id)
+        .bind(tool_name)
+        .bind(mode)
+        .bind(Utc::now().timestamp())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_tool_policies(
+        &self,
+        account_id: &str,
+    ) -> Result<HashMap<String, String>, StorageError> {
+        let rows = sqlx::query("SELECT tool_name, mode FROM ai_tool_policy WHERE account_id = ?1")
+            .bind(account_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = HashMap::new();
+        for r in rows {
+            out.insert(r.try_get("tool_name")?, r.try_get("mode")?);
+        }
+        Ok(out)
+    }
+
+    pub async fn append_ai_audit(&self, rec: &AiAuditRecord) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO ai_audit (id, account_id, session_id, tool_name, args_summary, decision, outcome, provider_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(&rec.id)
+        .bind(&rec.account_id)
+        .bind(&rec.session_id)
+        .bind(&rec.tool_name)
+        .bind(&rec.args_summary)
+        .bind(&rec.decision)
+        .bind(&rec.outcome)
+        .bind(&rec.provider_name)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_ai_audit(
+        &self,
+        account_id: &str,
+        limit: i64,
+    ) -> Result<Vec<AiAuditRecord>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, account_id, session_id, tool_name, args_summary, decision, outcome, provider_name, created_at
+             FROM ai_audit WHERE account_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )
+        .bind(account_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(AiAuditRecord {
+                id: r.try_get("id")?,
+                account_id: r.try_get("account_id")?,
+                session_id: r.try_get("session_id")?,
+                tool_name: r.try_get("tool_name")?,
+                args_summary: r.try_get("args_summary")?,
+                decision: r.try_get("decision")?,
+                outcome: r.try_get("outcome")?,
+                provider_name: r.try_get("provider_name")?,
+                created_at: r.try_get("created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn clear_ai_audit(&self, account_id: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM ai_audit WHERE account_id = ?1")
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn clear_assistant_history(&self, account_id: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM ai_sessions WHERE account_id = ?1")
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_scheduled_message(
+        &self,
+        rec: &ScheduledMessageRecord,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO scheduled_messages (id, account_id, chat_id, body, send_at, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .bind(&rec.id)
+        .bind(&rec.account_id)
+        .bind(&rec.chat_id)
+        .bind(&rec.body)
+        .bind(rec.send_at)
+        .bind(&rec.status)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_due_scheduled_messages(
+        &self,
+        now_ts: i64,
+    ) -> Result<Vec<ScheduledMessageRecord>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, account_id, chat_id, body, send_at, status, created_at
+             FROM scheduled_messages WHERE status = 'pending' AND send_at <= ?1 ORDER BY send_at ASC",
+        )
+        .bind(now_ts)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(ScheduledMessageRecord {
+                id: r.try_get("id")?,
+                account_id: r.try_get("account_id")?,
+                chat_id: r.try_get("chat_id")?,
+                body: r.try_get("body")?,
+                send_at: r.try_get("send_at")?,
+                status: r.try_get("status")?,
+                created_at: r.try_get("created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn mark_scheduled_message_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE scheduled_messages SET status = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(status)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1663,7 +1924,7 @@ mod tests {
             let has_backup = std::fs::read_dir(&dir)
                 .unwrap()
                 .filter_map(Result::ok)
-                .any(|e| e.file_name().to_string_lossy().contains(".pre_v4_"));
+                .any(|e| e.file_name().to_string_lossy().contains(".pre_v"));
             assert!(has_backup, "Automatic pre-migration backup must be created");
 
             storage
@@ -2008,5 +2269,51 @@ mod tests {
             "Media Hub first page query too slow: {hub_ms:.2} ms"
         );
         assert!(fts_ms < 250.0, "FTS5 search query too slow: {fts_ms:.2} ms");
+    }
+
+    #[tokio::test]
+    async fn f8_08_assistant_migration_0005_crud_and_audit_log() {
+        let s = Storage::open_in_memory().await.unwrap();
+        let prov = AiProviderRecord {
+            id: "prov-1".into(),
+            name: "Anthropic".into(),
+            kind: "anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4-6".into(),
+            secret_ref: "wahadesk-ai-prov-1".into(),
+            supports_tools: true,
+            consented_at: Some(1_700_000_000),
+            created_at: 1_700_000_000,
+        };
+        s.upsert_ai_provider(&prov).await.unwrap();
+        let list = s.list_ai_providers().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].secret_ref, "wahadesk-ai-prov-1");
+
+        s.upsert_tool_policy("acc-1", "send_message", "off")
+            .await
+            .unwrap();
+        let policies = s.list_tool_policies("acc-1").await.unwrap();
+        assert_eq!(
+            policies.get("send_message").map(String::as_str),
+            Some("off")
+        );
+
+        s.append_ai_audit(&AiAuditRecord {
+            id: "aud-1".into(),
+            account_id: "acc-1".into(),
+            session_id: Some("sess-1".into()),
+            tool_name: "list_chats".into(),
+            args_summary: "{\"limit\":10}".into(),
+            decision: "auto".into(),
+            outcome: "ok".into(),
+            provider_name: "Anthropic".into(),
+            created_at: 1_700_000_010,
+        })
+        .await
+        .unwrap();
+        assert_eq!(s.list_ai_audit("acc-1", 20).await.unwrap().len(), 1);
+        s.clear_ai_audit("acc-1").await.unwrap();
+        assert!(s.list_ai_audit("acc-1", 20).await.unwrap().is_empty());
     }
 }

@@ -4668,6 +4668,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wahadesk-assistant"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wahadesk-core",
+ "wahadesk-waha-client",
+]
+
+[[package]]
 name = "wahadesk-core"
 version = "0.2.0"
 dependencies = [
