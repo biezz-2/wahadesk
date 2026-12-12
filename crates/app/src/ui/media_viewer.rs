@@ -100,6 +100,7 @@ impl InAppMediaViewer {
         self.is_video = is_video;
         self.zoom = 1.0;
         self.paused = false;
+        self.muted = false;
         self.error = None;
         self.elapsed_secs = 0.0;
         self.last_uploaded_frame = 0;
@@ -138,6 +139,8 @@ impl InAppMediaViewer {
     pub fn close(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.open = false;
+        self.muted = false;
+        self.paused = false;
         self.photo_texture = None;
         self.video_texture = None;
         if let Ok(mut guard) = self.latest_frame.lock() {
@@ -589,7 +592,7 @@ impl InAppMediaViewer {
                                         );
                                         ui.add_space(10.0);
 
-                                        let mute_lbl = if self.muted { "Bisu" } else { "Suara" };
+                                        let mute_lbl = if self.muted { "Bunyikan" } else { "Bisukan" };
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -636,9 +639,7 @@ impl InAppMediaViewer {
         }
         if toggle_mute && self.is_video {
             self.muted = !self.muted;
-            if self.muted {
-                stop_windows_audio();
-            }
+            set_windows_audio_muted(self.muted);
         }
         if should_replay {
             if let Some(p) = self.path.clone() {
@@ -753,6 +754,17 @@ fn stop_windows_audio() {
     mci("close wa_vid_audio");
 }
 
+#[cfg(target_os = "windows")]
+fn set_windows_audio_muted(muted: bool) {
+    // setaudio off/on menjaga posisi putar; unmute benar-benar
+    // mengembalikan suara tanpa membuka ulang berkas.
+    if muted {
+        mci("setaudio wa_vid_audio off");
+    } else {
+        mci("setaudio wa_vid_audio on");
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn play_windows_audio(_wav: &Path) {}
 #[cfg(not(target_os = "windows"))]
@@ -761,3 +773,5 @@ fn pause_windows_audio() {}
 fn resume_windows_audio() {}
 #[cfg(not(target_os = "windows"))]
 fn stop_windows_audio() {}
+#[cfg(not(target_os = "windows"))]
+fn set_windows_audio_muted(_muted: bool) {}

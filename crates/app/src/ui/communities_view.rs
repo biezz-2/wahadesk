@@ -231,15 +231,19 @@ fn render_community_detail(
                     TEXT_BRIGHT,
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let _ = icon_button(
+                    if icon_button(
                         ui,
-                        Icon::More,
-                        18.0,
+                        Icon::Refresh,
+                        16.0,
                         egui::vec2(34.0, 34.0),
                         ICON_MUTED,
                         BG_HOVER_SUBTLE,
-                        "Opsi komunitas",
-                    );
+                        "Segarkan komunitas",
+                    )
+                    .clicked()
+                    {
+                        action = CommunitiesAction::Refresh;
+                    }
                 });
             });
         });
@@ -375,11 +379,10 @@ fn render_community_detail(
             if is_admin {
                 let (add_r, add_resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 58.0),
-                    egui::Sense::click(),
+                    egui::Sense::hover(),
                 );
-                if add_resp.hovered() {
-                    ui.painter().rect_filled(add_r, 0.0, BG_HOVER_SUBTLE);
-                }
+                let _ = add_resp
+                    .on_hover_text("Tambah grup ke komunitas belum didukung engine");
                 let inner = add_r.shrink2(egui::vec2(18.0, 9.0));
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.horizontal(|ui| {
@@ -394,7 +397,7 @@ fn render_community_detail(
                             egui::Rect::from_center_size(c_r.center(), egui::vec2(18.0, 18.0)),
                             ACCENT_GREEN,
                         );
-                        ui.label(rich_medium("Tambah grup", 14.5, TEXT_PRIMARY));
+                        ui.label(rich_medium("Tambah grup (belum didukung engine)", 14.5, TEXT_SECONDARY));
                     });
                 });
             }

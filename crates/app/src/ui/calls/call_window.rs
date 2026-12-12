@@ -133,9 +133,9 @@ pub fn render_active_call_ui(
                 inline_icon(ui, Icon::Lock, 14.0, ACCENT_GREEN);
                 ui.label(rich_regular(
                     if sess.video_enabled {
-                        "Video H.264 720p25 · Terenkripsi E2EE"
+                        "Simulasi panggilan video (demo)"
                     } else {
-                        "Suara WASAPI (AEC/NS/AGC) · Terenkripsi E2EE"
+                        "Simulasi panggilan suara (demo)"
                     },
                     12.0,
                     TEXT_SECONDARY,

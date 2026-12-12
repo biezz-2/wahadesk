@@ -568,15 +568,20 @@ impl WahaDeskApp {
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| {
+                        // Saluran hanya di tab Saluran (tidak bila
+                        // terarsip); filter lain mengecualikannya.
+                        let is_channel =
+                            c.is_channel || c.chat_id.ends_with("@newsletter");
                         let matches_tab = match self.nav_tab {
                             NavTab::Archived => c.is_archived,
-                            NavTab::Channels => c.is_channel || c.chat_id.ends_with("@newsletter"),
+                            NavTab::Channels => !c.is_archived && is_channel,
                             NavTab::Communities => !c.is_archived && c.chat_id.ends_with("@g.us"),
                             _ => match self.chat_filter {
-                                ChatFilter::All => !c.is_archived && !c.is_channel,
-                                ChatFilter::Unread => !c.is_archived && c.unread_count > 0,
+                                ChatFilter::All => !c.is_archived && !is_channel,
+                                ChatFilter::Unread => !c.is_archived && !is_channel && c.unread_count > 0,
                                 ChatFilter::Favorites => {
                                     !c.is_archived
+                                        && !is_channel
                                         && (c.is_favorite
                                             || self.favorite_chats.contains(&c.chat_id))
                                 }

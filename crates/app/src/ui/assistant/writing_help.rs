@@ -31,7 +31,7 @@ pub fn apply_local_writing_help(draft: &str, mode: WritingHelpMode) -> String {
         }
         WritingHelpMode::Concise => trimmed.chars().take(120).collect(),
         WritingHelpMode::TranslateIdEn => {
-            format!("[Draf Terjemahan] {trimmed}")
+            format!("[Terjemahan belum tersedia; draf lokal] {trimmed}")
         }
     }
 }
@@ -54,14 +54,14 @@ pub fn render_writing_help_modal(
         return WritingHelpAction::None;
     }
     let mut action = WritingHelpAction::None;
-    egui::Window::new("Bantuan Menulis (Asisten WahaDesk)")
+    egui::Window::new("Bantuan Menulis Lokal Eksperimental")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_max_width(440.0);
             ui.label(rich_regular(
-                "Hasil bantuan menulis hanya mengisi kolom ketik dan tidak pernah mengirim pesan otomatis.",
+                "Bantuan menulis lokal eksperimental (bukan AI): hasil hanya mengisi kolom ketik dan tidak pernah mengirim pesan otomatis. Terjemahan belum tersedia.",
                 12.0,
                 TEXT_SECONDARY,
             ));
@@ -78,9 +78,20 @@ pub fn render_writing_help_modal(
                         (WritingHelpMode::Polish, "Rapikan"),
                         (WritingHelpMode::Polite, "Lebih sopan"),
                         (WritingHelpMode::Concise, "Lebih singkat"),
-                        (WritingHelpMode::TranslateIdEn, "Terjemahkan"),
+                        (WritingHelpMode::TranslateIdEn, "Terjemahkan (belum tersedia)"),
                     ] {
-                        if ui.button(lbl).clicked() {
+                        let resp = ui.add_enabled(
+                            mode != WritingHelpMode::TranslateIdEn,
+                            egui::Button::new(lbl),
+                        );
+                        let resp = if mode == WritingHelpMode::TranslateIdEn {
+                            resp.on_disabled_hover_text(
+                                "Terjemahan belum tersedia di bantuan menulis lokal",
+                            )
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
                             action = WritingHelpAction::RunMode(mode);
                         }
                     }

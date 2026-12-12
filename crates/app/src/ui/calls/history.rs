@@ -231,7 +231,7 @@ pub fn render_calls_history_view(
                     ui.horizontal(|ui| {
                         inline_icon(ui, Icon::Lock, 14.0, ACCENT_GREEN);
                         ui.label(rich_regular(
-                            "Panggilan suara & video terenkripsi ujung-ke-ujung (Jalur B: whatsapp-rust VoIP).",
+                            "Riwayat panggilan lokal. Panggilan sungguhan hanya tersedia bila engine mendukungnya; di mode demo ini simulasi.",
                             12.5,
                             TEXT_SECONDARY,
                         ));
@@ -270,7 +270,7 @@ pub fn render_calls_history_view(
                                 .corner_radius(egui::CornerRadius::same(22))
                                 .min_size(egui::vec2(170.0, 42.0)),
                             )
-                            .on_disabled_hover_text("Aktifkan panggilan video di Setelan terlebih dahulu.")
+                            .on_disabled_hover_text("Panggilan video belum aktif: engine belum mendukungnya atau toggle video mati.")
                             .clicked()
                         {
                             action = CallHistoryAction::StartCall {

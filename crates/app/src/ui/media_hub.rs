@@ -49,6 +49,18 @@ pub struct MediaHubUiState {
     pub last_loaded_key: Option<(Option<String>, MediaHubTabKind, String, MediaHubSort)>,
 }
 
+impl MediaHubUiState {
+    pub fn reset_selection_query_sort(&mut self) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.sort = MediaHubSort::default();
+        self.sort_menu_open = false;
+        self.select_mode = false;
+        self.selected_ids.clear();
+        self.lightbox_idx = None;
+    }
+}
+
 pub fn tab_to_kind(tab: MediaHubTab) -> MediaHubTabKind {
     match tab {
         MediaHubTab::Media => MediaHubTabKind::Media,
@@ -96,8 +108,8 @@ pub fn render_media_hub_modal(
     ui_state: &mut MediaHubUiState,
 ) -> MediaHubAction {
     if !*open {
-        ui_state.lightbox_idx = None;
-        ui_state.sort_menu_open = false;
+        ui_state.reset_selection_query_sort();
+        ui_state.last_loaded_key = None;
         return MediaHubAction::None;
     }
 
@@ -119,6 +131,12 @@ pub fn render_media_hub_modal(
         return MediaHubAction::None;
     }
 
+    // Ganti scope: seleksi/query/sort lama tidak boleh terbawa.
+    if let Some((prev_scope, _, _, _)) = &ui_state.last_loaded_key {
+        if prev_scope.as_deref() != scope_chat_id {
+            ui_state.reset_selection_query_sort();
+        }
+    }
     // Trigger keyset load whenever scope / tab / search / sort changes
     let curr_kind = tab_to_kind(*active_tab);
     let curr_key = (
@@ -223,9 +241,9 @@ pub fn render_media_hub_modal(
                                                         .corner_radius(egui::CornerRadius::same(16))
                                                         .min_size(egui::vec2(84.0, 34.0)),
                                                     );
-                                                    if btn.clicked() {
+                                                    if btn.clicked() && *active_tab != tab {
                                                         *active_tab = tab;
-                                                        ui_state.lightbox_idx = None;
+                                                        ui_state.reset_selection_query_sort();
                                                     }
                                                 }
                                             });
@@ -360,6 +378,7 @@ pub fn render_media_hub_modal(
                                                             .clicked()
                                                         {
                                                             ui_state.sort = s;
+                                                            ui_state.sort_menu_open = false;
                                                         }
                                                     }
                                                     ui.label(rich_regular(
@@ -462,7 +481,7 @@ pub fn render_media_hub_modal(
                                                 if ui
                                                     .add_enabled(
                                                         sel_count > 0,
-                                                        egui::Button::new("Ekspor"),
+                                                        egui::Button::new("Salin daftar"),
                                                     )
                                                     .clicked()
                                                 {
@@ -1053,7 +1072,11 @@ fn render_documents_tab(
                 });
 
                 if resp.clicked() {
-                    if dangerous {
+                    if ui_state.select_mode {
+                        if !ui_state.selected_ids.remove(&item.message_id) {
+                            ui_state.selected_ids.insert(item.message_id.clone());
+                        }
+                    } else if dangerous {
                         action = MediaHubAction::DangerousFileBlocked(fname.to_string());
                     } else if let Some(ref p) = item.media_ref {
                         action = MediaHubAction::OpenLocalFile(p.clone());
@@ -1237,7 +1260,13 @@ fn render_links_tab(
                 });
 
                 if resp.clicked() {
-                    action = MediaHubAction::OpenUrl(url.clone());
+                    if ui_state.select_mode {
+                        if !ui_state.selected_ids.remove(&item.message_id) {
+                            ui_state.selected_ids.insert(item.message_id.clone());
+                        }
+                    } else {
+                        action = MediaHubAction::OpenUrl(url.clone());
+                    }
                 }
             }
         });

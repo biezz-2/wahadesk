@@ -444,21 +444,34 @@ pub fn render_status_viewer_overlay(
     let Some(idx) = *active_idx else {
         viewer_state.last_idx = None;
         viewer_state.elapsed_s = 0.0;
+        viewer_state.muted = false;
+        viewer_state.paused = false;
+        reply_draft.clear();
         return StatusViewerAction::None;
     };
     if idx >= statuses.len() {
         *active_idx = None;
+        viewer_state.last_idx = None;
+        viewer_state.muted = false;
+        viewer_state.paused = false;
+        reply_draft.clear();
         return StatusViewerAction::None;
     }
     if viewer_state.last_idx != Some(idx) {
         viewer_state.last_idx = Some(idx);
         viewer_state.elapsed_s = 0.0;
+        viewer_state.muted = false;
+        viewer_state.paused = false;
+        reply_draft.clear();
     }
     statuses[idx].viewed = true;
 
     let mut action = StatusViewerAction::None;
     let screen = ctx.screen_rect();
     let mut reply_has_focus = false;
+    // Fokus frame sebelumnya: panah/Esc tidak boleh menavigasi atau
+    // menutup viewer saat pengguna mengetik balasan.
+    let typing = ctx.memory(|m| m.focused().is_some());
 
     egui::Area::new(egui::Id::new("figcraft_status_viewer_overlay"))
         .order(egui::Order::Foreground)
@@ -487,6 +500,10 @@ pub fn render_status_viewer_overlay(
             );
             if back_resp.clicked() {
                 *active_idx = None;
+                reply_draft.clear();
+                viewer_state.muted = false;
+                viewer_state.paused = false;
+                viewer_state.last_idx = None;
             }
 
             // Top-right Close Button (40x40, #1E2020)
@@ -506,8 +523,14 @@ pub fn render_status_viewer_overlay(
                 egui::Rect::from_center_size(close_rect.center(), egui::vec2(16.0, 16.0)),
                 TEXT_PRIMARY,
             );
-            if close_resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if close_resp.clicked()
+                || (!typing && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+            {
                 *active_idx = None;
+                reply_draft.clear();
+                viewer_state.muted = false;
+                viewer_state.paused = false;
+                viewer_state.last_idx = None;
             }
 
             // Stage Geometry (460x840) + Prev/Next 48x48 positioned +/-20px from stage edges
@@ -533,9 +556,12 @@ pub fn render_status_viewer_overlay(
                     egui::Rect::from_center_size(next_rect.center(), egui::vec2(20.0, 20.0)),
                     TEXT_PRIMARY,
                 );
-                if next_resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                if next_resp.clicked()
+                    || (!typing && ui.input(|i| i.key_pressed(egui::Key::ArrowRight)))
+                {
                     *active_idx = Some(idx + 1);
                     viewer_state.elapsed_s = 0.0;
+                    reply_draft.clear();
                 }
             }
 
@@ -556,9 +582,12 @@ pub fn render_status_viewer_overlay(
                     egui::Rect::from_center_size(prev_rect.center(), egui::vec2(20.0, 20.0)),
                     TEXT_PRIMARY,
                 );
-                if prev_resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                if prev_resp.clicked()
+                    || (!typing && ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)))
+                {
                     *active_idx = Some(idx - 1);
                     viewer_state.elapsed_s = 0.0;
+                    reply_draft.clear();
                 }
             }
 
@@ -647,9 +676,9 @@ pub fn render_status_viewer_overlay(
                                                 egui::vec2(30.0, 30.0),
                                                 TEXT_PRIMARY,
                                                 BG_HOVER_SUBTLE,
-                                                "Opsi status",
+                                                "Opsi status belum didukung engine",
                                             );
-                                            if icon_button(
+                                            let _ = icon_button(
                                                 ui,
                                                 if viewer_state.muted {
                                                     Icon::VolumeOff
@@ -660,16 +689,8 @@ pub fn render_status_viewer_overlay(
                                                 egui::vec2(30.0, 30.0),
                                                 TEXT_PRIMARY,
                                                 BG_HOVER_SUBTLE,
-                                                if viewer_state.muted {
-                                                    "Bunyikan"
-                                                } else {
-                                                    "Bisukan"
-                                                },
-                                            )
-                                            .clicked()
-                                            {
-                                                viewer_state.muted = !viewer_state.muted;
-                                            }
+                                                "Suara status belum diputar di viewer ini",
+                                            );
                                             if icon_button(
                                                 ui,
                                                 if viewer_state.paused {
@@ -833,7 +854,7 @@ pub fn render_status_viewer_overlay(
                                         ),
                                         ACCENT_DANGER,
                                     );
-                                    if hresp.on_hover_text("Kirim reaksi hati").clicked() {
+                                    if hresp.on_hover_text("Kirim pesan hati ke pengirim (bukan reaksi status)").clicked() {
                                         action = StatusViewerAction::SendHeartReaction {
                                             sender_jid: st.sender_jid.clone(),
                                             sender_name: st.name.clone(),

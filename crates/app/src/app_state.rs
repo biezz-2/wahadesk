@@ -87,6 +87,7 @@ pub(crate) struct WahaDeskApp {
     // In-memory visual QR code
     pub(crate) qr_session: Option<String>,
     pub(crate) qr_texture: Option<egui::TextureHandle>,
+    pub(crate) qr_last_refresh_at: f64,
 
     // Remote WAHA form inside Settings
     pub(crate) form_name: String,
@@ -255,6 +256,7 @@ impl WahaDeskApp {
             new_account_name: "akun-2".into(),
             qr_session: None,
             qr_texture: None,
+            qr_last_refresh_at: 0.0,
             form_name: "WAHA Remote".into(),
             form_url: "https://waha.example.com".into(),
             form_kind: ConnectionKind::Remote,
@@ -413,6 +415,7 @@ impl WahaDeskApp {
             new_account_name: "akun-2".into(),
             qr_session,
             qr_texture,
+            qr_last_refresh_at: 0.0,
             form_name: "WAHA Remote".into(),
             form_url: "https://waha.example.com".into(),
             form_kind: ConnectionKind::Remote,
@@ -456,11 +459,8 @@ impl WahaDeskApp {
             feature_flags: FeatureFlags::default(),
             engine_health: preset.engine_health.clone(),
             engine_capabilities: EngineCapabilities::embedded_go(),
-            sync_progress: if preset.bootstrapping {
-                Some(0.42)
-            } else {
-                None
-            },
+            // Tidak ada persen sinkronisasi nyata; indeterminate jujur.
+            sync_progress: None,
             show_assistant_rail_icon: true,
             assistant_activation_open: false,
             profile_popover_open: false,
@@ -750,6 +750,47 @@ impl WahaDeskApp {
         true
     }
 
+    pub(crate) fn is_demo(&self) -> bool {
+        matches!(self.runtime, AppRuntime::Demo(_))
+    }
+    pub(crate) fn calls_supported(&self) -> bool {
+        self.is_demo()
+            || (self.feature_flags.calls_audio && self.engine_capabilities.supports_any_calls())
+    }
+    pub(crate) fn save_bool_setting(&mut self, key: &str, value: bool) {
+        self.send_cmd(AppCommand::SaveSetting {
+            key: key.into(),
+            value: if value { "1".into() } else { "0".into() },
+        });
+    }
+    pub(crate) fn apply_bool_setting(&mut self, key: &str, on: bool) {
+        match key {
+            "show_assistant_rail_icon" => self.show_assistant_rail_icon = on,
+            "auto_download_media" => self.auto_download_media = on,
+            "stay_logged_in" => self.stay_logged_in = on,
+            "calls_audio" => self.feature_flags.calls_audio = on,
+            "calls_video" => self.feature_flags.calls_video = on,
+            "calls_group" => self.feature_flags.calls_group = on,
+            "assistant_enabled" => {
+                self.feature_flags.assistant = on;
+                self.assistant_ui.policy.assistant_enabled = on;
+            }
+            "assistant_mcp_server" => self.feature_flags.assistant_mcp_server = on,
+            _ => {}
+        }
+        self.sync_calls_policy();
+    }
+    pub(crate) fn open_media_hub(
+        &mut self,
+        scope_chat_id: Option<String>,
+        tab: MediaHubTab,
+    ) {
+        self.media_hub_scope_chat_id = scope_chat_id;
+        self.media_hub_tab = tab;
+        self.media_hub_items.clear();
+        self.media_hub_ui = crate::ui::media_hub::MediaHubUiState::default();
+        self.media_hub_open = true;
+    }
     pub(crate) fn send_cmd(&mut self, cmd: AppCommand) {
         // Ganti akun (dari jalur UI mana pun): label akun baru wajib dimuat
         // ulang dan filter label/pencarian akun lama direset. Segarkan akun
@@ -1252,15 +1293,23 @@ impl WahaDeskApp {
                             self.send_cmd(AppCommand::LoadLabels { account_id: acc });
                         }
                     }
-                    self.send_cmd(AppCommand::LoadSetting {
-                        key: "local_pin_hash".into(),
-                    });
-                    self.send_cmd(AppCommand::LoadSetting {
-                        key: "keep_archived".into(),
-                    });
-                    self.send_cmd(AppCommand::LoadSetting {
-                        key: "chat_theme".into(),
-                    });
+                    for key in [
+                        "local_pin_hash",
+                        "keep_archived",
+                        "chat_theme",
+                        "app_lock_enabled",
+                        "show_assistant_rail_icon",
+                        "auto_download_media",
+                        "stay_logged_in",
+                        "ws_auth_mode",
+                        "calls_audio",
+                        "calls_video",
+                        "calls_group",
+                        "assistant_enabled",
+                        "assistant_mcp_server",
+                    ] {
+                        self.send_cmd(AppCommand::LoadSetting { key: key.into() });
+                    }
                 }
                 AppEvent::ConnectionTested(res) => {
                     self.last_test_result = Some(res);
@@ -1295,6 +1344,7 @@ impl WahaDeskApp {
                         .iter()
                         .any(|a| a.session_name == session_name && a.status == "WORKING");
                     if !target_is_working && (!has_working || self.explicit_qr_mode) {
+                        self.qr_last_refresh_at = ctx.input(|i| i.time);
                         self.qr_session = Some(session_name);
                         self.qr_texture = build_qr_texture(ctx, &qr_raw);
                         if self.explicit_qr_mode {
@@ -1775,11 +1825,17 @@ impl WahaDeskApp {
                 }
                 AppEvent::MediaHubLoaded {
                     scope_chat_id,
+                    tab,
                     items,
                     append,
-                    ..
                 } => {
-                    self.media_hub_scope_chat_id = scope_chat_id;
+                    // Respons tab/scope lama tidak boleh menimpa
+                    // tab/scope yang sedang aktif.
+                    if tab != crate::ui::media_hub::tab_to_kind(self.media_hub_tab)
+                        || scope_chat_id != self.media_hub_scope_chat_id
+                    {
+                        continue;
+                    }
                     if append {
                         self.media_hub_items.extend(items);
                     } else {
@@ -1789,6 +1845,9 @@ impl WahaDeskApp {
                 AppEvent::SettingLoaded { key, value } => {
                     if key == "local_pin_hash" {
                         self.local_pin_hash = value;
+                        if self.app_lock_enabled && self.local_pin_hash.is_some() {
+                            self.app_locked = true;
+                        }
                     } else if key == "keep_archived" {
                         if let Some(v) = value {
                             self.keep_archived = v != "0" && v != "false";
@@ -1798,6 +1857,26 @@ impl WahaDeskApp {
                             value.as_deref().and_then(chat_theme_idx_from_setting)
                         {
                             self.chat_theme_idx = idx;
+                        }
+                    } else if key == "ws_auth_mode" {
+                        self.ws_auth_mode = match value.as_deref() {
+                            Some("query") => WsAuthMode::QueryParam,
+                            _ => WsAuthMode::Header,
+                        };
+                    } else if matches!(
+                        key.as_str(),
+                        "show_assistant_rail_icon"
+                            | "auto_download_media"
+                            | "stay_logged_in"
+                            | "calls_audio"
+                            | "calls_video"
+                            | "calls_group"
+                            | "assistant_enabled"
+                            | "assistant_mcp_server"
+                    ) {
+                        if let Some(v) = value.as_deref() {
+                            let on = v == "1" || v == "true";
+                            self.apply_bool_setting(&key, on);
                         }
                     } else if key == "app_lock_enabled" {
                         let enabled = matches!(value.as_deref(), Some("1") | Some("true"));
@@ -1963,9 +2042,7 @@ impl WahaDeskApp {
                 self.focus_drawer_search = true;
             }
             ChatMenuAction::OpenMediaHub => {
-                self.media_hub_scope_chat_id = target_id;
-                self.media_hub_tab = MediaHubTab::Media;
-                self.media_hub_open = true;
+                self.open_media_hub(target_id, MediaHubTab::Media);
             }
             ChatMenuAction::EnterSelectMessages => {
                 if let Some(cid) = target_id {
@@ -2204,6 +2281,9 @@ impl WahaDeskApp {
                         self.active_status_idx = Some(idx);
                         self.status_viewer_ui.elapsed_s = 0.0;
                         self.status_viewer_ui.paused = false;
+                        self.status_viewer_ui.muted = false;
+                        self.status_viewer_ui.last_idx = None;
+                        self.status_reply_draft.clear();
                         let mut fetch_cmd = None;
                         if let (Some(acc_id), Some(st)) =
                             (self.selected_account_id.clone(), self.statuses.get(idx))
@@ -2237,6 +2317,10 @@ impl WahaDeskApp {
                     crate::ui::status_view::StatusSidebarAction::Refresh => {
                         if let Some(acc_id) = self.selected_account_id.clone() {
                             self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
+                        } else {
+                            self.banner_error = Some(
+                                "Tidak ada akun terpilih; status tidak dapat disegarkan.".into(),
+                            );
                         }
                     }
                     crate::ui::status_view::StatusSidebarAction::None => {}
@@ -2334,18 +2418,23 @@ impl WahaDeskApp {
                                     text: self.status_viewer_ui.text_draft.trim().to_string(),
                                     background_hex: bg_hex.to_string(),
                                 });
-                                self.status_viewer_ui.text_draft.clear();
-                                self.status_viewer_ui.text_composer_open = false;
                             }
                         });
                     });
                 });
-            if let (Some(acc_id), Some(payload)) = (self.selected_account_id.clone(), post_payload)
-            {
-                self.send_cmd(AppCommand::PostStatus {
-                    account_id: acc_id,
-                    payload,
-                });
+            if let Some(payload) = post_payload {
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::PostStatus {
+                        account_id: acc_id,
+                        payload,
+                    });
+                    self.status_viewer_ui.text_draft.clear();
+                    self.status_viewer_ui.text_composer_open = false;
+                } else {
+                    self.banner_error = Some(
+                        "Tidak ada akun terpilih; draf status teks tetap disimpan.".into(),
+                    );
+                }
             }
         }
 
@@ -2387,14 +2476,19 @@ impl WahaDeskApp {
                 self.status_viewer_ui.media_composer_path = None;
                 self.status_viewer_ui.media_caption.clear();
             } else if send_media {
-                let caption = std::mem::take(&mut self.status_viewer_ui.media_caption);
-                self.status_viewer_ui.media_composer_path = None;
                 if let Some(acc_id) = self.selected_account_id.clone() {
+                    let caption = std::mem::take(&mut self.status_viewer_ui.media_caption);
+                    self.status_viewer_ui.media_composer_path = None;
                     self.send_cmd(AppCommand::PostStatusMediaFile {
                         account_id: acc_id,
                         path,
                         caption,
                     });
+                } else {
+                    self.banner_error = Some(
+                        "Tidak ada akun terpilih; berkas dan keterangan status tetap disimpan."
+                            .into(),
+                    );
                 }
             }
         }
@@ -2409,12 +2503,13 @@ impl WahaDeskApp {
         match action {
             AssistantSettingsAction::ToggleAssistantEnabled(on) => {
                 self.feature_flags.assistant = on;
+                self.save_bool_setting("assistant_enabled", on);
                 self.assistant_ui.policy.assistant_enabled = on;
                 if on {
                     self.assistant_ui.policy.kill_switch_active = false;
                 }
                 self.banner_info = Some(if on {
-                    "Asisten AI diaktifkan (alat baca aktif; semua alat tulis tetap Mati).".into()
+                    "Asisten lokal eksperimental diaktifkan (jawaban ringkasan lokal; provider AI belum tersambung untuk chat).".into()
                 } else {
                     "Asisten AI dinonaktifkan.".into()
                 });
@@ -2458,19 +2553,20 @@ impl WahaDeskApp {
             }
             AssistantSettingsAction::ToggleMcpServer(on) => {
                 self.feature_flags.assistant_mcp_server = on;
+                self.save_bool_setting("assistant_mcp_server", on);
                 if on {
                     let cfg = wahadesk_assistant_mcp::LocalMcpServerConfig::generate_random(18770);
                     let preview: String = cfg.bearer_token.chars().take(8).collect();
                     self.assistant_ui.mcp_running_addr = Some(format!("127.0.0.1:{}", cfg.port));
                     self.assistant_ui.mcp_token_preview = Some(format!("{preview}…"));
                     self.banner_info = Some(
-                        "Server MCP lokal dikonfigurasi (127.0.0.1 saja, token acak + konfirmasi UI)."
+                        "Konfigurasi MCP dibuat, tetapi server MCP belum berjalan."
                             .into(),
                     );
                 } else {
                     self.assistant_ui.mcp_running_addr = None;
                     self.assistant_ui.mcp_token_preview = None;
-                    self.banner_info = Some("Server MCP lokal dimatikan.".into());
+                    self.banner_info = Some("Konfigurasi MCP dimatikan (server memang belum berjalan).".into());
                 }
             }
             AssistantSettingsAction::ExportAuditLog => {
@@ -2498,6 +2594,10 @@ impl WahaDeskApp {
             AssistantSettingsAction::DisableAndClearHistory => {
                 self.feature_flags.assistant = false;
                 self.feature_flags.assistant_mcp_server = false;
+                self.save_bool_setting("assistant_enabled", false);
+                self.save_bool_setting("assistant_mcp_server", false);
+                self.assistant_ui.mcp_running_addr = None;
+                self.assistant_ui.mcp_token_preview = None;
                 self.assistant_ui.policy.trigger_kill_switch();
                 self.assistant_ui.sessions = vec![crate::ui::assistant::UiAssistantSession {
                     id: "sess-1".into(),
@@ -2550,19 +2650,13 @@ impl WahaDeskApp {
                             c.last_message_preview.as_deref().unwrap_or("")
                         ));
                     }
-                    let citation_hint = self
-                        .messages
-                        .last()
-                        .map(|m| format!("\n\nSumber: [msg:{}:{}]", m.chat_id, m.message_id))
-                        .unwrap_or_default();
+                    // Tanpa sitasi palsu: ringkasan lokal ini tidak
+                    // menautkan pesan sumber tertentu.
                     let reply = if unread_lines.is_empty() {
-                        format!(
-                            "Permintaan diterima ({}). Tidak ditemukan pesan belum dibaca dalam cakupan.{citation_hint}",
-                            self.assistant_ui.provider_cfg.model
-                        )
+                        "Jawaban lokal eksperimental (provider AI belum tersambung untuk chat): tidak ditemukan pesan belum dibaca dalam cakupan.".to_string()
                     } else {
                         format!(
-                            "Ikhtisar obrolan belum dibaca (tidak menandai terbaca, chat terkunci dikecualikan):\n{}{citation_hint}",
+                            "Jawaban lokal eksperimental (provider AI belum tersambung untuk chat; prompt apa pun saat ini hanya diringkas dari pesan belum dibaca, tidak menandai terbaca, chat terkunci dikecualikan):\n{}",
                             unread_lines.join("\n")
                         )
                     };
@@ -2572,7 +2666,7 @@ impl WahaDeskApp {
                             is_user: false,
                             text: reply,
                             tool_cards: vec![crate::ui::assistant::UiAssistantToolCard {
-                                tool_name: "get_unread".into(),
+                                tool_name: "ringkasan_lokal_belum_dibaca".into(),
                                 summary:
                                     "Dibaca tanpa menandai terbaca (chat terkunci dikecualikan)"
                                         .into(),
@@ -2640,6 +2734,7 @@ impl WahaDeskApp {
             }
             crate::ui::assistant::panel::AssistantPanelAction::TriggerKillSwitch => {
                 self.feature_flags.assistant = false;
+                self.save_bool_setting("assistant_enabled", false);
                 self.assistant_ui.policy.trigger_kill_switch();
                 self.assistant_ui.streaming_in_flight = false;
                 self.assistant_ui.pending_approvals.clear();
@@ -2656,11 +2751,12 @@ impl WahaDeskApp {
     }
 
     pub(crate) fn sync_calls_policy(&mut self) {
+        let demo = self.is_demo();
         self.calls_ui.machine.policy = wahadesk_calls::CallFeaturePolicy {
-            calls_audio: self.feature_flags.calls_audio,
-            calls_video: self.feature_flags.calls_video,
-            calls_group: self.feature_flags.calls_group,
-            remote_waha: self.engine_capabilities.remote_waha,
+            calls_audio: demo || self.feature_flags.calls_audio,
+            calls_video: demo || self.feature_flags.calls_video,
+            calls_group: demo || self.feature_flags.calls_group,
+            remote_waha: !demo && self.engine_capabilities.remote_waha,
         };
     }
 
@@ -2671,6 +2767,12 @@ impl WahaDeskApp {
         is_video: bool,
         is_group: bool,
     ) {
+        if !self.calls_supported() {
+            self.banner_error = Some(
+                "Panggilan belum didukung engine saat ini.".into(),
+            );
+            return;
+        }
         self.sync_calls_policy();
         match self
             .calls_ui
@@ -2717,7 +2819,7 @@ impl WahaDeskApp {
         match crate::ui::calls::history::render_calls_history_view(
             ctx,
             &mut self.calls_ui,
-            self.feature_flags.calls_video,
+            is_demo || self.feature_flags.calls_video,
             is_demo,
         ) {
             crate::ui::calls::history::CallHistoryAction::StartCall {
@@ -2734,7 +2836,7 @@ impl WahaDeskApp {
                     format!("demo-in-{}", uuid::Uuid::new_v4()),
                     "6280000000006@s.whatsapp.net",
                     "Joko Contoh",
-                    self.feature_flags.calls_video,
+                    true,
                     false,
                     wahadesk_calls::ChatPrivacyFlags::default(),
                 );
@@ -2747,11 +2849,38 @@ impl WahaDeskApp {
     }
 
     fn render_call_overlays(&mut self, ctx: &egui::Context) {
+        // Panggilan live tanpa signaling nyata tidak boleh macet
+        // selamanya di fase menyambungkan.
+        if !self.is_demo() {
+            let timed_out = self
+                .calls_ui
+                .machine
+                .active_session
+                .as_ref()
+                .map(|s| {
+                    matches!(
+                        s.phase,
+                        wahadesk_calls::CallPhase::Connecting
+                            | wahadesk_calls::CallPhase::Calling
+                            | wahadesk_calls::CallPhase::Ringing
+                    ) && chrono::Utc::now().timestamp() - s.started_at > 30
+                })
+                .unwrap_or(false);
+            if timed_out {
+                if let Ok(summary) = self.calls_ui.machine.hangup() {
+                    self.persist_completed_call(summary);
+                }
+                self.banner_error = Some(
+                    "Panggilan gagal tersambung (timeout 30 detik); engine belum mendukung panggilan."
+                        .into(),
+                );
+            }
+        }
         if let Some(sess) = self.calls_ui.machine.active_session.clone() {
             match crate::ui::calls::incoming::render_incoming_call_dialog(
                 ctx,
                 &sess,
-                self.feature_flags.calls_video,
+                self.is_demo() || self.feature_flags.calls_video,
             ) {
                 crate::ui::calls::incoming::IncomingCallAction::AcceptAudio => {
                     if let Err(e) = self.calls_ui.machine.accept_incoming(false, None) {
@@ -2772,10 +2901,11 @@ impl WahaDeskApp {
             }
         }
 
+        let call_video_enabled = self.is_demo() || self.feature_flags.calls_video;
         match crate::ui::calls::call_window::render_active_call_ui(
             ctx,
             &mut self.calls_ui,
-            self.feature_flags.calls_video,
+            call_video_enabled,
         ) {
             crate::ui::calls::call_window::CallWindowAction::ToggleMute => {
                 let _ = self.calls_ui.machine.toggle_mute();
@@ -3112,7 +3242,7 @@ impl WahaDeskApp {
                     crate::ui::login_loading::render_loading_screen(
                         ui,
                         self.sync_progress,
-                        "Jangan tutup jendela ini. Pesan Anda sedang diunduh.",
+                        "Memuat data lokal dan menyambungkan engine...",
                     );
                 });
             return;
@@ -3128,6 +3258,25 @@ impl WahaDeskApp {
                 .qr_session
                 .clone()
                 .unwrap_or_else(|| "default".to_string());
+            let stay_before = self.stay_logged_in;
+            if !self.is_demo() {
+                ctx.request_repaint_after(std::time::Duration::from_secs(5));
+                let now = ctx.input(|i| i.time);
+                if self.qr_last_refresh_at > 0.0 && now - self.qr_last_refresh_at >= 25.0 {
+                    if let Some(acc) = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.session_name == sess_title)
+                        .cloned()
+                    {
+                        self.qr_last_refresh_at = now;
+                        self.send_cmd(AppCommand::FetchQr {
+                            instance_id: acc.instance_id,
+                            session_name: acc.session_name,
+                        });
+                    }
+                }
+            }
             let mut login_action = crate::ui::login_loading::LoginAction::None;
             egui::CentralPanel::default()
                 .frame(
@@ -3144,13 +3293,26 @@ impl WahaDeskApp {
                         has_connected,
                     );
                 });
+            if self.stay_logged_in != stay_before {
+                self.save_bool_setting("stay_logged_in", self.stay_logged_in);
+            }
             match login_action {
                 crate::ui::login_loading::LoginAction::RefreshQr => {
-                    if let Some(acc) = self.current_account().cloned() {
+                    let acc = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.session_name == sess_title)
+                        .cloned()
+                        .or_else(|| self.current_account().cloned());
+                    if let Some(acc) = acc {
+                        self.qr_last_refresh_at = ctx.input(|i| i.time);
                         self.send_cmd(AppCommand::FetchQr {
                             instance_id: acc.instance_id,
                             session_name: acc.session_name,
                         });
+                    } else {
+                        self.banner_error =
+                            Some("Sesi QR yang tampil tidak ditemukan.".into());
                     }
                 }
                 crate::ui::login_loading::LoginAction::OpenRemoteSettings => {
@@ -3215,7 +3377,11 @@ impl WahaDeskApp {
         let channels_count = self
             .chats
             .iter()
-            .filter(|c| c.is_channel || c.chat_id.ends_with("@newsletter"))
+            .filter(|c| {
+                (c.is_channel || c.chat_id.ends_with("@newsletter"))
+                    && !c.is_archived
+                    && c.unread_count > 0
+            })
             .count();
         let archived_count = self.chats.iter().filter(|c| c.is_archived).count();
         let account_name = self
@@ -3227,8 +3393,10 @@ impl WahaDeskApp {
             .current_account()
             .and_then(|a| a.me_id.as_deref())
             .and_then(|jid| self.avatar_textures.get(jid));
-        let show_calls_tab =
-            self.feature_flags.calls_audio && self.engine_capabilities.supports_any_calls();
+        // Tab panggilan selalu terlihat; nonaktif jujur bila engine
+        // belum mendukung (kecuali simulasi demo).
+        let show_calls_tab = true;
+        let calls_enabled = self.calls_supported();
 
         match crate::ui::nav_rail::render_nav_rail(
             ctx,
@@ -3244,6 +3412,7 @@ impl WahaDeskApp {
                 show_assistant_icon: self.show_assistant_rail_icon,
                 assistant_enabled: self.feature_flags.assistant,
                 show_calls_tab,
+                calls_enabled,
                 profile_popover_open: self.profile_popover_open,
             },
         ) {
@@ -3270,8 +3439,8 @@ impl WahaDeskApp {
                 }
             }
             crate::ui::nav_rail::NavRailAction::OpenMediaHub => {
-                self.media_hub_scope_chat_id = None;
-                self.media_hub_open = true;
+                let tab = self.media_hub_tab;
+                self.open_media_hub(None, tab);
             }
             crate::ui::nav_rail::NavRailAction::ClickAssistant => {
                 if self.feature_flags.assistant {
@@ -3385,9 +3554,8 @@ impl WahaDeskApp {
                         self.banner_info =
                             Some("Obrolan terkunci. Masukkan PIN terlebih dahulu.".into());
                     } else {
-                        self.media_hub_scope_chat_id = self.selected_chat_id.clone();
-                        self.media_hub_tab = tab;
-                        self.media_hub_open = true;
+                        let scope = self.selected_chat_id.clone();
+                        self.open_media_hub(scope, tab);
                     }
                 }
                 crate::ui::right_drawer::RightDrawerAction::OpenCommunity(cjid) => {
@@ -3919,7 +4087,7 @@ impl WahaDeskApp {
                             reply_to: None,
                         });
                         self.banner_info =
-                            Some(format!("Reaksi hati dikirim ke status {sender_name}"));
+                            Some(format!("Pesan hati dikirim ke {sender_name} (bukan reaksi status)"));
                     }
                 }
             }
@@ -4073,7 +4241,7 @@ impl WahaDeskApp {
                     .join("\n");
                 ctx.copy_text(summary);
                 self.banner_info = Some(format!(
-                    "{} item Media Hub diekspor (daftar disalin ke clipboard).",
+                    "{} item disalin sebagai daftar ke clipboard (bukan ekspor berkas).",
                     picked.len()
                 ));
             }

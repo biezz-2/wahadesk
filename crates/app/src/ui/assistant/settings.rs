@@ -24,10 +24,10 @@ pub fn render_assistant_settings(
 ) -> AssistantSettingsAction {
     let mut action = AssistantSettingsAction::None;
 
-    ui.label(rich_bold("Asisten AI WahaDesk", 20.0, TEXT_BRIGHT));
+    ui.label(rich_bold("Asisten WahaDesk (lokal eksperimental)", 20.0, TEXT_BRIGHT));
     ui.add_space(4.0);
     ui.label(rich_regular(
-        "Kompatibel OpenAI & Anthropic (termasuk Ollama / LM Studio). Default nonaktif; seluruh alat tulis nonaktif hingga Anda menyalakannya.",
+        "Konfigurasi provider OpenAI/Anthropic dapat disimpan, tetapi provider belum tersambung untuk chat: jawaban saat ini hanya ringkasan lokal pesan belum dibaca. Default nonaktif.",
         12.5,
         TEXT_SECONDARY,
     ));
@@ -35,7 +35,7 @@ pub fn render_assistant_settings(
 
     let mut enabled = assistant_flag;
     if ui
-        .checkbox(&mut enabled, "Aktifkan Asisten AI WahaDesk")
+        .checkbox(&mut enabled, "Aktifkan asisten lokal eksperimental")
         .changed()
     {
         action = AssistantSettingsAction::ToggleAssistantEnabled(enabled);
@@ -255,7 +255,7 @@ pub fn render_assistant_settings(
 
             ui.add_space(12.0);
             ui.label(rich_semibold(
-                "Server MCP Lokal Opsional (127.0.0.1 saja, F9-M01)",
+                "Konfigurasi MCP Lokal (server belum berjalan)",
                 13.5,
                 TEXT_BRIGHT,
             ));
@@ -263,7 +263,7 @@ pub fn render_assistant_settings(
             if ui
                 .checkbox(
                     &mut mcp_on,
-                    "Aktifkan Server MCP lokal (Bearer token acak + validasi Origin + konfirmasi di UI WahaDesk)",
+                    "Buat konfigurasi MCP lokal (server belum dijalankan)",
                 )
                 .changed()
             {
@@ -271,7 +271,7 @@ pub fn render_assistant_settings(
             }
             if let Some(ref addr) = state.mcp_running_addr {
                 ui.label(rich_regular(
-                    format!("MCP aktif di http://{addr}/mcp"),
+                    format!("Konfigurasi MCP dibuat untuk http://{addr}/mcp, tetapi server belum berjalan"),
                     12.0,
                     ACCENT_GREEN,
                 ));

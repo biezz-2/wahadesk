@@ -6,7 +6,7 @@ use wahadesk_calls::{
     PermissionState, VideoPipelineConfig,
 };
 
-/// F10-02, F10-03, F10-04: WASAPI audio & Media Foundation video device selector card.
+/// F10-02, F10-03, F10-04: preferensi perangkat audio & kamera (belum tersambung ke perangkat nyata).
 pub fn render_device_selector(
     ui: &mut egui::Ui,
     devices: &mut DeviceManager,
@@ -25,7 +25,7 @@ pub fn render_device_selector(
             ui.horizontal(|ui| {
                 inline_icon(ui, Icon::Settings, 16.0, ACCENT_GREEN);
                 ui.label(rich_semibold(
-                    "Perangkat Audio & Kamera (WASAPI / Media Foundation)",
+                    "Preferensi Perangkat Audio & Kamera (belum dipakai panggilan sungguhan)",
                     14.5,
                     TEXT_BRIGHT,
                 ));

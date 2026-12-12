@@ -26,6 +26,7 @@ pub struct NavRailParams<'a> {
     pub show_assistant_icon: bool,
     pub assistant_enabled: bool,
     pub show_calls_tab: bool,
+    pub calls_enabled: bool,
     pub profile_popover_open: bool,
 }
 
@@ -134,19 +135,29 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
                     ui.add_space(2.0);
                 }
 
-                // D6: Calls tab ONLY visible when calls feature & capability are active
+                // Tab panggilan selalu terlihat; nonaktif jujur
+                // (redup + tooltip alasan) bila engine belum
+                // mendukungnya di luar mode demo.
                 if params.show_calls_tab {
                     ui.add_space(6.0);
-                    if rail_icon_btn(
-                        ui,
-                        Icon::Phone,
-                        "Panggilan",
-                        params.active_tab == NavTab::Calls,
-                        None,
-                        false,
-                        None,
-                    ) {
-                        action = NavRailAction::SelectTab(NavTab::Calls);
+                    if params.calls_enabled {
+                        if rail_icon_btn(
+                            ui,
+                            Icon::Phone,
+                            "Panggilan",
+                            params.active_tab == NavTab::Calls,
+                            None,
+                            false,
+                            None,
+                        ) {
+                            action = NavRailAction::SelectTab(NavTab::Calls);
+                        }
+                    } else {
+                        rail_icon_btn_disabled(
+                            ui,
+                            Icon::Phone,
+                            "Panggilan belum didukung engine",
+                        );
                     }
                 }
 
@@ -256,6 +267,13 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
         });
 
     action
+}
+
+fn rail_icon_btn_disabled(ui: &mut egui::Ui, icon: Icon, tooltip: &str) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
+    paint_icon(ui, icon, icon_rect, fade(ICON_MUTED, 0.45));
+    resp.on_hover_text(tooltip);
 }
 
 fn rail_icon_btn(

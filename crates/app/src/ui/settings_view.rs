@@ -54,7 +54,7 @@ impl WahaDeskApp {
                     (
                         SettingsSection::General,
                         "General",
-                        "Folder media, startup & penyimpanan",
+                        "Folder media & penyimpanan",
                     ),
                     (
                         SettingsSection::AccountsAndDevices,
@@ -74,12 +74,12 @@ impl WahaDeskApp {
                     (
                         SettingsSection::Assistant,
                         "Asisten AI",
-                        "Penyedia OpenAI/Anthropic, alat, privasi & MCP",
+                        "Penyedia, alat, privasi & MCP (eksperimental)",
                     ),
                     (
                         SettingsSection::Chats,
                         "Chats",
-                        "Tema gelap & auto-download media",
+                        "Auto-download media",
                     ),
                     (
                         SettingsSection::VoiceAndAudio,
@@ -161,10 +161,18 @@ impl WahaDeskApp {
                     SettingsSection::General => {
                         ui.heading("General");
                         ui.add_space(10.0);
-                        ui.checkbox(
-                            &mut self.show_assistant_rail_icon,
-                            "Tampilkan ikon Asisten WahaDesk di bilah navigasi kiri (F3-08)",
-                        );
+                        if ui
+                            .checkbox(
+                                &mut self.show_assistant_rail_icon,
+                                "Tampilkan ikon Asisten WahaDesk di bilah navigasi kiri (F3-08)",
+                            )
+                            .changed()
+                        {
+                            self.save_bool_setting(
+                                "show_assistant_rail_icon",
+                                self.show_assistant_rail_icon,
+                            );
+                        }
                         ui.add_space(10.0);
                         ui.strong("Lokasi Penyimpanan Media & Stiker (di luar SQLite)");
                         ui.colored_label(
@@ -266,9 +274,7 @@ impl WahaDeskApp {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 if ui.small_button("Logout").clicked() {
-                                                    self.send_cmd(AppCommand::LogoutAccount {
-                                                        account_id: acc.id.clone(),
-                                                    });
+                                                    self.confirm_logout_account_id = Some(acc.id.clone());
                                                 }
                                                 if acc.status == "SCAN_QR_CODE"
                                                     && ui.small_button("Tampilkan QR").clicked()
@@ -415,16 +421,13 @@ impl WahaDeskApp {
                                         .changed()
                                     {
                                         if self.app_lock_enabled && self.local_pin_hash.is_none() {
+                                            self.app_lock_enabled = false;
                                             self.pin_dialog.open = true;
+                                            self.banner_info = Some("Buat PIN dulu, lalu aktifkan Kunci Aplikasi.".into());
                                         }
-                                        self.send_cmd(AppCommand::SaveSetting {
-                                            key: "app_lock_enabled".into(),
-                                            value: if self.app_lock_enabled {
-                                                "1".into()
-                                            } else {
-                                                "0".into()
-                                            },
-                                        });
+                                        if self.local_pin_hash.is_some() {
+                                            self.save_bool_setting("app_lock_enabled", self.app_lock_enabled);
+                                        }
                                     }
                                     if ui
                                         .button(if self.local_pin_hash.is_some() {
@@ -454,6 +457,7 @@ impl WahaDeskApp {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label("Mode Auth WebSocket:");
+                            let ws_before = self.ws_auth_mode;
                             ui.radio_value(
                                 &mut self.ws_auth_mode,
                                 WsAuthMode::Header,
@@ -464,6 +468,9 @@ impl WahaDeskApp {
                                 WsAuthMode::QueryParam,
                                 "Query x-api-key",
                             );
+                            if self.ws_auth_mode != ws_before {
+                                self.send_cmd(AppCommand::SaveSetting { key: "ws_auth_mode".into(), value: match self.ws_auth_mode { WsAuthMode::Header => "header".into(), WsAuthMode::QueryParam => "query".into() } });
+                            }
                         });
                         ui.horizontal(|ui| {
                             ui.label("Retensi cache pesan (hari):");
@@ -502,10 +509,10 @@ impl WahaDeskApp {
                     SettingsSection::Chats => {
                         ui.heading("Chats");
                         ui.add_space(10.0);
-                        ui.checkbox(
+                        if ui.checkbox(
                             &mut self.auto_download_media,
                             "Otomatis unduh & tampilkan gambar/stiker saat chat dibuka",
-                        );
+                        ).changed() { self.save_bool_setting("auto_download_media", self.auto_download_media); }
                         ui.colored_label(
                             TEXT_MUTED,
                             "Dokumen dan voice note tetap diunduh on-demand saat kamu klik tombol Buka/Putar.",
@@ -524,11 +531,16 @@ impl WahaDeskApp {
                                 "Mode WAHA Remote aktif: fitur panggilan suara dan video dinonaktifkan secara otomatis (D3/D8).",
                             );
                         } else {
+                            if matches!(self.runtime, crate::app_state::AppRuntime::Demo(_)) {
+                                ui.colored_label(TEXT_MUTED, "Mode demo: panggilan hanya simulasi lokal berlabel demo.");
+                            } else if !self.engine_capabilities.supports_any_calls() {
+                                ui.colored_label(crate::theme::ACCENT_DANGER, "Panggilan belum didukung engine; tab/tombol panggilan nonaktif. Toggle hanya menyimpan preferensi.");
+                            }
                             let mut changed = false;
                             changed |= ui
                                 .checkbox(
                                     &mut self.feature_flags.calls_audio,
-                                    "Aktifkan Panggilan Suara 1:1 (Jalur B: whatsapp-rust VoIP, default mati)",
+                                    "Aktifkan Panggilan Suara 1:1 (hanya bila engine mendukung; default mati)",
                                 )
                                 .changed();
                             changed |= ui
@@ -536,7 +548,7 @@ impl WahaDeskApp {
                                     self.feature_flags.calls_audio,
                                     egui::Checkbox::new(
                                         &mut self.feature_flags.calls_video,
-                                        "Aktifkan Panggilan Video 1:1 (H.264 adaptif maks 720p25)",
+                                        "Aktifkan Panggilan Video 1:1 (hanya bila engine mendukung)",
                                     ),
                                 )
                                 .changed();
@@ -554,12 +566,9 @@ impl WahaDeskApp {
                                     self.feature_flags.calls_video = false;
                                     self.feature_flags.calls_group = false;
                                 }
-                                self.engine_capabilities.calls_audio_1to1 =
-                                    self.feature_flags.calls_audio;
-                                self.engine_capabilities.calls_video_1to1 =
-                                    self.feature_flags.calls_video;
-                                self.engine_capabilities.calls_group =
-                                    self.feature_flags.calls_group;
+                                self.save_bool_setting("calls_audio", self.feature_flags.calls_audio);
+                                self.save_bool_setting("calls_video", self.feature_flags.calls_video);
+                                self.save_bool_setting("calls_group", self.feature_flags.calls_group);
                                 self.sync_calls_policy();
                             }
                         }
@@ -575,9 +584,22 @@ impl WahaDeskApp {
                     SettingsSection::Notifications => {
                         ui.heading("Notifications");
                         ui.add_space(10.0);
-                        ui.checkbox(
-                            &mut self.hide_notif_preview,
-                            "Samarkan preview isi pesan untuk privasi (FR-014)",
+                        // Belum ada notifikasi desktop di WahaDesk,
+                        // jadi toggle ini dinonaktifkan secara jujur
+                        // alih-alih berpura-pura berpengaruh.
+                        ui.add_enabled(
+                            false,
+                            egui::Checkbox::new(
+                                &mut self.hide_notif_preview,
+                                "Samarkan preview isi pesan untuk privasi (FR-014)",
+                            ),
+                        )
+                        .on_disabled_hover_text(
+                            "Notifikasi desktop belum ada di WahaDesk, jadi pengaturan ini belum berpengaruh.",
+                        );
+                        ui.colored_label(
+                            TEXT_MUTED,
+                            "Notifikasi desktop belum tersedia; pengaturan ini belum berpengaruh.",
                         );
                     }
                     SettingsSection::Shortcuts => {
@@ -598,7 +620,7 @@ impl WahaDeskApp {
                                 .button(format!("Logout Akun '{}'", acc.session_name))
                                 .clicked()
                             {
-                                self.send_cmd(AppCommand::LogoutAccount { account_id: acc.id });
+                                self.confirm_logout_account_id = Some(acc.id.clone());
                             }
                         }
                         ui.add_space(10.0);

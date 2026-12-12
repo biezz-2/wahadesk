@@ -951,6 +951,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 }
                             }
                             AppCommand::LogoutAccount { account_id } => {
+                                let mut logout_err: Option<String> = None;
                                 if let Some(acc) = find_account(&storage, &account_id).await {
                                     if let Ok(client) = build_client_for_instance(
                                         &storage,
@@ -960,13 +961,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        let _ = client.logout_session(&acc.session_name).await;
+                                        if let Err(e) =
+                                            client.logout_session(&acc.session_name).await
+                                        {
+                                            logout_err = Some(e.to_string());
+                                        }
+                                    } else {
+                                        logout_err =
+                                            Some("klien engine tidak tersedia".into());
                                     }
-                                    let _ = storage.delete_account_and_data(&account_id).await;
-                                    emit(AppEvent::AccountWiped {
-                                        account_id,
-                                        guidance: "Akun telah logout dan cache lokalnya dihapus.".into(),
-                                    });
+                                    match storage.delete_account_and_data(&account_id).await {
+                                        Ok(()) => emit(AppEvent::AccountWiped {
+                                            account_id,
+                                            guidance: match logout_err {
+                                                Some(e) => format!(
+                                                    "Cache lokal dihapus, tetapi logout di engine gagal: {e}"
+                                                ),
+                                                None => "Akun telah logout dan cache lokalnya dihapus.".into(),
+                                            },
+                                        }),
+                                        Err(e) => emit(AppEvent::Error(format!(
+                                            "Gagal menghapus data lokal akun: {e}"
+                                        ))),
+                                    }
                                     let instances = storage.list_instances().await.unwrap_or_default();
                                     let accounts = storage.list_accounts().await.unwrap_or_default();
                                     emit(AppEvent::LoadedState {
@@ -976,6 +993,10 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         media_dir: data_dir.join("media").to_string_lossy().to_string(),
                                         auto_select_account: None,
                                     });
+                                } else {
+                                    emit(AppEvent::Error(
+                                        "Akun tidak ditemukan; logout tidak dilakukan.".into(),
+                                    ));
                                 }
                             }
                             AppCommand::TestConnection {
@@ -1958,7 +1979,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 }
                             }
                             AppCommand::LoadStatuses { account_id } => {
-                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                let acc_opt = find_account(&storage, &account_id).await;
+                                if acc_opt.is_none() {
+                                    emit(AppEvent::Error(
+                                        "Akun tidak ditemukan; status tidak dapat dimuat.".into(),
+                                    ));
+                                }
+                                if let Some(acc) = acc_opt {
                                     if let Ok(client) = build_client_for_instance(
                                         &storage,
                                         &keyring,
@@ -1971,11 +1998,23 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         let ctx_bg = ctx.clone();
                                         let sess = acc.session_name.clone();
                                         tokio::spawn(async move {
-                                            if let Ok(list) = client.list_statuses(&sess).await {
-                                                let _ = evt_tx_bg.send(AppEvent::StatusesLoaded(list));
-                                                ctx_bg.request_repaint();
+                                            match client.list_statuses(&sess).await {
+                                                Ok(list) => {
+                                                    let _ = evt_tx_bg
+                                                        .send(AppEvent::StatusesLoaded(list));
+                                                }
+                                                Err(e) => {
+                                                    let _ = evt_tx_bg.send(AppEvent::Error(
+                                                        format!("Gagal memuat status: {e}"),
+                                                    ));
+                                                }
                                             }
+                                            ctx_bg.request_repaint();
                                         });
+                                    } else {
+                                        emit(AppEvent::Error(
+                                            "Klien engine tidak tersedia; status tidak dapat dimuat.".into(),
+                                        ));
                                     }
                                 }
                             }
@@ -2160,9 +2199,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 archived,
                             } => {
-                                let _ = storage
-                                    .set_chat_archived(&account_id, &chat_id, archived)
-                                    .await;
+                                if let Err(e) = storage.set_chat_archived(&account_id, &chat_id, archived).await {
+                                    emit(AppEvent::Error(format!(
+                                        "Gagal mengarsipkan obrolan secara lokal: {e}"
+                                    )));
+                                }
                                 if let Some(acc) = find_account(&storage, &account_id).await {
                                     if let Ok(client) = build_client_for_instance(
                                         &storage,
@@ -2172,14 +2213,23 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        let _ = client
+                                        if let Err(e) = client
                                             .sync_chat_state(
                                                 &acc.session_name,
                                                 &chat_id,
                                                 &ChatAppStateMutation::Archive { archived },
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            emit(AppEvent::Error(format!(
+                                                "Sinkronisasi arsip ke engine gagal: {e}"
+                                            )));
+                                        }
+                                    } else {
+                                        emit(AppEvent::Error("Sinkronisasi arsip tidak dilakukan: klien engine tidak tersedia.".into()));
                                     }
+                                } else {
+                                    emit(AppEvent::Error("Sinkronisasi arsip tidak dilakukan: akun tidak ditemukan.".into()));
                                 }
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
@@ -2194,9 +2244,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 favorite,
                             } => {
-                                let _ = storage
-                                    .set_chat_favorite(&account_id, &chat_id, favorite)
-                                    .await;
+                                if let Err(e) = storage.set_chat_favorite(&account_id, &chat_id, favorite).await {
+                                    emit(AppEvent::Error(format!(
+                                        "Gagal mengubah favorit obrolan secara lokal: {e}"
+                                    )));
+                                }
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id,
@@ -2210,9 +2262,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 muted_until,
                             } => {
-                                let _ = storage
-                                    .set_chat_muted(&account_id, &chat_id, muted_until)
-                                    .await;
+                                if let Err(e) = storage.set_chat_muted(&account_id, &chat_id, muted_until).await {
+                                    emit(AppEvent::Error(format!(
+                                        "Gagal membisukan obrolan secara lokal: {e}"
+                                    )));
+                                }
                                 if let Some(acc) = find_account(&storage, &account_id).await {
                                     if let Ok(client) = build_client_for_instance(
                                         &storage,
@@ -2222,14 +2276,23 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        let _ = client
+                                        if let Err(e) = client
                                             .sync_chat_state(
                                                 &acc.session_name,
                                                 &chat_id,
                                                 &ChatAppStateMutation::Mute { muted_until },
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            emit(AppEvent::Error(format!(
+                                                "Sinkronisasi bisu ke engine gagal: {e}"
+                                            )));
+                                        }
+                                    } else {
+                                        emit(AppEvent::Error("Sinkronisasi bisu tidak dilakukan: klien engine tidak tersedia.".into()));
                                     }
+                                } else {
+                                    emit(AppEvent::Error("Sinkronisasi bisu tidak dilakukan: akun tidak ditemukan.".into()));
                                 }
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
@@ -2244,7 +2307,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 pinned,
                             } => {
-                                let _ = storage.set_chat_pinned(&account_id, &chat_id, pinned).await;
+                                if let Err(e) =
+                                    storage.set_chat_pinned(&account_id, &chat_id, pinned).await
+                                {
+                                    emit(AppEvent::Error(format!(
+                                        "Gagal menyematkan obrolan secara lokal: {e}"
+                                    )));
+                                }
                                 if let Some(acc) = find_account(&storage, &account_id).await {
                                     if let Ok(client) = build_client_for_instance(
                                         &storage,
@@ -2254,14 +2323,23 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        let _ = client
+                                        if let Err(e) = client
                                             .sync_chat_state(
                                                 &acc.session_name,
                                                 &chat_id,
                                                 &ChatAppStateMutation::Pin { pinned },
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            emit(AppEvent::Error(format!(
+                                                "Sinkronisasi semat ke engine gagal: {e}"
+                                            )));
+                                        }
+                                    } else {
+                                        emit(AppEvent::Error("Sinkronisasi semat tidak dilakukan: klien engine tidak tersedia.".into()));
                                     }
+                                } else {
+                                    emit(AppEvent::Error("Sinkronisasi semat tidak dilakukan: akun tidak ditemukan.".into()));
                                 }
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
@@ -2276,7 +2354,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 locked,
                             } => {
-                                let _ = storage.set_chat_locked(&account_id, &chat_id, locked).await;
+                                if let Err(e) =
+                                    storage.set_chat_locked(&account_id, &chat_id, locked).await
+                                {
+                                    emit(AppEvent::Error(format!(
+                                        "Gagal mengubah kunci obrolan secara lokal: {e}"
+                                    )));
+                                }
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id,

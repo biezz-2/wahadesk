@@ -873,7 +873,7 @@ impl Storage {
                AND m.is_revoked = 0
                AND {chat_clause}
                AND {type_clause}
-               AND (?3 IS NULL OR m.body LIKE ?3 ESCAPE '\\' OR COALESCE(m.file_name, '') LIKE ?3 ESCAPE '\\' OR COALESCE(c.name, '') LIKE ?3 ESCAPE '\\')
+               AND (?3 IS NULL OR m.body LIKE ?3 ESCAPE '\\' OR COALESCE(m.file_name, '') LIKE ?3 ESCAPE '\\' OR COALESCE(c.name, '') LIKE ?3 ESCAPE '\\' OR COALESCE(m.sender_name, '') LIKE ?3 ESCAPE '\\')
                {cursor_clause}
              ORDER BY {order_clause}
              LIMIT ?5"

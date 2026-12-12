@@ -52,9 +52,9 @@ pub fn render_incoming_call_dialog(
                         ACCENT_GREEN,
                     );
                     let header = if session.is_video {
-                        "Panggilan Video Masuk · Terenkripsi E2EE"
+                        "Simulasi panggilan video masuk (demo)"
                     } else {
-                        "Panggilan Suara Masuk · Terenkripsi E2EE"
+                        "Simulasi panggilan suara masuk (demo)"
                     };
                     ui.label(rich_semibold(header, 13.0, ACCENT_GREEN));
                 });

@@ -64,7 +64,7 @@ pub fn render_assistant_view(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         inline_icon(ui, Icon::Assistant, 20.0, ACCENT_BLUE);
-                        ui.label(rich_bold("Asisten WahaDesk", 18.0, TEXT_BRIGHT));
+                        ui.label(rich_bold("Asisten WahaDesk (lokal eksperimental)", 18.0, TEXT_BRIGHT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
@@ -161,8 +161,9 @@ pub fn render_assistant_view(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(rich_semibold(
-                            format!(
-                                "{} · {}",
+                            "Mode lokal eksperimental (provider AI belum tersambung untuk chat)".to_string()
+                                + &format!(
+                                " - konfigurasi: {} · {}",
                                 state.provider_cfg.name, state.provider_cfg.model
                             ),
                             15.0,
@@ -215,15 +216,18 @@ pub fn render_assistant_view(
                                     ));
                                     ui.add_space(6.0);
                                     ui.label(rich_regular(
-                                        "Chat terkunci dan pesan sekali lihat selalu dikecualikan. Semua tindakan kirim membutuhkan konfirmasi Anda.",
+                                        "Provider AI belum tersambung untuk chat: jawaban saat ini hanya ringkasan lokal pesan belum dibaca. Chat terkunci dan pesan sekali lihat dikecualikan.",
                                         12.5,
                                         TEXT_SECONDARY,
                                     ));
                                     ui.add_space(18.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        for &(chip_lbl, prompt) in SUGGESTION_CHIPS {
-                                            if ui
-                                                .add(
+                                        for (chip_idx, &(chip_lbl, prompt)) in
+                                            SUGGESTION_CHIPS.iter().enumerate()
+                                        {
+                                            let chip_resp = ui.add_enabled(
+                                                chip_idx == 0,
+
                                                     egui::Button::new(rich_medium(
                                                         chip_lbl,
                                                         12.5,
@@ -231,9 +235,15 @@ pub fn render_assistant_view(
                                                     ))
                                                     .fill(ACTIVE_PILL_BG)
                                                     .corner_radius(egui::CornerRadius::same(16)),
+                                                );
+                                            let chip_resp = if chip_idx == 0 {
+                                                chip_resp
+                                            } else {
+                                                chip_resp.on_disabled_hover_text(
+                                                    "Belum didukung jawaban lokal saat ini",
                                                 )
-                                                .clicked()
-                                            {
+                                            };
+                                            if chip_resp.clicked() {
                                                 action =
                                                     AssistantPanelAction::SendPrompt(prompt.into());
                                             }
@@ -331,20 +341,15 @@ pub fn render_assistant_view(
                         .inner_margin(egui::Margin::symmetric(16, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let edit = ui.add_enabled(
-                                    !state.streaming_in_flight,
+                                let edit = ui.add(
                                     egui::TextEdit::singleline(&mut state.input_draft)
                                         .frame(false)
-                                        .hint_text("Tanyakan sesuatu tentang obrolan Anda...")
+                                        .hint_text("Minta ringkasan lokal pesan belum dibaca...")
                                         .desired_width((ui.available_width() - 90.0).max(160.0)),
                                 );
                                 let enter = edit.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if state.streaming_in_flight {
-                                    if ui.button("Batal").clicked() {
-                                        action = AssistantPanelAction::CancelStream;
-                                    }
-                                } else if (enter || ui.button("Kirim").clicked())
+                                if (enter || ui.button("Kirim").clicked())
                                     && !state.input_draft.trim().is_empty()
                                 {
                                     let p = std::mem::take(&mut state.input_draft);

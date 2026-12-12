@@ -583,10 +583,17 @@ impl WahaDeskApp {
                                     ui.painter().rect_filled(div_r, 0.0, BORDER_SUBTLE);
 
                                     // D3 & F4-06: Call button if engine + flag support calls, else Media Hub shortcut with tooltip
-                                    let calls_ready = self.feature_flags.calls_audio
-                                        && self.engine_capabilities.supports_any_calls();
+                                    let is_demo_calls = matches!(
+                                        self.runtime,
+                                        crate::app_state::AppRuntime::Demo(_)
+                                    );
+                                    let calls_ready = is_demo_calls
+                                        || (self.feature_flags.calls_audio
+                                            && self
+                                                .engine_capabilities
+                                                .supports_any_calls());
                                     if calls_ready {
-                                        if self.feature_flags.calls_video
+                                        if (is_demo_calls || self.feature_flags.calls_video)
                                             && icon_button(
                                                 ui,
                                                 Icon::VideoCall,
@@ -594,7 +601,7 @@ impl WahaDeskApp {
                                                 egui::vec2(34.0, 34.0),
                                                 TEXT_BRIGHT,
                                                 BG_HOVER_SUBTLE,
-                                                "Mulai panggilan video",
+                                                if is_demo_calls { "Simulasi panggilan video (demo)" } else { "Mulai panggilan video" },
                                             )
                                             .clicked()
                                                 && !locked_behind_pin
@@ -613,7 +620,7 @@ impl WahaDeskApp {
                                             egui::vec2(34.0, 34.0),
                                             TEXT_BRIGHT,
                                             BG_HOVER_SUBTLE,
-                                            "Mulai panggilan suara",
+                                            if is_demo_calls { "Simulasi panggilan suara (demo)" } else { "Mulai panggilan suara" },
                                         )
                                         .clicked()
                                             && !locked_behind_pin
@@ -627,6 +634,21 @@ impl WahaDeskApp {
                                         }
                                     } else if icon_button(
                                         ui,
+                                        Icon::Phone,
+                                        18.0,
+                                        egui::vec2(34.0, 34.0),
+                                        fade(ICON_MUTED, 0.45),
+                                        BG_HOVER_SUBTLE,
+                                        "Panggilan belum didukung engine",
+                                    )
+                                    .clicked()
+                                        && !locked_behind_pin
+                                    {
+                                        self.banner_info = Some(
+                                            "Panggilan belum didukung engine saat ini.".into(),
+                                        );
+                                    } else if icon_button(
+                                        ui,
                                         Icon::Media,
                                         18.0,
                                         egui::vec2(34.0, 34.0),
@@ -637,9 +659,10 @@ impl WahaDeskApp {
                                     .clicked()
                                         && !locked_behind_pin
                                     {
-                                        self.media_hub_scope_chat_id = Some(chat_id.clone());
-                                        self.media_hub_tab = MediaHubTab::Media;
-                                        self.media_hub_open = true;
+                                        self.open_media_hub(
+                                            Some(chat_id.clone()),
+                                            MediaHubTab::Media,
+                                        );
                                     }
                                 },
                             );
