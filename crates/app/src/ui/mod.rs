@@ -21,6 +21,8 @@ pub enum NavTab {
     Channels,
     Communities,
     Archived,
+    Assistant,
+    Calls,
     Settings,
 }
 
