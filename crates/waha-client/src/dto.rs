@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wahadesk_core::{Chat, Message, MessageDirection, SessionInfo};
+use wahadesk_core::{Chat, ChatPresence, Message, MessageDirection, PresenceKind, SessionInfo};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionSummaryDto {
@@ -70,6 +70,13 @@ pub struct LastMessageDto {
     pub body: Option<String>,
     #[serde(default)]
     pub timestamp: Option<i64>,
+    /// WAHA lastMessage adalah pesan penuh: fromMe/ack nyata untuk
+    /// centang preview. Embedded lama mungkin tidak mengirimnya
+    /// (tetap None -> tanpa centang, bukan tebakan prefiks teks).
+    #[serde(rename = "fromMe", default)]
+    pub from_me: Option<bool>,
+    #[serde(default)]
+    pub ack: Option<i64>,
 }
 
 impl ChatOverviewDto {
@@ -78,9 +85,9 @@ impl ChatOverviewDto {
             .name
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| self.id.clone());
-        let (last_ts, last_preview) = match self.last_message {
-            Some(lm) => (lm.timestamp, lm.body),
-            None => (None, None),
+        let (last_ts, last_preview, last_from_me, last_ack) = match self.last_message {
+            Some(lm) => (lm.timestamp, lm.body, lm.from_me, lm.ack),
+            None => (None, None, None, None),
         };
         let is_channel = self.is_channel || self.id.ends_with("@newsletter");
         Chat {
@@ -94,6 +101,8 @@ impl ChatOverviewDto {
             is_archived: self.archived,
             is_pinned: self.pinned,
             is_channel,
+            last_message_from_me: last_from_me,
+            last_message_ack: last_ack,
             ..Default::default()
         }
     }
@@ -304,4 +313,204 @@ pub struct StatusDto {
     pub media_path: String,
     #[serde(default)]
     pub timestamp: i64,
+}
+
+fn ts_secs(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(i) = v.as_i64() {
+        // Milidetik (> tahun 2100 dalam detik) dinormalkan ke detik.
+        return Some(if i > 4_102_444_800 { i / 1000 } else { i });
+    }
+    v.as_f64().map(|f| {
+        if f > 4_102_444_800.0 {
+            (f / 1000.0) as i64
+        } else {
+            f as i64
+        }
+    })
+}
+
+/// Urai payload `presence.update` WAHA resmi:
+/// `{id: chatId, presences: [{participant, lastKnownPresence, lastSeen}]}`
+/// (docs waha.devlike.pro/docs/how-to/presence/) dan varian embedded
+/// datar `{chatId, participant, presence|status, lastSeen}`.
+/// Entri tanpa status dikenal dibuang, tidak ditebak.
+pub fn parse_presence_payload(payload: &Value, now_ts: i64) -> Vec<ChatPresence> {
+    let chat_id = payload
+        .get("id")
+        .or_else(|| payload.get("chatId"))
+        .or_else(|| payload.get("chat_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut out = Vec::new();
+    let mut push = |participant: &str, kind_s: Option<&str>, last_seen: Option<&Value>| {
+        if let Some(kind) = kind_s.and_then(PresenceKind::from_waha_str) {
+            out.push(ChatPresence {
+                chat_id: chat_id.clone(),
+                participant: if participant.is_empty() {
+                    chat_id.clone()
+                } else {
+                    participant.to_string()
+                },
+                kind,
+                last_seen_ts: ts_secs(last_seen).filter(|t| *t > 0),
+                updated_at_ts: now_ts,
+            });
+        }
+    };
+    if let Some(list) = payload.get("presences").and_then(|v| v.as_array()) {
+        for item in list {
+            push(
+                item.get("participant")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+                item.get("lastKnownPresence")
+                    .or_else(|| item.get("presence"))
+                    .or_else(|| item.get("status"))
+                    .and_then(|v| v.as_str()),
+                item.get("lastSeen").or_else(|| item.get("last_seen")),
+            );
+        }
+    } else {
+        push(
+            payload
+                .get("participant")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+            payload
+                .get("lastKnownPresence")
+                .or_else(|| payload.get("presence"))
+                .or_else(|| payload.get("status"))
+                .and_then(|v| v.as_str()),
+            payload.get("lastSeen").or_else(|| payload.get("last_seen")),
+        );
+    }
+    out
+}
+
+/// Respons GET /api/{session}/presence/{chatId}: objek presence tunggal,
+/// `{presences:[...]}`, atau array. Dinormalkan lewat parser yang sama.
+pub fn parse_presence_response(chat_id: &str, body: &Value, now_ts: i64) -> Vec<ChatPresence> {
+    if let Some(arr) = body.as_array() {
+        let mut out = Vec::new();
+        for item in arr {
+            let mut v = item.clone();
+            if let Some(obj) = v.as_object_mut() {
+                obj.entry("id".to_string())
+                    .or_insert_with(|| Value::String(chat_id.to_string()));
+            }
+            out.extend(parse_presence_payload(&v, now_ts));
+        }
+        return out;
+    }
+    let mut v = body.clone();
+    if let Some(obj) = v.as_object_mut() {
+        obj.entry("id".to_string())
+            .or_insert_with(|| Value::String(chat_id.to_string()));
+    }
+    parse_presence_payload(&v, now_ts)
+}
+
+/// Urai event `message.reaction` WAHA resmi:
+/// `{from, to, reaction: {text, messageId}}` (docs how-to/receive-messages)
+/// dan varian embedded `{chatId, messageId, emoji|reaction}`.
+/// Kembalikan (chat_id, message_id_sasaran, emoji; kosong = reaksi dicabut).
+pub fn parse_reaction_payload(payload: &Value) -> Option<(String, String, Option<String>)> {
+    let reaction = payload.get("reaction");
+    let message_id = reaction
+        .and_then(|r| r.get("messageId").or_else(|| r.get("message_id")))
+        .or_else(|| payload.get("messageId"))
+        .or_else(|| payload.get("message_id"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let emoji = reaction
+        .and_then(|r| {
+            r.get("text")
+                .or_else(|| r.get("emoji"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| r.as_str().map(|s| s.to_string()))
+        })
+        .or_else(|| {
+            payload
+                .get("emoji")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .filter(|s| !s.is_empty());
+    let from_me = payload
+        .get("fromMe")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let chat_id = payload
+        .get("chatId")
+        .or_else(|| payload.get("chat_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            if from_me {
+                payload
+                    .get("to")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            } else {
+                payload
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            }
+        })
+        .unwrap_or_default();
+    Some((chat_id, message_id, emoji))
+}
+
+#[cfg(test)]
+mod presence_reaction_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_waha_presence_update_group_and_direct() {
+        let payload = json!({"id":"120@g.us","presences":[
+            {"participant":"6281@lid","lastKnownPresence":"typing","lastSeen":null},
+            {"participant":"6282@lid","lastKnownPresence":"offline","lastSeen":1700000000},
+            {"participant":"6283@lid","lastKnownPresence":"aneh","lastSeen":null}
+        ]});
+        let out = parse_presence_payload(&payload, 1_700_000_100);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].kind, PresenceKind::Typing);
+        assert_eq!(out[1].last_seen_ts, Some(1_700_000_000));
+        let flat = json!({"chatId":"628@c.us","presence":"online"});
+        let out = parse_presence_payload(&flat, 5);
+        assert_eq!(out[0].participant, "628@c.us");
+        assert_eq!(out[0].kind, PresenceKind::Online);
+    }
+
+    #[test]
+    fn parses_waha_reaction_event_and_removal() {
+        let payload = json!({"from":"628@c.us","fromMe":false,
+            "reaction":{"text":"\u{1f44d}","messageId":"true_628@c.us_AAA"}});
+        let (chat, mid, emoji) = parse_reaction_payload(&payload).unwrap();
+        assert_eq!(chat, "628@c.us");
+        assert_eq!(mid, "true_628@c.us_AAA");
+        assert!(emoji.is_some());
+        let removed = json!({"chatId":"628@c.us","messageId":"m1","emoji":""});
+        assert_eq!(parse_reaction_payload(&removed).unwrap().2, None);
+    }
+
+    #[test]
+    fn last_message_dto_carries_from_me_and_ack() {
+        let dto: ChatOverviewDto = serde_json::from_str(
+            r#"{"id":"628@c.us","lastMessage":{"body":"halo","timestamp":10,"fromMe":true,"ack":3}}"#,
+        )
+        .unwrap();
+        let chat = dto.into_domain("acc");
+        assert_eq!(chat.last_tick_ack(), Some(3));
+        let dto: ChatOverviewDto = serde_json::from_str(
+            r#"{"id":"628@c.us","lastMessage":{"body":"halo","timestamp":10}}"#,
+        )
+        .unwrap();
+        assert_eq!(dto.into_domain("acc").last_tick_ack(), None);
+    }
 }

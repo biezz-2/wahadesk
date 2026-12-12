@@ -833,7 +833,10 @@ pub fn render_status_viewer_overlay(
                                         ),
                                         ACCENT_DANGER,
                                     );
-                                    if hresp.on_hover_text("Kirim reaksi hati").clicked() {
+                                    if hresp
+                                        .on_hover_text("Kirim pesan hati (bukan reaksi status)")
+                                        .clicked()
+                                    {
                                         action = StatusViewerAction::SendHeartReaction {
                                             sender_jid: st.sender_jid.clone(),
                                             sender_name: st.name.clone(),

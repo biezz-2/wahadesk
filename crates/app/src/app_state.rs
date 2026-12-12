@@ -13,9 +13,9 @@ use crate::ui::{
 use crate::voice::VoiceRecorder;
 use crate::worker::{spawn_worker, AppCommand, AppEvent, WorkerHandle, WsConnectionState};
 use wahadesk_core::{
-    Account, Chat, ChatLabel, CommunitySummary, ConnectionKind, ConnectionTestResult,
+    Account, Chat, ChatLabel, ChatPresence, CommunitySummary, ConnectionKind, ConnectionTestResult,
     EngineCapabilities, EngineHealth, FeatureFlags, GroupMetadata, MediaHubItem, Message,
-    MessageDirection, SecurityEvent, WahaInstance,
+    MessageDirection, PresenceKind, SecurityEvent, WahaInstance,
 };
 use wahadesk_storage::DEFAULT_RETENTION_DAYS;
 use wahadesk_waha_client::{SendOutcome, WsAuthMode};
@@ -206,6 +206,13 @@ pub(crate) struct WahaDeskApp {
     // F11-03: App-level Argon2id PIN lock screen
     // Perbaikan kelompok 2: state per-chat yang tidak boleh bocor antar-chat.
     pub(crate) pending_sends: HashMap<String, PendingSend>,
+    /// Presence nyata per chat (event presence.update / GET presence).
+    pub(crate) presences: HashMap<String, Vec<ChatPresence>>,
+    /// DM status (hati/balasan) menunggu hasil kirim untuk banner jujur:
+    /// (chat_id, nama pengirim, apakah hati).
+    pub(crate) pending_status_dm: Option<(String, String, bool)>,
+    /// Throttle startTyping: (chat_id, waktu egui terakhir dikirim).
+    pub(crate) typing_sent: Option<(String, f64)>,
     pub(crate) saved_reply_targets: HashMap<String, (String, String, String)>,
     pub(crate) pending_open_chat_id: Option<String>,
     pub(crate) group_info_inflight: HashSet<String>,
@@ -309,7 +316,7 @@ impl WahaDeskApp {
             show_design_sheet: false,
             feature_flags: FeatureFlags::default(),
             engine_health: EngineHealth::Connecting,
-            engine_capabilities: EngineCapabilities::embedded_go(),
+            engine_capabilities: EngineCapabilities::limited_unknown(),
             sync_progress: None,
             show_assistant_rail_icon: true,
             assistant_activation_open: false,
@@ -358,6 +365,9 @@ impl WahaDeskApp {
             assistant_ui: crate::ui::assistant::AssistantUiState::default(),
             calls_ui: crate::ui::calls::CallsUiState::default(),
             pending_sends: HashMap::new(),
+            presences: HashMap::new(),
+            pending_status_dm: None,
+            typing_sent: None,
             saved_reply_targets: HashMap::new(),
             pending_open_chat_id: None,
             group_info_inflight: HashSet::new(),
@@ -579,6 +589,9 @@ impl WahaDeskApp {
                 ui_calls
             },
             pending_sends: HashMap::new(),
+            presences: HashMap::new(),
+            pending_status_dm: None,
+            typing_sent: None,
             saved_reply_targets: HashMap::new(),
             pending_open_chat_id: None,
             group_info_inflight: HashSet::new(),
@@ -941,6 +954,8 @@ impl WahaDeskApp {
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
                         chat.last_message_ts = Some(msg.timestamp);
                         chat.last_message_preview = Some(msg.body.clone());
+                        chat.last_message_from_me = Some(true);
+                        chat.last_message_ack = Some(msg.ack);
                     }
                     if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
                         self.messages.push(msg);
@@ -1036,9 +1051,9 @@ impl WahaDeskApp {
                         c.is_archived = archived;
                     }
                     self.banner_info = Some(if archived {
-                        "Obrolan diarsipkan.".into()
+                        "Obrolan diarsipkan (mode demo, hanya lokal).".into()
                     } else {
-                        "Obrolan dibatalkan dari arsip.".into()
+                        "Obrolan dibatalkan dari arsip (mode demo, hanya lokal).".into()
                     });
                 }
                 AppCommand::SetChatFavorite {
@@ -1063,8 +1078,14 @@ impl WahaDeskApp {
                     }
                     if muted_until.is_some() {
                         self.muted_chats.insert(chat_id);
+                        self.banner_info =
+                            Some("Notifikasi obrolan disenyapkan (mode demo, hanya lokal).".into());
                     } else {
                         self.muted_chats.remove(&chat_id);
+                        self.banner_info = Some(
+                            "Notifikasi obrolan dibunyikan kembali (mode demo, hanya lokal)."
+                                .into(),
+                        );
                     }
                 }
                 AppCommand::SetChatPinned {
@@ -1073,6 +1094,28 @@ impl WahaDeskApp {
                     if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
                         c.is_pinned = pinned;
                     }
+                    self.banner_info = Some(if pinned {
+                        "Obrolan disematkan (mode demo, hanya lokal).".into()
+                    } else {
+                        "Sematan obrolan dilepas (mode demo, hanya lokal).".into()
+                    });
+                }
+                AppCommand::SetTyping { .. } => {}
+                AppCommand::HideMessagesLocal { message_ids, .. } => {
+                    let count = message_ids.len();
+                    self.messages
+                        .retain(|m| !message_ids.contains(&m.message_id));
+                    self.banner_info = Some(format!(
+                        "{count} pesan disembunyikan di komputer ini (mode demo); pesan tetap ada di WhatsApp."
+                    ));
+                }
+                AppCommand::DeleteMessagesForEveryone { message_ids, .. } => {
+                    let count = message_ids.len();
+                    self.messages
+                        .retain(|m| !message_ids.contains(&m.message_id));
+                    self.banner_info = Some(format!(
+                        "{count} pesan dihapus untuk semua orang (mode demo)."
+                    ));
                 }
                 AppCommand::SetChatLocked {
                     chat_id, locked, ..
@@ -1617,6 +1660,9 @@ impl WahaDeskApp {
                         if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
                             chat.last_message_ts = Some(message.timestamp);
                             chat.last_message_preview = Some(message.body.clone());
+                            chat.last_message_from_me =
+                                Some(message.direction == MessageDirection::Outbound);
+                            chat.last_message_ack = Some(message.ack);
                             if self.selected_chat_id.as_deref() != Some(chat_id.as_str())
                                 && message.direction == MessageDirection::Inbound
                             {
@@ -1635,6 +1681,10 @@ impl WahaDeskApp {
                                     unread_count: 1,
                                     last_message_ts: Some(message.timestamp),
                                     last_message_preview: Some(message.body.clone()),
+                                    last_message_from_me: Some(
+                                        message.direction == MessageDirection::Outbound,
+                                    ),
+                                    last_message_ack: Some(message.ack),
                                     picture_ref: None,
                                     is_archived: false,
                                     is_pinned: false,
@@ -1825,8 +1875,31 @@ impl WahaDeskApp {
                             self.saved_reply_targets.remove(&chat_id);
                             self.ambiguous_send_warning = false;
                             self.banner_error = None;
+                            if let Some((dm_chat, dm_name, is_heart)) =
+                                self.pending_status_dm.take()
+                            {
+                                if dm_chat == chat_id {
+                                    self.banner_info = Some(if is_heart {
+                                        format!(
+                                            "Pesan \u{2764}\u{fe0f} terkirim ke {dm_name} (bukan reaksi status)."
+                                        )
+                                    } else {
+                                        format!("Balasan status terkirim ke {dm_name}.")
+                                    });
+                                } else {
+                                    self.pending_status_dm = Some((dm_chat, dm_name, is_heart));
+                                }
+                            }
                         }
                         Ok(SendOutcome::AmbiguousTimeout) => {
+                            if self
+                                .pending_status_dm
+                                .as_ref()
+                                .map(|(c, _, _)| c == &chat_id)
+                                .unwrap_or(false)
+                            {
+                                self.pending_status_dm = None;
+                            }
                             self.ambiguous_send_warning = true;
                             if let Some(sent) = pending {
                                 if let Some(rt) = sent.reply_target {
@@ -1857,6 +1930,14 @@ impl WahaDeskApp {
                             }
                         }
                         Err(e) => {
+                            if self
+                                .pending_status_dm
+                                .as_ref()
+                                .map(|(c, _, _)| c == &chat_id)
+                                .unwrap_or(false)
+                            {
+                                self.pending_status_dm = None;
+                            }
                             self.banner_error = Some(e);
                             // Teks composer/draft tidak dibuang; target balas
                             // dipulihkan untuk chat asal.
@@ -1930,6 +2011,7 @@ impl WahaDeskApp {
                     ack,
                     ..
                 } => {
+                    let mut acked_ts: Option<i64> = None;
                     if self.selected_chat_id.as_deref() == Some(chat_id.as_str())
                         || chat_id.is_empty()
                     {
@@ -1939,6 +2021,21 @@ impl WahaDeskApp {
                             .find(|m| m.message_id == message_id)
                         {
                             m.ack = m.ack.max(ack);
+                            acked_ts = Some(m.timestamp);
+                        }
+                    }
+                    // Centang preview ikut ack nyata bila pesan ini
+                    // memang pesan terakhir chat tersebut.
+                    if !chat_id.is_empty() {
+                        if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
+                            let is_last = acked_ts
+                                .map(|ts| ts >= chat.last_message_ts.unwrap_or(0))
+                                .unwrap_or(chat.last_message_from_me == Some(true));
+                            if is_last {
+                                chat.last_message_from_me = Some(true);
+                                chat.last_message_ack =
+                                    Some(chat.last_message_ack.unwrap_or(0).max(ack));
+                            }
                         }
                     }
                 }
@@ -1996,6 +2093,42 @@ impl WahaDeskApp {
                 AppEvent::CallsLoaded(rows) => {
                     self.calls_ui.history = rows;
                 }
+                AppEvent::PresenceUpdated {
+                    chat_id, presences, ..
+                } => {
+                    let entry = self.presences.entry(chat_id).or_default();
+                    for p in presences {
+                        if let Some(existing) =
+                            entry.iter_mut().find(|e| e.participant == p.participant)
+                        {
+                            *existing = p;
+                        } else {
+                            entry.push(p);
+                        }
+                    }
+                }
+                AppEvent::MessageReaction {
+                    chat_id,
+                    message_id,
+                    emoji,
+                    ..
+                } => {
+                    if let Some(m) = self
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message_id == message_id)
+                    {
+                        m.reaction = emoji.clone();
+                    }
+                    if let Some(cached) = self.messages_cache.get_mut(&chat_id) {
+                        if let Some(m) = cached.iter_mut().find(|m| m.message_id == message_id) {
+                            m.reaction = emoji;
+                        }
+                    }
+                }
+                AppEvent::CapabilitiesLoaded { capabilities, .. } => {
+                    self.engine_capabilities = capabilities;
+                }
                 AppEvent::StatusNotice(msg) => {
                     self.banner_info = Some(msg);
                 }
@@ -2038,6 +2171,77 @@ impl WahaDeskApp {
         for cmd in cmds {
             self.send_cmd(cmd);
         }
+    }
+
+    /// Subtitle presence dari data nyata saja. `None` = tidak ada data,
+    /// pemanggil memakai subtitle faktual (nomor/anggota grup).
+    /// Mengembalikan (teks, sedang_mengetik).
+    pub(crate) fn presence_subtitle(
+        &self,
+        chat_id: &str,
+        is_group: bool,
+        now_ts: i64,
+    ) -> Option<(String, bool)> {
+        let list = self.presences.get(chat_id)?;
+        // Mengetik/merekam segar menang; basi (>12 dtk) hilang sendiri.
+        for p in list {
+            if p.is_typing_fresh(now_ts) {
+                let verb = if p.kind == PresenceKind::Recording {
+                    "merekam audio"
+                } else {
+                    "mengetik"
+                };
+                if is_group {
+                    let name = self
+                        .group_metadata
+                        .get(chat_id)
+                        .and_then(|meta| {
+                            meta.members.iter().find(|m| {
+                                m.jid == p.participant
+                                    || (!m.phone.is_empty() && p.participant.starts_with(&m.phone))
+                            })
+                        })
+                        .map(|m| {
+                            if m.name.trim().is_empty() {
+                                m.phone.clone()
+                            } else {
+                                m.name.clone()
+                            }
+                        })
+                        .filter(|n| !n.trim().is_empty());
+                    return Some(match name {
+                        Some(n) => (format!("{n} {verb}\u{2026}"), true),
+                        None => (format!("{verb}\u{2026}"), true),
+                    });
+                }
+                return Some((format!("{verb}\u{2026}"), true));
+            }
+        }
+        if is_group {
+            return None;
+        }
+        // Chat langsung: online, atau terakhir dilihat bila dilaporkan.
+        for p in list {
+            if p.kind == PresenceKind::Online {
+                return Some(("online".to_string(), false));
+            }
+        }
+        for p in list {
+            if let Some(ts) = p.last_seen_ts.filter(|t| *t > 0) {
+                if let Some(dt) = Local.timestamp_opt(ts, 0).single() {
+                    let today = Local::now().date_naive();
+                    let label = if dt.date_naive() == today {
+                        format!("terakhir dilihat hari ini pukul {}", dt.format("%H.%M"))
+                    } else if dt.date_naive() == today.pred_opt().unwrap_or(today) {
+                        format!("terakhir dilihat kemarin pukul {}", dt.format("%H.%M"))
+                    } else {
+                        format!("terakhir dilihat {}", dt.format("%d/%m/%Y pukul %H.%M"))
+                    };
+                    return Some((label, false));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn current_account(&self) -> Option<&Account> {
@@ -2162,11 +2366,10 @@ impl WahaDeskApp {
                     }
                     if muted_until.is_some() {
                         self.muted_chats.insert(cid.clone());
-                        self.banner_info = Some("Notifikasi obrolan disenyapkan.".into());
                     } else {
                         self.muted_chats.remove(&cid);
-                        self.banner_info = Some("Notifikasi obrolan dibunyikan kembali.".into());
                     }
+                    // Banner dari hasil sync worker (atau demo), bukan optimistis.
                     self.send_cmd(AppCommand::SetChatMuted {
                         account_id: acc_id,
                         chat_id: cid,
@@ -2262,11 +2465,7 @@ impl WahaDeskApp {
                     if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
                         c.is_archived = next_archived;
                     }
-                    self.banner_info = Some(if next_archived {
-                        "Obrolan diarsipkan.".into()
-                    } else {
-                        "Obrolan dibatalkan dari arsip.".into()
-                    });
+                    // Banner dari hasil sync worker (atau demo).
                     self.send_cmd(AppCommand::SetChatArchived {
                         account_id: acc_id,
                         chat_id: cid,
@@ -2285,11 +2484,7 @@ impl WahaDeskApp {
                     if let Some(c) = self.chats.iter_mut().find(|c| c.chat_id == cid) {
                         c.is_pinned = next_pinned;
                     }
-                    self.banner_info = Some(if next_pinned {
-                        "Obrolan disematkan.".into()
-                    } else {
-                        "Sematan obrolan dilepas.".into()
-                    });
+                    // Banner dari hasil sync worker (atau demo).
                     self.send_cmd(AppCommand::SetChatPinned {
                         account_id: acc_id,
                         chat_id: cid,
@@ -3430,6 +3625,7 @@ impl WahaDeskApp {
                 assistant_enabled: self.feature_flags.assistant,
                 show_calls_tab,
                 profile_popover_open: self.profile_popover_open,
+                is_demo: matches!(self.runtime, AppRuntime::Demo(_)),
             },
         ) {
             crate::ui::nav_rail::NavRailAction::SelectTab(tab) => {
@@ -3903,6 +4099,8 @@ impl WahaDeskApp {
             self.feature_flags.assistant,
             &self.labels,
             assigned_lbls.as_ref(),
+            // WAHA Remote: pin/mute hanya lokal -> label menu jujur.
+            self.engine_capabilities.remote_waha,
         );
         self.apply_chat_menu_action(menu_act);
 
@@ -4105,13 +4303,21 @@ impl WahaDeskApp {
             } => {
                 if let Some(acc_id) = self.selected_account_id.clone() {
                     if !sender_jid.is_empty() {
+                        let is_demo = matches!(self.runtime, AppRuntime::Demo(_));
+                        self.pending_status_dm =
+                            Some((sender_jid.clone(), sender_name.clone(), false));
                         self.send_cmd(AppCommand::SendMessage {
                             account_id: acc_id,
                             chat_id: sender_jid,
                             text,
                             reply_to: None,
                         });
-                        self.banner_info = Some(format!("Balasan status dikirim ke {sender_name}"));
+                        if is_demo {
+                            self.pending_status_dm = None;
+                            self.banner_info = Some(format!(
+                                "Balasan status terkirim ke {sender_name} (mode demo)."
+                            ));
+                        }
                     }
                 }
             }
@@ -4119,16 +4325,25 @@ impl WahaDeskApp {
                 sender_jid,
                 sender_name,
             } => {
+                // Jujur: ini DM berisi hati, BUKAN reaksi status
+                // (WAHA tidak menyediakan reaksi status di sini).
                 if let Some(acc_id) = self.selected_account_id.clone() {
                     if !sender_jid.is_empty() {
+                        let is_demo = matches!(self.runtime, AppRuntime::Demo(_));
+                        self.pending_status_dm =
+                            Some((sender_jid.clone(), sender_name.clone(), true));
                         self.send_cmd(AppCommand::SendMessage {
                             account_id: acc_id,
                             chat_id: sender_jid,
                             text: "❤️".to_string(),
                             reply_to: None,
                         });
-                        self.banner_info =
-                            Some(format!("Reaksi hati dikirim ke status {sender_name}"));
+                        if is_demo {
+                            self.pending_status_dm = None;
+                            self.banner_info = Some(format!(
+                                "Pesan hati terkirim ke {sender_name} (mode demo, bukan reaksi status)."
+                            ));
+                        }
                     }
                 }
             }

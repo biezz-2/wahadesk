@@ -10,7 +10,8 @@ pub use client::{
     MAX_MEDIA_BODY_BYTES, MAX_PARALLEL_REQUESTS,
 };
 pub use dto::{
-    ChatOverviewDto, MessageDto, SessionSummaryDto, StatusDto, StickerDto, WsEnvelopeDto,
+    parse_presence_payload, parse_presence_response, parse_reaction_payload, ChatOverviewDto,
+    MessageDto, SessionSummaryDto, StatusDto, StickerDto, WsEnvelopeDto,
 };
 pub use keyring_store::{KeyringError, KeyringStore};
 pub use ws::{

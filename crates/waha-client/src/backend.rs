@@ -97,6 +97,19 @@ impl EngineBackend for WahaEngineBackend {
         mutation: ChatAppStateMutation,
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
+            // WAHA Remote: arsip punya endpoint resmi, pin/mute chat
+            // tidak ada -> Ok(false) = hanya lokal, banner harus jujur.
+            if self.caps.archive_remote {
+                if let ChatAppStateMutation::Archive { archived } = mutation {
+                    return self
+                        .client
+                        .set_chat_archived_remote(session, chat_jid, archived)
+                        .await
+                        .map(|()| true)
+                        .map_err(|e| e.to_string());
+                }
+                return Ok(false);
+            }
             if !self.caps.appstate_sync {
                 return Ok(false);
             }

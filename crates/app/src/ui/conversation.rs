@@ -468,7 +468,25 @@ impl WahaDeskApp {
                     }
                 }
 
-                let dynamic_subtitle = if is_group {
+                // Presence nyata (typing segar/online/terakhir dilihat)
+                // menang atas subtitle faktual; tanpa data presence,
+                // tidak ada klaim online/mengetik sama sekali.
+                let presence_sub = if is_channel {
+                    None
+                } else {
+                    self.presence_subtitle(&chat_id, is_group, Local::now().timestamp())
+                };
+                let presence_typing = presence_sub
+                    .as_ref()
+                    .map(|(_, typing)| *typing)
+                    .unwrap_or(false);
+                if presence_typing {
+                    // Bangunkan UI agar indikator basi hilang tepat waktu.
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                }
+                let dynamic_subtitle = if let Some((text, _)) = presence_sub {
+                    text
+                } else if is_group {
                     // Subtitle grup WhatsApp = daftar peserta, bukan
                     // "{N} anggota". Sumber: metadata grup; cadangan:
                     // pengirim yang teramati di pesan termuat.
@@ -543,7 +561,7 @@ impl WahaDeskApp {
                                 font_semibold(16.0),
                                 title_max_w,
                             );
-                            let is_typing = dynamic_subtitle.starts_with("mengetik");
+                            let is_typing = presence_typing;
                             let subtitle_disp = ellipsis_to_width(
                                 ctx,
                                 &dynamic_subtitle,
@@ -2671,20 +2689,80 @@ impl WahaDeskApp {
                                             self.selected_message_ids.clear();
                                         }
                                         if ui
-                                            .add_enabled(count > 0, egui::Button::new("Hapus lokal"))
+                                            .add_enabled(
+                                                count > 0,
+                                                egui::Button::new("Sembunyikan di sini"),
+                                            )
+                                            .on_hover_text(
+                                                "Sembunyikan hanya di komputer ini; pesan tetap ada di WhatsApp",
+                                            )
                                             .clicked()
                                         {
-                                            let del = self.selected_message_ids.clone();
-                                            self.messages
-                                                .retain(|m| !del.contains(&m.message_id));
+                                            let del: Vec<String> = self
+                                                .selected_message_ids
+                                                .iter()
+                                                .cloned()
+                                                .collect();
+                                            if let Some(ref acc_id) = active_acc {
+                                                self.send_cmd(
+                                                    AppCommand::HideMessagesLocal {
+                                                        account_id: acc_id.clone(),
+                                                        chat_id: chat_id.clone(),
+                                                        message_ids: del,
+                                                    },
+                                                );
+                                            }
                                             self.selection_mode = false;
                                             self.selected_message_ids.clear();
-                                            self.banner_info = Some(format!(
-                                                "{count} pesan dihapus dari tampilan lokal."
-                                            ));
+                                        }
+                                        // Hapus untuk semua: hanya pesan
+                                        // sendiri (DELETE resmi WAHA).
+                                        let all_own = count > 0
+                                            && self
+                                                .messages
+                                                .iter()
+                                                .filter(|m| {
+                                                    self.selected_message_ids
+                                                        .contains(&m.message_id)
+                                                })
+                                                .all(|m| {
+                                                    m.direction
+                                                        == MessageDirection::Outbound
+                                                });
+                                        if ui
+                                            .add_enabled(
+                                                all_own,
+                                                egui::Button::new("Hapus untuk semua"),
+                                            )
+                                            .on_hover_text(if all_own {
+                                                "Hapus pesan sendiri untuk semua orang"
+                                            } else {
+                                                "Hanya pesan sendiri yang bisa dihapus untuk semua"
+                                            })
+                                            .clicked()
+                                        {
+                                            let del: Vec<String> = self
+                                                .selected_message_ids
+                                                .iter()
+                                                .cloned()
+                                                .collect();
+                                            if let Some(ref acc_id) = active_acc {
+                                                self.send_cmd(
+                                                    AppCommand::DeleteMessagesForEveryone {
+                                                        account_id: acc_id.clone(),
+                                                        chat_id: chat_id.clone(),
+                                                        message_ids: del,
+                                                    },
+                                                );
+                                            }
+                                            self.selection_mode = false;
+                                            self.selected_message_ids.clear();
                                         }
                                         if ui
-                                            .add_enabled(count > 0, egui::Button::new("Teruskan"))
+                                            .add_enabled(
+                                                count > 0,
+                                                egui::Button::new("Salin ke kolom ketik"),
+                                            )
                                             .clicked()
                                         {
                                             let joined: String = self
@@ -2701,7 +2779,7 @@ impl WahaDeskApp {
                                             self.selection_mode = false;
                                             self.selected_message_ids.clear();
                                             self.banner_info = Some(
-                                                "Pesan terpilih disiapkan di kolom ketik untuk diteruskan."
+                                                "Pesan terpilih disalin ke kolom ketik (belum diteruskan)."
                                                     .into(),
                                             );
                                         }
@@ -2774,6 +2852,44 @@ impl WahaDeskApp {
                     self.drafts.remove(&chat_id);
                 } else {
                     self.drafts.insert(chat_id.clone(), self.composer_text.clone());
+                }
+
+                // Indikator mengetik nyata: startTyping di-throttle
+                // (maks 1x/4 dtk per chat), stopTyping saat kolom kosong
+                // atau pindah chat. Tanpa capability typing, tidak kirim.
+                if self.engine_capabilities.typing && !is_read_only {
+                    if let Some(ref acc_id) = active_acc {
+                        let has_text = !self.composer_text.trim().is_empty();
+                        match self.typing_sent.clone() {
+                            Some((sent_chat, _sent_at)) if sent_chat != chat_id => {
+                                self.send_cmd(AppCommand::SetTyping {
+                                    account_id: acc_id.clone(),
+                                    chat_id: sent_chat,
+                                    typing: false,
+                                });
+                                self.typing_sent = None;
+                            }
+                            Some((_, sent_at)) if !has_text => {
+                                let _ = sent_at;
+                                self.send_cmd(AppCommand::SetTyping {
+                                    account_id: acc_id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    typing: false,
+                                });
+                                self.typing_sent = None;
+                            }
+                            Some((_, sent_at)) if now_secs - sent_at < 4.0 => {}
+                            _ if has_text => {
+                                self.send_cmd(AppCommand::SetTyping {
+                                    account_id: acc_id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    typing: true,
+                                });
+                                self.typing_sent = Some((chat_id.clone(), now_secs));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
 
                 // Caption media = teks composer saat melampirkan; teks

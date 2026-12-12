@@ -635,6 +635,31 @@ impl WahaClient {
         let parsed: SendTextResponse = self.read_bounded_json(resp).await?;
         Ok((parsed.id, parsed.media_ref))
     }
+    async fn send_json(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        body: Option<serde_json::Value>,
+    ) -> Result<Vec<u8>, WahaClientError> {
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(segments, &[])?;
+        let mut req = self.http.request(method, url).headers(self.auth_headers()?);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let resp = req.send().await.map_err(map_reqwest_error)?;
+        let (buf, _) = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        Ok(buf)
+    }
+
+    /// Reaksi: WAHA Remote resmi `PUT /api/reaction`
+    /// `{session, messageId, reaction}` (docs how-to/send-messages,
+    /// "Reaction API uses PUT, not POST"); embedded Go kustom tetap
+    /// `POST /api/react {emoji, senderJid}`.
     pub async fn send_reaction(
         &self,
         session: &str,
@@ -642,53 +667,178 @@ impl WahaClient {
         message_id: &str,
         sender_jid: Option<&str>,
         emoji: &str,
+        remote_waha: bool,
     ) -> Result<(), WahaClientError> {
         let session = validate_session_name(session)?;
-        let _permit = self
-            .limiter
-            .acquire()
-            .await
-            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let url = self.build_url(&["api", "react"], &[])?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(self.auth_headers()?)
-            .json(&serde_json::json!({
-                "session": session,
-                "chatId": chat_id,
-                "messageId": message_id,
-                "senderJid": sender_jid.unwrap_or(""),
-                "emoji": emoji,
-            }))
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        let _ = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        if remote_waha {
+            self.send_json(
+                reqwest::Method::PUT,
+                &["api", "reaction"],
+                Some(serde_json::json!({
+                    "session": session,
+                    "messageId": message_id,
+                    "reaction": emoji,
+                })),
+            )
+            .await?;
+        } else {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", "react"],
+                Some(serde_json::json!({
+                    "session": session,
+                    "chatId": chat_id,
+                    "messageId": message_id,
+                    "senderJid": sender_jid.unwrap_or(""),
+                    "emoji": emoji,
+                })),
+            )
+            .await?;
+        }
         Ok(())
     }
 
-    /// Probes `/api/capabilities` on the target engine. Falls back safely to
-    /// `EngineCapabilities::remote_waha_fallback()` when running against WAHA Remote.
+    /// Presence sendiri: `POST /api/{session}/presence`
+    /// `{presence: "online"|"offline"}` tanpa chatId
+    /// (docs waha.devlike.pro/docs/how-to/presence/).
+    pub async fn set_own_presence(
+        &self,
+        session: &str,
+        presence: &str,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", session, "presence"],
+            Some(serde_json::json!({ "presence": presence })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `POST /api/{session}/presence/{chatId}/subscribe` agar event
+    /// `presence.update` untuk chat ini dikirim engine.
+    pub async fn subscribe_presence(
+        &self,
+        session: &str,
+        chat_id: &str,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", session, "presence", chat_id, "subscribe"],
+            Some(serde_json::json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `GET /api/{session}/presence/{chatId}` -> presence nyata saat ini.
+    pub async fn get_presence(
+        &self,
+        session: &str,
+        chat_id: &str,
+    ) -> Result<Vec<wahadesk_core::ChatPresence>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = self
+            .send_json(
+                reqwest::Method::GET,
+                &["api", session, "presence", chat_id],
+                None,
+            )
+            .await?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))?;
+        Ok(crate::dto::parse_presence_response(
+            chat_id,
+            &body,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        ))
+    }
+
+    /// Indikator mengetik: `POST /api/startTyping|stopTyping`
+    /// `{session, chatId}` (docs how-to/presence & send-messages).
+    /// Kegagalan di embedded kustom ditelan pemanggil (tidak dipalsukan).
+    pub async fn set_typing(
+        &self,
+        session: &str,
+        chat_id: &str,
+        typing: bool,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let endpoint = if typing { "startTyping" } else { "stopTyping" };
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", endpoint],
+            Some(serde_json::json!({ "session": session, "chatId": chat_id })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Arsip WAHA Remote resmi: `POST /api/{session}/chats/{chatId}/archive`
+    /// atau `.../unarchive` (docs how-to/chats). Pin/mute chat tidak ada
+    /// di WAHA resmi sehingga tidak ada metode semacam itu di sini.
+    pub async fn set_chat_archived_remote(
+        &self,
+        session: &str,
+        chat_id: &str,
+        archived: bool,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let action = if archived { "archive" } else { "unarchive" };
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", session, "chats", chat_id, action],
+            Some(serde_json::json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Hapus untuk semua: `DELETE /api/{session}/chats/{chatId}/messages/{messageId}`
+    /// (docs how-to/send-messages).
+    pub async fn delete_message_for_everyone(
+        &self,
+        session: &str,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        self.send_json(
+            reqwest::Method::DELETE,
+            &["api", session, "chats", chat_id, "messages", message_id],
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Probes `/api/capabilities` on the target engine. WAHA Remote memakai
+    /// fallback resmi; probe embedded yang gagal -> `limited_unknown()`
+    /// (terbatas), BUKAN klaim optimistis embedded_go.
     pub async fn fetch_capabilities(&self, is_remote: bool) -> EngineCapabilities {
         if is_remote {
             return EngineCapabilities::remote_waha_fallback();
         }
         let Ok(_permit) = self.limiter.acquire().await else {
-            return EngineCapabilities::embedded_go();
+            return EngineCapabilities::limited_unknown();
         };
         let Ok(url) = self.build_url(&["api", "capabilities"], &[]) else {
-            return EngineCapabilities::embedded_go();
+            return EngineCapabilities::limited_unknown();
         };
         let Ok(headers) = self.auth_headers() else {
-            return EngineCapabilities::embedded_go();
+            return EngineCapabilities::limited_unknown();
         };
         match self.http.get(url).headers(headers).send().await {
             Ok(resp) => self
                 .read_bounded_json::<EngineCapabilities>(resp)
                 .await
-                .unwrap_or_else(|_| EngineCapabilities::embedded_go()),
-            Err(_) => EngineCapabilities::embedded_go(),
+                .unwrap_or_else(|_| EngineCapabilities::limited_unknown()),
+            Err(_) => EngineCapabilities::limited_unknown(),
         }
     }
 
@@ -962,5 +1112,139 @@ mod tests {
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("super-secret-waha-key-123"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    async fn spawn_capture_mock() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let mut n = 0;
+                // Baca sampai header+body utuh (Content-Length sederhana).
+                loop {
+                    match socket.read(&mut buf[n..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(m) => {
+                            n += m;
+                            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                            if let Some(pos) = text.find("\r\n\r\n") {
+                                let want: usize = text[..pos]
+                                    .lines()
+                                    .find_map(|l| {
+                                        l.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if text.len() - (pos + 4) >= want {
+                                    break;
+                                }
+                            }
+                            if n >= buf.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = "{}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn remote_reaction_uses_put_api_reaction_embedded_uses_post_react() {
+        let (url, rx) = spawn_capture_mock().await;
+        let client = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        client
+            .send_reaction("default", "628@c.us", "true_628@c.us_AAA", None, "x", true)
+            .await
+            .unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("PUT /api/reaction "), "req: {req}");
+        assert!(
+            req.contains("\"messageId\":\"true_628@c.us_AAA\""),
+            "req: {req}"
+        );
+        assert!(req.contains("\"reaction\":\"x\""), "req: {req}");
+        assert!(!req.contains("senderJid"), "req: {req}");
+
+        let (url, rx) = spawn_capture_mock().await;
+        let client = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        client
+            .send_reaction("default", "628@c.us", "m1", Some("628@c.us"), "x", false)
+            .await
+            .unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /api/react "), "req: {req}");
+        assert!(req.contains("senderJid"), "req: {req}");
+    }
+
+    #[tokio::test]
+    async fn presence_typing_archive_delete_endpoints() {
+        let cases: Vec<(String, String)> = Vec::new();
+        let _ = cases;
+        // subscribe presence
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.subscribe_presence("default", "628@c.us").await.unwrap();
+        assert!(rx
+            .await
+            .unwrap()
+            .starts_with("POST /api/default/presence/628@c.us/subscribe "));
+        // start typing
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.set_typing("default", "628@c.us", true).await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /api/startTyping "), "req: {req}");
+        assert!(req.contains("\"chatId\":\"628@c.us\""), "req: {req}");
+        // archive resmi
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.set_chat_archived_remote("default", "628@c.us", true)
+            .await
+            .unwrap();
+        assert!(rx
+            .await
+            .unwrap()
+            .starts_with("POST /api/default/chats/628@c.us/archive "));
+        // delete untuk semua
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.delete_message_for_everyone("default", "628@c.us", "true_628@c.us_AAA")
+            .await
+            .unwrap();
+        assert!(rx
+            .await
+            .unwrap()
+            .starts_with("DELETE /api/default/chats/628@c.us/messages/true_628@c.us_AAA "));
+    }
+
+    #[tokio::test]
+    async fn fetch_capabilities_failure_is_limited_not_embedded() {
+        // Port tertutup -> probe gagal -> terbatas, bukan embedded optimistis.
+        let client = WahaClient::new(
+            "http://127.0.0.1:9",
+            ConnectionKind::Local,
+            "k".into(),
+            None,
+        )
+        .unwrap();
+        let caps = client.fetch_capabilities(false).await;
+        assert_eq!(caps, EngineCapabilities::limited_unknown());
+        assert!(!caps.appstate_sync && !caps.presence);
+        let remote = client.fetch_capabilities(true).await;
+        assert!(remote.remote_waha && remote.archive_remote && remote.presence);
     }
 }

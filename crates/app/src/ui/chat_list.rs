@@ -2,10 +2,10 @@ use eframe::egui;
 
 use crate::app_state::WahaDeskApp;
 use crate::theme::{
-    font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_GREEN,
-    ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_INPUT, BG_NAV_RAIL,
-    BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W, TEXT_BRIGHT,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_BLUE,
+    ACCENT_GREEN, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_INPUT,
+    BG_NAV_RAIL, BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W,
+    TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::anim::{
     anim_bool, anim_hover, fade, lerp_color, popover_alpha, DUR_POPOVER, DUR_POPOVER_EXIT, DUR_TAB,
@@ -868,8 +868,8 @@ impl WahaDeskApp {
                                 .fold(0.0_f32, |acc, w| if acc > 0.0 { acc + 5.0 + w } else { *w });
 
                             // Baris bawah: preview 13 (ellipsis piksel),
-                            // draf, dan centang bila preview berprefiks
-                            // "✓"/"✓✓" (model Chat belum punya field status
+                            // draf, dan centang dari field nyata
+                            // last_message_from_me/ack (bukan prefiks teks).
                             // pesan terakhir; lihat laporan Fase 4).
                             let preview_max = (right - text_x - cluster_w - 8.0).max(40.0);
                             if let Some(draft) = draft_text {
@@ -896,17 +896,17 @@ impl WahaDeskApp {
                                 );
                             } else {
                                 let prev_raw = chat.last_message_preview.as_deref().unwrap_or("");
-                                let (tick, prev) = if let Some(rest) = prev_raw.strip_prefix("✓✓ ")
-                                {
-                                    (Some(Icon::CheckDouble), rest)
-                                } else if let Some(rest) = prev_raw.strip_prefix("✓ ") {
-                                    (Some(Icon::CheckSingle), rest)
-                                } else {
-                                    (None, prev_raw)
+                                let prev = prev_raw;
+                                let tick = match chat.last_tick_ack() {
+                                    Some(0) => Some((Icon::Clock, ICON_MUTED)),
+                                    Some(1) => Some((Icon::CheckSingle, ICON_MUTED)),
+                                    Some(2) => Some((Icon::CheckDouble, ICON_MUTED)),
+                                    Some(_) => Some((Icon::CheckDouble, ACCENT_BLUE)),
+                                    None => None,
                                 };
                                 let mut px = text_x;
                                 let mut avail = preview_max;
-                                if let Some(tick_icon) = tick {
+                                if let Some((tick_icon, tick_color)) = tick {
                                     paint_icon(
                                         ui,
                                         tick_icon,
@@ -914,7 +914,7 @@ impl WahaDeskApp {
                                             egui::pos2(px + 8.0, preview_y),
                                             egui::vec2(16.0, 16.0),
                                         ),
-                                        ICON_MUTED,
+                                        tick_color,
                                     );
                                     px += 20.0;
                                     avail = (avail - 20.0).max(24.0);

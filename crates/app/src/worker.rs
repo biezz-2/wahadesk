@@ -9,14 +9,16 @@ use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 use wahadesk_core::{
     redact_secret, validate_endpoint_url, validate_session_name, Account, Chat,
-    ChatAppStateMutation, ChatLabel, CommunitySummary, ConnectionKind, ConnectionTestResult,
-    GroupMetadata, MediaHubItem, MediaHubSort, MediaHubTabKind, Message, MessageDirection,
-    OutboundRateLimiter, SecurityEvent, SessionInfo, StatusPostPayload, SyncCursor, WahaInstance,
+    ChatAppStateMutation, ChatLabel, ChatPresence, CommunitySummary, ConnectionKind,
+    ConnectionTestResult, EngineCapabilities, GroupMetadata, MediaHubItem, MediaHubSort,
+    MediaHubTabKind, Message, MessageDirection, OutboundRateLimiter, SecurityEvent, SessionInfo,
+    StatusPostPayload, SyncCursor, WahaInstance,
 };
 use wahadesk_storage::{Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
-    spawn_ws_listener, DownloadedMedia, KeyringStore, MessageDto, SendOutcome, StatusDto,
-    WahaClient, WsAuthMode, WsClientEvent, WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
+    parse_presence_payload, parse_reaction_payload, spawn_ws_listener, DownloadedMedia,
+    KeyringStore, MessageDto, SendOutcome, StatusDto, WahaClient, WsAuthMode, WsClientEvent,
+    WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +188,24 @@ pub enum AppCommand {
     ClearChatMessages {
         account_id: String,
         chat_id: String,
+    },
+    /// Indikator mengetik dari composer (sudah di-throttle UI).
+    SetTyping {
+        account_id: String,
+        chat_id: String,
+        typing: bool,
+    },
+    /// Sembunyikan pesan hanya di komputer ini (tombstone persisten).
+    HideMessagesLocal {
+        account_id: String,
+        chat_id: String,
+        message_ids: Vec<String>,
+    },
+    /// Hapus untuk semua (hanya pesan sendiri; DELETE resmi WAHA).
+    DeleteMessagesForEveryone {
+        account_id: String,
+        chat_id: String,
+        message_ids: Vec<String>,
     },
     LeaveGroup {
         account_id: String,
@@ -432,6 +452,21 @@ pub enum AppEvent {
     CallsLoaded(Vec<wahadesk_storage::CallRecord>),
     StatusNotice(String),
     Error(String),
+    PresenceUpdated {
+        account_id: String,
+        chat_id: String,
+        presences: Vec<ChatPresence>,
+    },
+    MessageReaction {
+        account_id: String,
+        chat_id: String,
+        message_id: String,
+        emoji: Option<String>,
+    },
+    CapabilitiesLoaded {
+        account_id: String,
+        capabilities: EngineCapabilities,
+    },
 }
 
 pub struct WorkerHandle {
@@ -1223,6 +1258,25 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
+                                        // Capability nyata (probe embedded /
+                                        // fallback resmi remote / terbatas
+                                        // bila gagal), bukan tebakan UI.
+                                        let is_remote =
+                                            acc.instance_id != EMBEDDED_INSTANCE_ID;
+                                        let caps =
+                                            client.fetch_capabilities(is_remote).await;
+                                        emit(AppEvent::CapabilitiesLoaded {
+                                            account_id: acc.id.clone(),
+                                            capabilities: caps.clone(),
+                                        });
+                                        if caps.presence {
+                                            // Umumkan online agar kontak
+                                            // membalas presence; gagal diam
+                                            // (subtitle tetap faktual).
+                                            let _ = client
+                                                .set_own_presence(&acc.session_name, "online")
+                                                .await;
+                                        }
                                         let mut live_status = acc.status.clone();
                                         if let Ok(sessions) = client.list_sessions(true).await {
                                             if let Some(live) = sessions.iter().find(|s| s.name == acc.session_name) {
@@ -1311,6 +1365,15 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 // Backfill remote di latar (head-of-line
                                 // blocking hilang); emit membangunkan UI
                                 // via request_repaint di closure emit.
+                                spawn_presence(
+                                    storage.clone(),
+                                    keyring.clone(),
+                                    embedded_api_key.clone(),
+                                    account_id.clone(),
+                                    chat_id.clone(),
+                                    evt_tx.clone(),
+                                    ctx.clone(),
+                                );
                                 backfill_task = Some(spawn_backfill(
                                     storage.clone(),
                                     keyring.clone(),
@@ -1416,6 +1479,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                 &message_id,
                                                 sender_jid.as_deref(),
                                                 &emoji,
+                                                acc.instance_id != EMBEDDED_INSTANCE_ID,
                                             )
                                             .await
                                         {
@@ -2227,24 +2291,34 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 let _ = storage
                                     .set_chat_archived(&account_id, &chat_id, archived)
                                     .await;
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
-                                    {
-                                        let _ = client
-                                            .sync_chat_state(
-                                                &acc.session_name,
-                                                &chat_id,
-                                                &ChatAppStateMutation::Archive { archived },
-                                            )
-                                            .await;
-                                    }
-                                }
+                                // Banner mengikuti hasil sync nyata:
+                                // remote = endpoint arsip resmi WAHA,
+                                // embedded = appstate. Gagal = lokal saja.
+                                let outcome = sync_chat_state_honest(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &account_id,
+                                    &chat_id,
+                                    ChatAppStateMutation::Archive { archived },
+                                )
+                                .await;
+                                let verb = if archived {
+                                    "diarsipkan"
+                                } else {
+                                    "dibatalkan dari arsip"
+                                };
+                                emit(AppEvent::StatusNotice(match outcome {
+                                    Ok(true) => format!(
+                                        "Obrolan {verb} dan tersinkron ke WhatsApp."
+                                    ),
+                                    Ok(false) => format!(
+                                        "Obrolan {verb} hanya di WahaDesk (engine tidak menyinkronkan arsip)."
+                                    ),
+                                    Err(e) => format!(
+                                        "Obrolan {verb} hanya di WahaDesk (sinkron gagal: {e})."
+                                    ),
+                                }));
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id,
@@ -2277,24 +2351,31 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 let _ = storage
                                     .set_chat_muted(&account_id, &chat_id, muted_until)
                                     .await;
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
-                                    {
-                                        let _ = client
-                                            .sync_chat_state(
-                                                &acc.session_name,
-                                                &chat_id,
-                                                &ChatAppStateMutation::Mute { muted_until },
-                                            )
-                                            .await;
-                                    }
-                                }
+                                // WAHA resmi tidak punya mute chat:
+                                // remote = lokal saja, banner jujur.
+                                let outcome = sync_chat_state_honest(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &account_id,
+                                    &chat_id,
+                                    ChatAppStateMutation::Mute { muted_until },
+                                )
+                                .await;
+                                let verb = if muted_until.is_some() {
+                                    "Notifikasi obrolan disenyapkan"
+                                } else {
+                                    "Notifikasi obrolan dibunyikan kembali"
+                                };
+                                emit(AppEvent::StatusNotice(match outcome {
+                                    Ok(true) => format!("{verb} dan tersinkron ke WhatsApp."),
+                                    Ok(false) => format!(
+                                        "{verb} hanya di WahaDesk (WAHA Remote tidak mendukung senyap chat)."
+                                    ),
+                                    Err(e) => format!(
+                                        "{verb} hanya di WahaDesk (sinkron gagal: {e})."
+                                    ),
+                                }));
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id,
@@ -2309,24 +2390,29 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 pinned,
                             } => {
                                 let _ = storage.set_chat_pinned(&account_id, &chat_id, pinned).await;
-                                if let Some(acc) = find_account(&storage, &account_id).await {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
-                                    {
-                                        let _ = client
-                                            .sync_chat_state(
-                                                &acc.session_name,
-                                                &chat_id,
-                                                &ChatAppStateMutation::Pin { pinned },
-                                            )
-                                            .await;
-                                    }
-                                }
+                                let outcome = sync_chat_state_honest(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &account_id,
+                                    &chat_id,
+                                    ChatAppStateMutation::Pin { pinned },
+                                )
+                                .await;
+                                let verb = if pinned {
+                                    "Obrolan disematkan"
+                                } else {
+                                    "Sematan obrolan dilepas"
+                                };
+                                emit(AppEvent::StatusNotice(match outcome {
+                                    Ok(true) => format!("{verb} dan tersinkron ke WhatsApp."),
+                                    Ok(false) => format!(
+                                        "{verb} hanya di WahaDesk (WAHA Remote tidak mendukung sematan chat)."
+                                    ),
+                                    Err(e) => format!(
+                                        "{verb} hanya di WahaDesk (sinkron gagal: {e})."
+                                    ),
+                                }));
                                 if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id,
@@ -2347,6 +2433,132 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                         chats,
                                         from_cache: false,
                                     });
+                                }
+                            }
+                            AppCommand::SetTyping {
+                                account_id,
+                                chat_id,
+                                typing,
+                            } => {
+                                // Best-effort: gagal (embedded kustom
+                                // tanpa endpoint) tidak dipalsukan dan
+                                // tidak mengganggu composer.
+                                if let Some(acc) = find_account(&storage, &account_id).await {
+                                    if let Ok(client) = build_client_for_instance(
+                                        &storage,
+                                        &keyring,
+                                        embedded_api_key.as_deref(),
+                                        &acc.instance_id,
+                                    )
+                                    .await
+                                    {
+                                        if let Err(e) = client
+                                            .set_typing(&acc.session_name, &chat_id, typing)
+                                            .await
+                                        {
+                                            tracing::debug!(error = %e, "set_typing gagal");
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::HideMessagesLocal {
+                                account_id,
+                                chat_id,
+                                message_ids,
+                            } => {
+                                let count = message_ids.len();
+                                match storage
+                                    .hide_messages_local(&account_id, &message_ids)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        if let Ok(fresh) = storage
+                                            .list_messages(&account_id, &chat_id, 50, 0)
+                                            .await
+                                        {
+                                            emit(AppEvent::MessagesLoaded {
+                                                account_id,
+                                                chat_id,
+                                                messages: fresh,
+                                                from_cache: false,
+                                            });
+                                        }
+                                        emit(AppEvent::StatusNotice(format!(
+                                            "{count} pesan disembunyikan di komputer ini; pesan tetap ada di WhatsApp."
+                                        )));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Gagal menyembunyikan pesan lokal: {e}"
+                                    ))),
+                                }
+                            }
+                            AppCommand::DeleteMessagesForEveryone {
+                                account_id,
+                                chat_id,
+                                message_ids,
+                            } => {
+                                let Some(acc) = find_account(&storage, &account_id).await
+                                else {
+                                    emit(AppEvent::Error(
+                                        "Gagal hapus untuk semua: akun tidak ditemukan.".into(),
+                                    ));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!(
+                                            "Gagal hapus untuk semua: client tidak tersedia ({e})."
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                let mut done = 0usize;
+                                let mut last_err: Option<String> = None;
+                                for mid in &message_ids {
+                                    match client
+                                        .delete_message_for_everyone(
+                                            &acc.session_name,
+                                            &chat_id,
+                                            mid,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            let _ = storage
+                                                .delete_message_local(&account_id, mid)
+                                                .await;
+                                            done += 1;
+                                        }
+                                        Err(e) => last_err = Some(e.to_string()),
+                                    }
+                                }
+                                if let Ok(fresh) =
+                                    storage.list_messages(&account_id, &chat_id, 50, 0).await
+                                {
+                                    emit(AppEvent::MessagesLoaded {
+                                        account_id,
+                                        chat_id,
+                                        messages: fresh,
+                                        from_cache: false,
+                                    });
+                                }
+                                if done > 0 {
+                                    emit(AppEvent::StatusNotice(format!(
+                                        "{done} pesan dihapus untuk semua orang."
+                                    )));
+                                }
+                                if let Some(e) = last_err {
+                                    emit(AppEvent::Error(format!(
+                                        "Sebagian pesan gagal dihapus untuk semua: {e}"
+                                    )));
                                 }
                             }
                             AppCommand::ClearChatMessages {
@@ -2965,6 +3177,54 @@ async fn handle_waha_ws_event<F>(
                 });
             }
         }
+        "presence.update" => {
+            let presences = parse_presence_payload(&env.payload, now_ts);
+            if let Some(first) = presences.first() {
+                emit(AppEvent::PresenceUpdated {
+                    account_id,
+                    chat_id: first.chat_id.clone(),
+                    presences,
+                });
+            }
+        }
+        "message.reaction" => {
+            if let Some((chat_id, message_id, emoji)) = parse_reaction_payload(&env.payload) {
+                let _ = storage
+                    .update_message_reaction(&account_id, &message_id, emoji.as_deref())
+                    .await;
+                emit(AppEvent::MessageReaction {
+                    account_id,
+                    chat_id,
+                    message_id,
+                    emoji,
+                });
+            }
+        }
+        "chat.archive" => {
+            // Arsip berubah dari perangkat lain (WAHA chat.archive):
+            // samakan state lokal, jangan tampilkan basi.
+            let chat_id = env
+                .payload
+                .get("id")
+                .or_else(|| env.payload.get("chatId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if let Some(archived) = env.payload.get("archived").and_then(|v| v.as_bool()) {
+                if !chat_id.is_empty() {
+                    let _ = storage
+                        .set_chat_archived(&account_id, &chat_id, archived)
+                        .await;
+                    if let Ok(chats) = storage.list_chats(&account_id, 200, 0).await {
+                        emit(AppEvent::ChatsLoaded {
+                            account_id,
+                            chats,
+                            from_cache: false,
+                        });
+                    }
+                }
+            }
+        }
         "session.status" => {
             if let Some(status) = env.payload.get("status").and_then(|v| v.as_str()) {
                 if let Some(mut acc) = find_account(storage, &account_id).await {
@@ -3011,6 +3271,80 @@ fn spawn_backfill(
         )
         .await;
     })
+}
+
+/// Sinkron state chat dengan cabang jujur per engine:
+/// embedded Go = appstate kustom; WAHA Remote = arsip endpoint resmi,
+/// pin/mute tidak tersedia (Ok(false) = hanya lokal).
+async fn sync_chat_state_honest(
+    storage: &Storage,
+    keyring: &KeyringStore,
+    embedded_api_key: Option<&str>,
+    account_id: &str,
+    chat_id: &str,
+    mutation: ChatAppStateMutation,
+) -> Result<bool, String> {
+    let Some(acc) = find_account(storage, account_id).await else {
+        return Err("akun tidak ditemukan".to_string());
+    };
+    let client =
+        build_client_for_instance(storage, keyring, embedded_api_key, &acc.instance_id).await?;
+    if acc.instance_id == EMBEDDED_INSTANCE_ID {
+        client
+            .sync_chat_state(&acc.session_name, chat_id, &mutation)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        match mutation {
+            ChatAppStateMutation::Archive { archived } => client
+                .set_chat_archived_remote(&acc.session_name, chat_id, archived)
+                .await
+                .map(|()| true)
+                .map_err(|e| e.to_string()),
+            // Pin/mute/mark-read appstate tidak ada di WAHA resmi.
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Presence chat terpilih di latar: subscribe lalu GET presence awal.
+/// Kegagalan diam (subtitle faktual), tidak pernah mengklaim online.
+#[allow(clippy::too_many_arguments)]
+fn spawn_presence(
+    storage: Storage,
+    keyring: KeyringStore,
+    embedded_api_key: Option<String>,
+    account_id: String,
+    chat_id: String,
+    evt_tx: std_mpsc::Sender<AppEvent>,
+    ctx: egui::Context,
+) {
+    tokio::spawn(async move {
+        let Some(acc) = find_account(&storage, &account_id).await else {
+            return;
+        };
+        let Ok(client) = build_client_for_instance(
+            &storage,
+            &keyring,
+            embedded_api_key.as_deref(),
+            &acc.instance_id,
+        )
+        .await
+        else {
+            return;
+        };
+        let _ = client.subscribe_presence(&acc.session_name, &chat_id).await;
+        if let Ok(presences) = client.get_presence(&acc.session_name, &chat_id).await {
+            if !presences.is_empty() {
+                let _ = evt_tx.send(AppEvent::PresenceUpdated {
+                    account_id,
+                    chat_id,
+                    presences,
+                });
+                ctx.request_repaint();
+            }
+        }
+    });
 }
 
 /// Read receipt di task latar agar klik chat tidak menunggu jaringan.
