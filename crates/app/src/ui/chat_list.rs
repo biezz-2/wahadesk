@@ -7,8 +7,9 @@ use crate::theme::{
     BG_SELECTED_OVERLAY, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W,
     TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::avatar::{draw_circle_avatar, paint_stacked_community_avatar};
-use crate::ui::helpers::{format_short_time_with_today, truncate_preview, BG_HEADER};
+use crate::ui::anim::{anim_bool, anim_value, fade, lerp_color, DUR_HOVER, DUR_POPOVER, DUR_TAB};
+use crate::ui::avatar::{paint_circle_avatar, paint_stacked_community_avatar};
+use crate::ui::helpers::{format_short_time_with_today, BG_HEADER};
 use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
 use crate::ui::status_banner::{
     render_status_banner, should_show_status_banner, StatusBannerAction,
@@ -74,13 +75,27 @@ impl WahaDeskApp {
                                     }
                                     ui.add_space(6.0);
 
-                                    // FAB 36x36 #21C063 with Icon::NewChat #0A0A0A
+                                    // FAB 36x36 #21C063 with Icon::NewChat #0A0A0A.
+                                    // Hover: hijau sedikit lebih terang, fade DUR_HOVER.
                                     let (fab_r, fab_resp) = ui.allocate_exact_size(
                                         egui::vec2(36.0, 36.0),
                                         egui::Sense::click(),
                                     );
-                                    ui.painter()
-                                        .circle_filled(fab_r.center(), 18.0, ACCENT_GREEN);
+                                    let fab_t = anim_bool(
+                                        ui.ctx(),
+                                        fab_resp.id.with("wahadesk_new_chat_fab_hover"),
+                                        fab_resp.hovered(),
+                                        DUR_HOVER,
+                                    );
+                                    ui.painter().circle_filled(
+                                        fab_r.center(),
+                                        18.0,
+                                        lerp_color(
+                                            ACCENT_GREEN,
+                                            egui::Color32::from_rgb(0x2B, 0xD3, 0x74),
+                                            fab_t,
+                                        ),
+                                    );
                                     paint_icon(
                                         ui,
                                         Icon::NewChat,
@@ -90,7 +105,11 @@ impl WahaDeskApp {
                                         ),
                                         egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
                                     );
-                                    if fab_resp.on_hover_text("Chat baru").clicked() {
+                                    if fab_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Chat baru")
+                                        .clicked()
+                                    {
                                         self.show_new_chat = !self.show_new_chat;
                                     }
                                 },
@@ -188,34 +207,73 @@ impl WahaDeskApp {
                         });
                 }
 
-                // F4-02: Search pill 379x40, #FFFFFF@0.10, r=20, gap 12
+                // F4-02: Search pill 379x40 di kontainer 48 (margin 16/4),
+                // ikon 16, r=20. Fokus: latar+border memudar DUR_HOVER;
+                // tombol x memudar masuk/keluar tanpa menggeser teks
+                // (slot 22px selalu dicadangkan).
+                // Id TextEdit frame sebelumnya (disimpan di temp data) untuk
+                // mengetahui fokus sebelum pill digambar frame ini.
+                let search_id = ctx.data(|d| {
+                    d.get_temp::<egui::Id>(egui::Id::new("wahadesk_sidebar_search_widget_id"))
+                });
+                let search_focused =
+                    search_id.is_some() && ctx.memory(|m| m.focused()) == search_id;
+                let focus_t = anim_bool(
+                    ctx,
+                    egui::Id::new("wahadesk_sidebar_search_focus"),
+                    search_focused,
+                    DUR_HOVER,
+                );
+                let clear_t = anim_bool(
+                    ctx,
+                    egui::Id::new("wahadesk_sidebar_search_clear"),
+                    !self.search_query.is_empty(),
+                    DUR_HOVER,
+                );
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 4))
                     .show(ui, |ui| {
                         egui::Frame::new()
-                            .fill(BG_SELECTED_OVERLAY)
+                            .fill(lerp_color(
+                                BG_SELECTED_OVERLAY,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                                focus_t,
+                            ))
                             .corner_radius(egui::CornerRadius::same(20))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                fade(
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+                                    focus_t,
+                                ),
+                            ))
                             .inner_margin(egui::Margin::symmetric(14, 8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.set_min_height(24.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 12.0;
-                                    inline_icon(ui, Icon::Search, 15.0, ICON_MUTED);
-                                    let clear_reserve = if self.search_query.is_empty() {
-                                        6.0
-                                    } else {
-                                        28.0
-                                    };
+                                    inline_icon(
+                                        ui,
+                                        Icon::Search,
+                                        16.0,
+                                        lerp_color(ICON_MUTED, TEXT_BRIGHT, focus_t),
+                                    );
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.search_query)
                                             .frame(false)
                                             .font(font_regular(13.5))
                                             .hint_text("Cari atau mulai obrolan baru")
                                             .desired_width(
-                                                (ui.available_width() - clear_reserve).max(100.0),
+                                                (ui.available_width() - 34.0).max(100.0),
                                             ),
                                     );
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(
+                                            egui::Id::new("wahadesk_sidebar_search_widget_id"),
+                                            resp.id,
+                                        );
+                                    });
                                     if resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                         && !self.search_query.trim().is_empty()
@@ -227,20 +285,47 @@ impl WahaDeskApp {
                                             });
                                         }
                                     }
-                                    if !self.search_query.is_empty()
-                                        && icon_button(
+                                    // Tombol x custom agar alpha bisa dianimasikan.
+                                    let (x_rect, x_resp) = ui.allocate_exact_size(
+                                        egui::vec2(22.0, 22.0),
+                                        if clear_t > 0.01 {
+                                            egui::Sense::click()
+                                        } else {
+                                            egui::Sense::hover()
+                                        },
+                                    );
+                                    if clear_t > 0.01 {
+                                        let x_hover_t = anim_bool(
+                                            ui.ctx(),
+                                            x_resp.id.with("wahadesk_search_x_hover"),
+                                            x_resp.hovered(),
+                                            DUR_HOVER,
+                                        );
+                                        if x_hover_t > 0.01 {
+                                            ui.painter().circle_filled(
+                                                x_rect.center(),
+                                                11.0,
+                                                fade(BG_HOVER_SUBTLE, x_hover_t * clear_t),
+                                            );
+                                        }
+                                        paint_icon(
                                             ui,
                                             Icon::Close,
-                                            13.0,
-                                            egui::vec2(22.0, 22.0),
-                                            ICON_MUTED,
-                                            BG_HOVER_SUBTLE,
-                                            "Hapus pencarian",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.search_query.clear();
-                                        self.search_results.clear();
+                                            egui::Rect::from_center_size(
+                                                x_rect.center(),
+                                                egui::vec2(13.0, 13.0),
+                                            ),
+                                            fade(ICON_MUTED, clear_t),
+                                        );
+                                        if x_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Hapus pencarian")
+                                            .clicked()
+                                            && !self.search_query.is_empty()
+                                        {
+                                            self.search_query.clear();
+                                            self.search_results.clear();
+                                        }
                                     }
                                 });
                             });
@@ -361,24 +446,13 @@ impl WahaDeskApp {
                                 for (filt, lbl) in pills {
                                     let active =
                                         self.chat_filter == *filt && self.selected_label.is_none();
-                                    let btn = egui::Button::new(rich_medium(
-                                        lbl,
-                                        12.5,
-                                        if active { ACTIVE_PILL_TEXT } else { ICON_MUTED },
-                                    ))
-                                    .min_size(egui::vec2(0.0, 32.0))
-                                    .corner_radius(egui::CornerRadius::same(16))
-                                    .fill(if active {
-                                        ACTIVE_PILL_BG
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    })
-                                    .stroke(if active {
-                                        egui::Stroke::NONE
-                                    } else {
-                                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE)
-                                    });
-                                    if ui.add(btn).clicked() {
+                                    let salt = match filt {
+                                        ChatFilter::All => "all",
+                                        ChatFilter::Unread => "unread",
+                                        ChatFilter::Favorites => "favorites",
+                                        ChatFilter::Groups => "groups",
+                                    };
+                                    if filter_chip(ui, lbl, active, salt) {
                                         self.chat_filter = *filt;
                                         self.selected_label = None;
                                     }
@@ -392,31 +466,10 @@ impl WahaDeskApp {
                                     .as_deref()
                                     .map(|l| format!("{l} ▾"))
                                     .unwrap_or_else(|| "Daftar ▾".to_string());
-                                let lbl_btn = ui.add(
-                                    egui::Button::new(rich_medium(
-                                        lbl_text,
-                                        12.5,
-                                        if lbl_active {
-                                            ACTIVE_PILL_TEXT
-                                        } else {
-                                            ICON_MUTED
-                                        },
-                                    ))
-                                    .min_size(egui::vec2(0.0, 32.0))
-                                    .corner_radius(egui::CornerRadius::same(16))
-                                    .fill(if lbl_active {
-                                        ACTIVE_PILL_BG
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    })
-                                    .stroke(if lbl_active {
-                                        egui::Stroke::NONE
-                                    } else {
-                                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE)
-                                    }),
-                                );
-                                if lbl_btn.clicked() {
-                                    self.label_filter_anchor = lbl_btn.rect.left_bottom();
+                                let (lbl_clicked, lbl_rect) =
+                                    filter_chip_rect(ui, &lbl_text, lbl_active, "labels");
+                                if lbl_clicked {
+                                    self.label_filter_anchor = lbl_rect.left_bottom();
                                     self.label_filter_open = !self.label_filter_open;
                                 }
                                 if self.selected_label.is_some()
@@ -442,8 +495,15 @@ impl WahaDeskApp {
                             egui::vec2(ui.available_width(), 46.0),
                             egui::Sense::click(),
                         );
-                        if aresp.hovered() {
-                            ui.painter().rect_filled(ar, 0.0, BG_HOVER_SUBTLE);
+                        let ar_hover_t = anim_bool(
+                            ui.ctx(),
+                            egui::Id::new("wahadesk_archived_row_hover"),
+                            aresp.hovered(),
+                            DUR_HOVER,
+                        );
+                        if ar_hover_t > 0.01 {
+                            ui.painter()
+                                .rect_filled(ar, 0.0, fade(BG_HOVER_SUBTLE, ar_hover_t));
                         }
                         paint_icon(
                             ui,
@@ -468,7 +528,10 @@ impl WahaDeskApp {
                             font_medium(12.5),
                             ACCENT_GREEN,
                         );
-                        if aresp.clicked() {
+                        if aresp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.nav_tab = NavTab::Archived;
                         }
                         let (d, _) = ui.allocate_exact_size(
@@ -542,7 +605,18 @@ impl WahaDeskApp {
                 let mut avatar_fetch_queue: Vec<(String, String)> = Vec::new();
                 let active_acc_for_av = self.selected_account_id.clone();
 
-                // F4-05: Virtualized chat rows (68px rows, r=12, pad 8/12, gap 12)
+                // F4-05/06/07: Baris chat virtualized 68px, seleksi & hover
+                // full-bleed persegi (bukan kartu inset radius), fade
+                // DUR_HOVER, chevron fade+geser 4px, klik-kanan membuka
+                // menu opsi chat yang sama dengan chevron, ellipsis nama/
+                // preview berbasis lebar piksel galley asli.
+                // Scrollbar tipis melayang: tidak menggeser lebar baris.
+                ui.style_mut().spacing.scroll.floating = true;
+                ui.style_mut().spacing.scroll.floating_allocated_width = 0.0;
+                ui.style_mut().spacing.scroll.floating_width = 6.0;
+                ui.style_mut().spacing.scroll.bar_width = 6.0;
+                let prev_item_spacing = ui.spacing().item_spacing;
+                ui.spacing_mut().item_spacing.y = 0.0;
                 egui::ScrollArea::vertical()
                     .id_salt("virtual_chat_list")
                     .max_height(list_h)
@@ -567,203 +641,317 @@ impl WahaDeskApp {
                             let photo = self.avatar_textures.get(&chat.chat_id);
                             let draft_text = self.drafts.get(&chat.chat_id);
 
-                            let row_outer = egui::Frame::new()
-                                .inner_margin(egui::Margin::symmetric(8, 1))
-                                .show(ui, |ui| {
-                                    let (row_rect, row_resp) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 66.0),
-                                        egui::Sense::click(),
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 68.0),
+                                egui::Sense::click(),
+                            );
+                            let hover_t = anim_bool(
+                                ui.ctx(),
+                                egui::Id::new(("wahadesk_chat_row_hover", chat.chat_id.as_str())),
+                                row_resp.hovered(),
+                                DUR_HOVER,
+                            );
+                            let selected_t = anim_bool(
+                                ui.ctx(),
+                                egui::Id::new((
+                                    "wahadesk_chat_row_selected",
+                                    chat.chat_id.as_str(),
+                                )),
+                                is_selected,
+                                DUR_TAB,
+                            );
+                            if hover_t > 0.01 && selected_t < 0.99 {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    0.0,
+                                    fade(BG_HOVER_SUBTLE, hover_t * (1.0 - selected_t)),
+                                );
+                            }
+                            if selected_t > 0.01 {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    0.0,
+                                    fade(BG_SELECTED_OVERLAY, selected_t),
+                                );
+                            }
+
+                            // Avatar 46 (bertumpuk untuk chat komunitas).
+                            let avatar_center =
+                                egui::pos2(row_rect.left() + 16.0 + 23.0, row_rect.center().y);
+                            if let Some(ref cjid) = chat.community_jid {
+                                let parent_name = self
+                                    .communities
+                                    .iter()
+                                    .find(|cm| &cm.jid == cjid)
+                                    .map(|cm| cm.name.as_str())
+                                    .unwrap_or("Komunitas");
+                                paint_stacked_community_avatar(
+                                    ui,
+                                    egui::Rect::from_center_size(
+                                        avatar_center,
+                                        egui::vec2(46.0, 46.0),
+                                    ),
+                                    parent_name,
+                                    self.avatar_textures.get(cjid),
+                                    &chat.name,
+                                    photo,
+                                );
+                            } else {
+                                paint_circle_avatar(
+                                    ui,
+                                    avatar_center,
+                                    46.0,
+                                    &chat.name,
+                                    photo,
+                                    None,
+                                );
+                            }
+
+                            let text_x = row_rect.left() + 16.0 + 46.0 + 12.0;
+                            let right = row_rect.right() - 16.0;
+                            let name_y = row_rect.center().y - 11.0;
+                            let preview_y = row_rect.center().y + 12.0;
+
+                            // Baris atas: nama 15.5 (ellipsis piksel, ruang
+                            // waktu diperhitungkan) + waktu 11.5 kanan.
+                            let ts_str = format_short_time_with_today(
+                                chat.last_message_ts.unwrap_or(0),
+                                today,
+                            );
+                            let ts_w = text_w(ui, &ts_str, font_regular(11.5));
+                            let name_max = (right - text_x - ts_w - 8.0).max(40.0);
+                            let name_disp =
+                                ellipsize_px(ui, &chat.name, font_medium(15.5), name_max);
+                            ui.painter().text(
+                                egui::pos2(text_x, name_y),
+                                egui::Align2::LEFT_CENTER,
+                                name_disp,
+                                font_medium(15.5),
+                                TEXT_PRIMARY,
+                            );
+                            ui.painter().text(
+                                egui::pos2(right, name_y),
+                                egui::Align2::RIGHT_CENTER,
+                                ts_str,
+                                font_regular(11.5),
+                                if chat.unread_count > 0 {
+                                    ACCENT_GREEN
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            );
+
+                            // Klaster kanan baris bawah: chevron (hover),
+                            // badge unread, pin, mute, lock. Lebar chevron
+                            // dianimasikan agar badge/ikon bergeser halus,
+                            // bukan melompat, saat chevron muncul.
+                            let chev_w = 24.0 * hover_t;
+                            let badge_w = if chat.unread_count > 0 { 20.0 } else { 0.0 };
+                            let pin_w = if chat.is_pinned { 11.0 } else { 0.0 };
+                            let mute_w = if is_muted { 12.0 } else { 0.0 };
+                            let lock_w = if chat.is_locked { 11.0 } else { 0.0 };
+                            let cluster_w = [chev_w, badge_w, pin_w, mute_w, lock_w]
+                                .iter()
+                                .filter(|w| **w > 0.5)
+                                .fold(0.0_f32, |acc, w| if acc > 0.0 { acc + 5.0 + w } else { *w });
+
+                            // Baris bawah: preview 13 (ellipsis piksel),
+                            // draf, dan centang bila preview berprefiks
+                            // "✓"/"✓✓" (model Chat belum punya field status
+                            // pesan terakhir; lihat laporan Fase 4).
+                            let preview_max = (right - text_x - cluster_w - 8.0).max(40.0);
+                            if let Some(draft) = draft_text {
+                                let draft_lbl_w = text_w(ui, "Draf: ", font_medium(13.0));
+                                ui.painter().text(
+                                    egui::pos2(text_x, preview_y),
+                                    egui::Align2::LEFT_CENTER,
+                                    "Draf:",
+                                    font_medium(13.0),
+                                    ACCENT_GREEN,
+                                );
+                                let draft_disp = ellipsize_px(
+                                    ui,
+                                    draft,
+                                    font_regular(13.0),
+                                    (preview_max - draft_lbl_w).max(24.0),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(text_x + draft_lbl_w, preview_y),
+                                    egui::Align2::LEFT_CENTER,
+                                    draft_disp,
+                                    font_regular(13.0),
+                                    ICON_MUTED,
+                                );
+                            } else {
+                                let prev_raw = chat.last_message_preview.as_deref().unwrap_or("");
+                                let (tick, prev) = if let Some(rest) = prev_raw.strip_prefix("✓✓ ")
+                                {
+                                    (Some(Icon::CheckDouble), rest)
+                                } else if let Some(rest) = prev_raw.strip_prefix("✓ ") {
+                                    (Some(Icon::CheckSingle), rest)
+                                } else {
+                                    (None, prev_raw)
+                                };
+                                let mut px = text_x;
+                                let mut avail = preview_max;
+                                if let Some(tick_icon) = tick {
+                                    paint_icon(
+                                        ui,
+                                        tick_icon,
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(px + 8.0, preview_y),
+                                            egui::vec2(16.0, 16.0),
+                                        ),
+                                        ICON_MUTED,
                                     );
-                                    let hovered = row_resp.hovered();
-                                    let fill = if is_selected {
-                                        BG_SELECTED_OVERLAY
-                                    } else if hovered {
-                                        BG_HOVER_SUBTLE
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    };
-                                    if fill != egui::Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(row_rect, 12.0, fill);
-                                    }
+                                    px += 20.0;
+                                    avail = (avail - 20.0).max(24.0);
+                                }
+                                let prev_disp = ellipsize_px(ui, prev, font_regular(13.0), avail);
+                                ui.painter().text(
+                                    egui::pos2(px, preview_y),
+                                    egui::Align2::LEFT_CENTER,
+                                    prev_disp,
+                                    font_regular(13.0),
+                                    ICON_MUTED,
+                                );
+                            }
 
-                                    let inner = row_rect.shrink2(egui::vec2(12.0, 8.0));
-                                    ui.allocate_new_ui(
-                                        egui::UiBuilder::new().max_rect(inner),
-                                        |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 12.0;
-
-                                                // Avatar: 46x46 circle or stacked community avatar (F5-06)
-                                                if let Some(ref cjid) = chat.community_jid {
-                                                    let parent_name = self
-                                                        .communities
-                                                        .iter()
-                                                        .find(|cm| &cm.jid == cjid)
-                                                        .map(|cm| cm.name.as_str())
-                                                        .unwrap_or("Komunitas");
-                                                    let (av_rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(46.0, 46.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    paint_stacked_community_avatar(
-                                                        ui,
-                                                        av_rect,
-                                                        parent_name,
-                                                        self.avatar_textures.get(cjid),
-                                                        &chat.name,
-                                                        photo,
-                                                    );
-                                                } else {
-                                                    draw_circle_avatar(
-                                                        ui, 46.0, &chat.name, photo, None,
-                                                    );
-                                                }
-
-                                                ui.vertical(|ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    // Top line: name 15px + time 11.5px (#21C063 if unread)
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(rich_medium(
-                                                            truncate_preview(&chat.name, 22),
-                                                            15.0,
-                                                            TEXT_PRIMARY,
-                                                        ));
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                let ts_str =
-                                                                    format_short_time_with_today(
-                                                                        chat.last_message_ts
-                                                                            .unwrap_or(0),
-                                                                        today,
-                                                                    );
-                                                                let ts_color =
-                                                                    if chat.unread_count > 0 {
-                                                                        ACCENT_GREEN
-                                                                    } else {
-                                                                        TEXT_SECONDARY
-                                                                    };
-                                                                ui.label(rich_regular(
-                                                                    ts_str, 11.5, ts_color,
-                                                                ));
-                                                            },
-                                                        );
-                                                    });
-
-                                                    // Bottom line: preview 13px @0.60 + status icons + unread badge + hover chevron
-                                                    ui.horizontal(|ui| {
-                                                        if let Some(draft) = draft_text {
-                                                            ui.label(rich_medium(
-                                                                "Draf:",
-                                                                13.0,
-                                                                ACCENT_GREEN,
-                                                            ));
-                                                            ui.label(rich_regular(
-                                                                truncate_preview(draft, 21),
-                                                                13.0,
-                                                                ICON_MUTED,
-                                                            ));
-                                                        } else {
-                                                            let prev = chat
-                                                                .last_message_preview
-                                                                .as_deref()
-                                                                .unwrap_or("");
-                                                            ui.label(rich_regular(
-                                                                truncate_preview(prev, 27),
-                                                                13.0,
-                                                                ICON_MUTED,
-                                                            ));
-                                                        }
-
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    5.0;
-                                                                if hovered {
-                                                                    let chev = icon_button(
-                                                                        ui,
-                                                                        Icon::ChevronDown,
-                                                                        13.0,
-                                                                        egui::vec2(20.0, 20.0),
-                                                                        ICON_MUTED,
-                                                                        BG_HOVER_SUBTLE,
-                                                                        "Menu cepat obrolan",
-                                                                    );
-                                                                    if chev.clicked() {
-                                                                        quick_menu_target = Some((
-                                                                            chat.chat_id.clone(),
-                                                                            chev.rect
-                                                                                .right_bottom(),
-                                                                        ));
-                                                                    }
-                                                                }
-                                                                if chat.unread_count > 0 {
-                                                                    let (br, _) = ui
-                                                                        .allocate_exact_size(
-                                                                            egui::vec2(20.0, 20.0),
-                                                                            egui::Sense::hover(),
-                                                                        );
-                                                                    ui.painter().circle_filled(
-                                                                        br.center(),
-                                                                        10.0,
-                                                                        ACCENT_GREEN,
-                                                                    );
-                                                                    ui.painter().text(
-                                                                        br.center(),
-                                                                        egui::Align2::CENTER_CENTER,
-                                                                        chat.unread_count
-                                                                            .min(99)
-                                                                            .to_string(),
-                                                                        font_bold(10.5),
-                                                                        egui::Color32::from_rgb(
-                                                                            0x0A, 0x0A, 0x0A,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                                if chat.is_pinned {
-                                                                    inline_icon(
-                                                                        ui,
-                                                                        Icon::Pin,
-                                                                        11.0,
-                                                                        ICON_MUTED,
-                                                                    );
-                                                                }
-                                                                if is_muted {
-                                                                    inline_icon(
-                                                                        ui,
-                                                                        Icon::Mute,
-                                                                        12.0,
-                                                                        ICON_MUTED,
-                                                                    );
-                                                                }
-                                                                if chat.is_locked {
-                                                                    inline_icon(
-                                                                        ui,
-                                                                        Icon::Lock,
-                                                                        11.0,
-                                                                        ACCENT_GREEN,
-                                                                    );
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                });
-                                            });
+                            // Gambar klaster kanan dari kanan ke kiri.
+                            let mut cx = right;
+                            if hover_t > 0.01 {
+                                // Chevron fade + geser 4px dari kanan.
+                                let chev_center =
+                                    egui::pos2(cx - 10.0 + (1.0 - hover_t) * 4.0, preview_y);
+                                let chev_rect = egui::Rect::from_center_size(
+                                    chev_center,
+                                    egui::vec2(20.0, 20.0),
+                                );
+                                let chev_resp = ui.interact(
+                                    chev_rect,
+                                    egui::Id::new((
+                                        "wahadesk_chat_row_chevron",
+                                        chat.chat_id.as_str(),
+                                    )),
+                                    egui::Sense::click(),
+                                );
+                                if chev_resp.hovered() {
+                                    ui.painter().circle_filled(
+                                        chev_center,
+                                        10.0,
+                                        fade(BG_HOVER_SUBTLE, hover_t),
+                                    );
+                                }
+                                paint_icon(
+                                    ui,
+                                    Icon::ChevronDown,
+                                    egui::Rect::from_center_size(
+                                        chev_center,
+                                        egui::vec2(13.0, 13.0),
+                                    ),
+                                    fade(ICON_MUTED, hover_t),
+                                );
+                                if chev_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Menu cepat obrolan")
+                                    .clicked()
+                                {
+                                    quick_menu_target =
+                                        Some((chat.chat_id.clone(), chev_rect.right_bottom()));
+                                }
+                                cx -= chev_w + 5.0;
+                            }
+                            if chat.unread_count > 0 {
+                                let badge_center = egui::pos2(cx - 10.0, preview_y);
+                                ui.painter().circle_filled(badge_center, 10.0, ACCENT_GREEN);
+                                ui.painter().text(
+                                    badge_center,
+                                    egui::Align2::CENTER_CENTER,
+                                    chat.unread_count.min(99).to_string(),
+                                    font_bold(10.5),
+                                    egui::Color32::from_rgb(0x0A, 0x0A, 0x0A),
+                                );
+                                let _ = ui
+                                    .interact(
+                                        egui::Rect::from_center_size(
+                                            badge_center,
+                                            egui::vec2(20.0, 20.0),
+                                        ),
+                                        egui::Id::new((
+                                            "wahadesk_chat_row_badge",
+                                            chat.chat_id.as_str(),
+                                        )),
+                                        egui::Sense::hover(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} pesan belum dibaca",
+                                        chat.unread_count
+                                    ));
+                                cx -= badge_w + 5.0;
+                            }
+                            for (flag, icon, w, tip) in [
+                                (chat.is_pinned, Icon::Pin, pin_w, "Disematkan"),
+                                (is_muted, Icon::Mute, mute_w, "Disenyapkan"),
+                                (chat.is_locked, Icon::Lock, lock_w, "Terkunci"),
+                            ] {
+                                if flag {
+                                    let icon_center = egui::pos2(cx - w / 2.0, preview_y);
+                                    paint_icon(
+                                        ui,
+                                        icon,
+                                        egui::Rect::from_center_size(icon_center, egui::vec2(w, w)),
+                                        if icon == Icon::Lock {
+                                            ACCENT_GREEN
+                                        } else {
+                                            ICON_MUTED
                                         },
                                     );
-                                    row_resp
-                                });
+                                    let _ = ui
+                                        .interact(
+                                            egui::Rect::from_center_size(
+                                                icon_center,
+                                                egui::vec2(w.max(14.0), 18.0),
+                                            ),
+                                            egui::Id::new((
+                                                "wahadesk_chat_row_status_icon",
+                                                chat.chat_id.as_str(),
+                                                tip,
+                                            )),
+                                            egui::Sense::hover(),
+                                        )
+                                        .on_hover_text(tip);
+                                    cx -= w + 5.0;
+                                }
+                            }
+                            let _ = cx;
 
-                            if row_outer.inner.clicked() && quick_menu_target.is_none() {
+                            // Divider bawah sejajar kolom teks (gaya WhatsApp).
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(text_x, row_rect.bottom() - 0.5),
+                                    egui::pos2(row_rect.right(), row_rect.bottom() - 0.5),
+                                ],
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    fade(BORDER_DIVIDER_SOFT, 1.0 - selected_t * 0.5),
+                                ),
+                            );
+
+                            if row_resp.secondary_clicked() {
+                                let pos = ui
+                                    .input(|i| i.pointer.interact_pos())
+                                    .unwrap_or_else(|| row_rect.right_bottom());
+                                quick_menu_target = Some((chat.chat_id.clone(), pos));
+                            } else if row_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                                && quick_menu_target.is_none()
+                            {
                                 clicked_chat_id = Some(chat.chat_id.clone());
                             }
                         }
                     });
+                ui.spacing_mut().item_spacing = prev_item_spacing;
 
                 // F4-18: Bottom Status Banner pinned at foot of Column 2 (ONLY when unhealthy)
                 if banner_visible {
@@ -824,23 +1012,40 @@ impl WahaDeskApp {
                 }
             });
 
-        // F4-01: Sidebar More (⋮) Popover Menu
+        // F4-01: Sidebar More (⋮) Popover Menu — entrance fade+scale
+        // 0.96→1 selama DUR_POPOVER dari titik jangkar (tepi kanan tetap).
+        let menu_alpha = if self.sidebar_menu_open {
+            anim_bool(
+                ctx,
+                egui::Id::new("wahadesk_sidebar_menu_entrance"),
+                true,
+                DUR_POPOVER,
+            )
+        } else {
+            anim_value(
+                ctx,
+                egui::Id::new("wahadesk_sidebar_menu_entrance"),
+                0.0,
+                0.0,
+            )
+        };
         if self.sidebar_menu_open {
+            let menu_scale = 0.96 + 0.04 * menu_alpha;
             let mut close_menu = false;
             egui::Area::new(egui::Id::new("sidebar_more_menu"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(
-                    (self.sidebar_menu_anchor.x - 200.0).max(70.0),
-                    self.sidebar_menu_anchor.y + 4.0,
+                    (self.sidebar_menu_anchor.x - 222.0 * menu_scale).max(70.0),
+                    self.sidebar_menu_anchor.y + 4.0 - (1.0 - menu_alpha) * 4.0,
                 ))
                 .show(ctx, |ui| {
                     let resp = egui::Frame::new()
-                        .fill(BG_POPOVER)
+                        .fill(fade(BG_POPOVER, menu_alpha))
                         .corner_radius(egui::CornerRadius::same(12))
-                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .stroke(egui::Stroke::new(1.0_f32, fade(BORDER_SUBTLE, menu_alpha)))
                         .inner_margin(egui::Margin::symmetric(6, 6))
                         .show(ui, |ui| {
-                            ui.set_width(210.0);
+                            ui.set_width(210.0 * menu_scale);
                             let items: &[(Icon, &str, u8)] = &[
                                 (Icon::NewChat, "Chat baru", 1),
                                 (Icon::Communities, "Multi-akun", 2),
@@ -851,11 +1056,21 @@ impl WahaDeskApp {
                             ];
                             for &(ic, lbl, code) in items {
                                 let (r, bresp) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 36.0),
+                                    egui::vec2(ui.available_width(), 36.0 * menu_scale),
                                     egui::Sense::click(),
                                 );
-                                if bresp.hovered() {
-                                    ui.painter().rect_filled(r, 8.0, BG_HOVER_SUBTLE);
+                                let row_hover_t = anim_bool(
+                                    ui.ctx(),
+                                    bresp.id.with("wahadesk_sidebar_menu_row_hover"),
+                                    bresp.hovered(),
+                                    DUR_HOVER,
+                                );
+                                if row_hover_t > 0.01 {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        8.0,
+                                        fade(BG_HOVER_SUBTLE, row_hover_t * menu_alpha),
+                                    );
                                 }
                                 let ic_color = if code == 6 {
                                     crate::theme::ACCENT_DANGER
@@ -869,18 +1084,21 @@ impl WahaDeskApp {
                                         egui::pos2(r.left() + 20.0, r.center().y),
                                         egui::vec2(16.0, 16.0),
                                     ),
-                                    ic_color,
+                                    fade(ic_color, menu_alpha),
                                 );
                                 ui.painter().text(
                                     egui::pos2(r.left() + 42.0, r.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     lbl,
                                     font_regular(13.5),
-                                    if code == 6 {
-                                        crate::theme::ACCENT_DANGER
-                                    } else {
-                                        TEXT_PRIMARY
-                                    },
+                                    fade(
+                                        if code == 6 {
+                                            crate::theme::ACCENT_DANGER
+                                        } else {
+                                            TEXT_PRIMARY
+                                        },
+                                        menu_alpha,
+                                    ),
                                 );
                                 if bresp.clicked() {
                                     match code {
@@ -936,5 +1154,168 @@ impl WahaDeskApp {
             }
         }
         let _ = BG_HEADER;
+    }
+}
+
+/// Lebar teks (px) menurut galley font asli egui.
+fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.ctx()
+        .fonts(|f| f.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE))
+        .size()
+        .x
+}
+
+/// Ellipsis berbasis lebar piksel: teks dipotong dengan "…" hanya bila
+/// lebar galley aslinya melebihi `max_w`. Menggantikan pemotongan
+/// 22/27 karakter lama yang tidak memperhitungkan lebar font/ruang ikon.
+fn ellipsize_px(ui: &egui::Ui, text: &str, font: egui::FontId, max_w: f32) -> String {
+    let single_line = text.replace('\n', " ");
+    ellipsize_with(&single_line, max_w, |t| text_w(ui, t, font.clone()))
+}
+
+/// Inti ellipsis yang dapat diuji tanpa font: `measure` mengembalikan
+/// lebar teks dalam satuan yang sama dengan `max_w`. Binary search atas
+/// batas karakter (aman UTF-8) agar pengukuran galley per baris sedikit.
+fn ellipsize_with(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let ellipsis_w = measure("…");
+    if ellipsis_w > max_w {
+        return String::new();
+    }
+    // Indeks byte setiap batas karakter.
+    let bounds: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    // Cari jumlah karakter terbanyak yang muat bersama ellipsis.
+    let (mut lo, mut hi) = (0usize, bounds.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate = &text[..bounds[mid]];
+        if measure(candidate) + ellipsis_w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out = text[..bounds[lo]].trim_end().to_string();
+    out.push('…');
+    out
+}
+
+/// Chip filter 32px r16: aktif `#103529`/`#D9FDD3` dengan transisi warna
+/// DUR_TAB, hover memudar DUR_HOVER, border memudar saat menjadi aktif.
+/// Mengembalikan `(diklik, rect)` agar pemanggil bisa menjangkar dropdown.
+fn filter_chip_rect(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    salt: &str,
+) -> (bool, egui::Rect) {
+    let label_w = text_w(ui, label, font_medium(12.5));
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(label_w + 24.0, 32.0), egui::Sense::click());
+    let active_t = anim_bool(
+        ui.ctx(),
+        egui::Id::new(("wahadesk_filter_chip_active", salt)),
+        active,
+        DUR_TAB,
+    );
+    let hover_t = anim_bool(
+        ui.ctx(),
+        egui::Id::new(("wahadesk_filter_chip_hover", salt)),
+        resp.hovered(),
+        DUR_HOVER,
+    );
+    if hover_t > 0.01 && active_t < 0.99 {
+        ui.painter().rect_filled(
+            rect,
+            16.0,
+            fade(BG_HOVER_SUBTLE, hover_t * (1.0 - active_t)),
+        );
+    }
+    if active_t > 0.01 {
+        ui.painter()
+            .rect_filled(rect, 16.0, fade(ACTIVE_PILL_BG, active_t));
+    }
+    if active_t < 0.99 {
+        ui.painter().rect_stroke(
+            rect,
+            16.0,
+            egui::Stroke::new(1.0_f32, fade(BORDER_SUBTLE, 1.0 - active_t)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font_medium(12.5),
+        lerp_color(ICON_MUTED, ACTIVE_PILL_TEXT, active_t),
+    );
+    let clicked = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked();
+    (clicked, rect)
+}
+
+fn filter_chip(ui: &mut egui::Ui, label: &str, active: bool, salt: &str) -> bool {
+    filter_chip_rect(ui, label, active, salt).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ellipsize_with;
+
+    /// Pengukur palsu: setiap karakter selebar 10 satuan.
+    fn measure10(t: &str) -> f32 {
+        t.chars().count() as f32 * 10.0
+    }
+
+    #[test]
+    fn ellipsize_keeps_text_that_fits() {
+        assert_eq!(ellipsize_with("Halo", 40.0, measure10), "Halo");
+        assert_eq!(ellipsize_with("", 40.0, measure10), "");
+    }
+
+    #[test]
+    fn ellipsize_truncates_to_pixel_budget() {
+        // Anggaran 50: 4 karakter + ellipsis (10) = 50.
+        assert_eq!(ellipsize_with("Halo dunia", 50.0, measure10), "Halo…");
+        // Spasi di ujung potongan dibuang sebelum ellipsis.
+        assert_eq!(ellipsize_with("Halo dunia", 60.0, measure10), "Halo…");
+    }
+
+    #[test]
+    fn ellipsize_respects_wide_and_narrow_glyphs() {
+        // 'W' lebar 20, 'i' lebar 4: anggaran yang sama memuat lebih
+        // banyak 'i' daripada 'W' — inilah yang tidak bisa dilakukan
+        // pemotongan berbasis jumlah karakter.
+        let measure = |t: &str| {
+            t.chars()
+                .map(|c| match c {
+                    'W' => 20.0,
+                    'i' => 4.0,
+                    '…' => 10.0,
+                    _ => 10.0,
+                })
+                .sum()
+        };
+        assert_eq!(ellipsize_with("WWWWWW", 50.0, measure), "WW…");
+        assert_eq!(ellipsize_with("iiiiiiiiii", 50.0, measure), "iiiiiiiiii");
+    }
+
+    #[test]
+    fn ellipsize_handles_utf8_and_tiny_budget() {
+        assert_eq!(ellipsize_with("héllo wörld", 50.0, measure10), "héll…");
+        assert_eq!(ellipsize_with("Halo", 5.0, measure10), "");
+        assert_eq!(ellipsize_with("Halo", 0.0, measure10), "");
+        assert_eq!(ellipsize_with("Halo", -10.0, measure10), "");
     }
 }

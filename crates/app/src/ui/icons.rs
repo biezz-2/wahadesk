@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use crate::ui::anim::{anim_bool, fade, DUR_HOVER};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -567,6 +568,10 @@ pub fn inline_icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> 
 }
 
 /// Interactive circular/pill icon button with hover background and tooltip.
+///
+/// Fase 5: latar hover memudar masuk/keluar selama `DUR_HOVER` (120 ms,
+/// ease-out cubic) alih-alih muncul seketika, mengikuti rasa WhatsApp Web.
+/// Tooltip wajib diisi pemanggil untuk ikon tanpa label teks.
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -577,9 +582,21 @@ pub fn icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, (btn_size.x.min(btn_size.y)) * 0.5, hover_fill);
+    // `resp.id` stabil selama urutan widget per frame tidak berubah; bila
+    // tombol kondisional muncul/hilang, fade sesaat bisa bergeser ke tombol
+    // tetangga — hanya glitch visual 120 ms, bukan kesalahan fungsi.
+    let hover_t = anim_bool(
+        ui.ctx(),
+        resp.id.with("wahadesk_icon_btn_hover"),
+        resp.hovered(),
+        DUR_HOVER,
+    );
+    if hover_t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            (btn_size.x.min(btn_size.y)) * 0.5,
+            fade(hover_fill, hover_t),
+        );
     }
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
     paint_icon(ui, icon, icon_rect, color);

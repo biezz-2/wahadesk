@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui::anim::{anim_bool, fade, lerp_color, DUR_HOVER, DUR_TAB};
 use crate::ui::avatar::paint_circle_avatar;
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::NavTab;
@@ -29,8 +30,18 @@ pub struct NavRailParams<'a> {
 }
 
 /// Col 1 — Left Navigation Rail (`64 x 900`, bg `#1D1F1F`, right border `1px #FFFFFF@0.10`) — F3-07, F3-08, D1, D6
+///
+/// Keputusan D5 (Fase 4): urutan inti WhatsApp di atas — Chat, Status,
+/// Saluran, Komunitas — lalu divider 28px dan item ekstra WahaDesk
+/// (Panggilan, Asisten). Bawah: Media, Setelan, avatar profil.
+/// Arsip TIDAK lagi di rail: aksesnya lewat baris "Diarsipkan" di daftar
+/// chat. `NavTab::Archived` dan `NavRailParams::archived_count` sengaja
+/// dipertahankan (enum/field milik koordinator & pemanggil di app_state)
+/// agar tidak ada perubahan signature; field itu kini tidak dirender.
 pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRailAction {
     let mut action = NavRailAction::None;
+    // Lihat catatan D5 di atas: hitungan arsip tidak lagi ditampilkan di rail.
+    let _ = params.archived_count;
 
     egui::SidePanel::left("figcraft_nav_rail")
         .resizable(false)
@@ -112,6 +123,17 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
                     action = NavRailAction::SelectTab(NavTab::Communities);
                 }
 
+                // D5: divider 28px memisahkan inti WhatsApp dari ekstra
+                // WahaDesk. Hanya digambar bila ada item ekstra di bawahnya,
+                // agar tidak ada garis menggantung saat keduanya disembunyikan.
+                if params.show_calls_tab || params.show_assistant_icon {
+                    ui.add_space(8.0);
+                    let (div_r, _) =
+                        ui.allocate_exact_size(egui::vec2(28.0, 1.0), egui::Sense::hover());
+                    ui.painter().rect_filled(div_r, 0.0, BORDER_SUBTLE);
+                    ui.add_space(2.0);
+                }
+
                 // D6: Calls tab ONLY visible when calls feature & capability are active
                 if params.show_calls_tab {
                     ui.add_space(6.0);
@@ -154,37 +176,23 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
                     }
                 }
 
-                ui.add_space(8.0);
-                // 28x1 subtle divider
-                let (div_r, _) =
-                    ui.allocate_exact_size(egui::vec2(28.0, 1.0), egui::Sense::hover());
-                ui.painter().rect_filled(div_r, 0.0, BORDER_SUBTLE);
-                ui.add_space(8.0);
-
-                if rail_icon_btn(
-                    ui,
-                    Icon::Archive,
-                    "Diarsipkan",
-                    params.active_tab == NavTab::Archived,
-                    if params.archived_count > 0 {
-                        Some(params.archived_count.to_string())
-                    } else {
-                        None
-                    },
-                    false,
-                    None,
-                ) {
-                    action = NavRailAction::SelectTab(NavTab::Archived);
-                }
+                // D5: tidak ada item Arsip di rail — baris "Diarsipkan" di
+                // daftar chat adalah satu-satunya pintu masuk arsip.
             });
 
             // Bottom Group: Media Hub, Setelan, Avatar 26x26 + permanent engine status dot (D1, F3-07)
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 let (av_rect, av_resp) =
                     ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                if av_resp.hovered() || params.profile_popover_open {
+                let av_t = anim_bool(
+                    ui.ctx(),
+                    av_resp.id.with("wahadesk_rail_profile_hover"),
+                    av_resp.hovered() || params.profile_popover_open,
+                    DUR_HOVER,
+                );
+                if av_t > 0.01 {
                     ui.painter()
-                        .circle_filled(av_rect.center(), 20.0, NAV_ACTIVE_BG);
+                        .circle_filled(av_rect.center(), 20.0, fade(NAV_ACTIVE_BG, av_t));
                 }
                 paint_circle_avatar(
                     ui,
@@ -260,15 +268,33 @@ fn rail_icon_btn(
     custom_tint: Option<egui::Color32>,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-    if active {
+    // Fase 4/5: latar aktif (putih 10%) crossfade antar item selama
+    // DUR_TAB, hover memudar selama DUR_HOVER, warna ikon ikut bertransisi.
+    let active_t = anim_bool(
+        ui.ctx(),
+        resp.id.with("wahadesk_rail_active"),
+        active,
+        DUR_TAB,
+    );
+    let hover_t = anim_bool(
+        ui.ctx(),
+        resp.id.with("wahadesk_rail_hover"),
+        resp.hovered(),
+        DUR_HOVER,
+    );
+    if hover_t > 0.01 && active_t < 0.99 {
+        ui.painter().circle_filled(
+            rect.center(),
+            20.0,
+            fade(BG_HOVER_SUBTLE, hover_t * (1.0 - active_t)),
+        );
+    }
+    if active_t > 0.01 {
         ui.painter()
-            .circle_filled(rect.center(), 20.0, NAV_ACTIVE_BG);
-    } else if resp.hovered() {
-        ui.painter()
-            .circle_filled(rect.center(), 20.0, BG_HOVER_SUBTLE);
+            .circle_filled(rect.center(), 20.0, fade(NAV_ACTIVE_BG, active_t));
     }
 
-    let color = custom_tint.unwrap_or(if active { TEXT_BRIGHT } else { ICON_MUTED });
+    let color = custom_tint.unwrap_or_else(|| lerp_color(ICON_MUTED, TEXT_BRIGHT, active_t));
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
     paint_icon(ui, icon, icon_rect, color);
 
