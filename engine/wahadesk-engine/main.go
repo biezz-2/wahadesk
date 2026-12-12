@@ -292,6 +292,27 @@ func initCacheSchema(db *sql.DB) error {
 			is_favorite INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);
+		CREATE TABLE IF NOT EXISTS lid_mappings (
+			session_name TEXT NOT NULL,
+			lid_jid TEXT NOT NULL,
+			pn_jid TEXT NOT NULL,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (session_name, lid_jid)
+		);
+		CREATE INDEX IF NOT EXISTS idx_lid_mappings_pn ON lid_mappings(session_name, pn_jid);
+		CREATE TABLE IF NOT EXISTS contact_names (
+			session_name TEXT NOT NULL,
+			jid TEXT NOT NULL,
+			full_name TEXT NOT NULL DEFAULT '',
+			first_name TEXT NOT NULL DEFAULT '',
+			business_name TEXT NOT NULL DEFAULT '',
+			push_name TEXT NOT NULL DEFAULT '',
+			redacted_phone TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (session_name, jid)
+		);
+		CREATE INDEX IF NOT EXISTS idx_messages_sess_from ON messages(session_name, from_jid);
+		CREATE INDEX IF NOT EXISTS idx_messages_sess_to ON messages(session_name, to_jid);
 	`)
 	if err != nil {
 		return err
@@ -466,7 +487,7 @@ func (e *Engine) syncGroupsAndChannels(r *SessionRunner) {
 		for _, g := range groups {
 			gid := g.JID.ToNonAD().String()
 			gname := strings.TrimSpace(g.Name)
-			if gid != "" && gname != "" {
+			if gid != "" && !isPlaceholderName(gname, gid) {
 				_, _ = e.cacheDB.Exec(`
 					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
 					VALUES (?, ?, ?, 0, 0, '')
@@ -481,15 +502,15 @@ func (e *Engine) syncGroupsAndChannels(r *SessionRunner) {
 		for _, nl := range newsletters {
 			nid := nl.ID.ToNonAD().String()
 			nname := strings.TrimSpace(nl.ThreadMeta.Name.Text)
-			if nname == "" {
-				nname = nid
+			if isPlaceholderName(nname, nid) {
+				nname = neutralChannelLabel
 			}
 			if nid != "" {
 				_, _ = e.cacheDB.Exec(`
 					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
 					VALUES (?, ?, ?, 0, 0, '', 1)
 					ON CONFLICT(session_name, chat_id) DO UPDATE SET
-						name = excluded.name,
+						name = CASE WHEN excluded.name = 'Saluran WhatsApp' AND chats.name NOT LIKE '%@%' AND chats.name != '' THEN chats.name ELSE excluded.name END,
 						is_channel = 1
 				`, r.name, nid, nname)
 				updatedAny = true
@@ -505,31 +526,6 @@ func (e *Engine) syncGroupsAndChannels(r *SessionRunner) {
 			Payload: map[string]any{"status": "WORKING"},
 		})
 	}
-}
-
-func (e *Engine) resolveChatName(r *SessionRunner, chatID, fallback string) string {
-	if fallback != "" && fallback != chatID && !strings.HasSuffix(fallback, "@g.us") && !strings.HasSuffix(fallback, "@s.whatsapp.net") {
-		return fallback
-	}
-	if r != nil && r.client != nil && r.client.Store != nil && r.client.Store.Contacts != nil {
-		if jid, err := types.ParseJID(chatID); err == nil {
-			if info, err := r.client.Store.Contacts.GetContact(context.Background(), jid); err == nil && info.Found {
-				if info.FullName != "" {
-					return info.FullName
-				}
-				if info.PushName != "" {
-					return info.PushName
-				}
-				if info.BusinessName != "" {
-					return info.BusinessName
-				}
-			}
-		}
-	}
-	if idx := strings.IndexByte(chatID, '@'); idx > 0 {
-		return chatID[:idx]
-	}
-	return chatID
 }
 
 type extractedMedia struct {
@@ -553,10 +549,9 @@ func extractContextQuote(ci *waE2E.ContextInfo) (string, string, string) {
 		return "", "", ""
 	}
 	qid := ci.GetStanzaID()
-	qpart := ci.GetParticipant()
-	if idx := strings.IndexByte(qpart, '@'); idx > 0 {
-		qpart = "+" + qpart[:idx]
-	}
+	// Keep participant JID; save/read paths resolve it to a display name
+	// (never +<LID digits>).
+	qpart := normalizeJIDString(ci.GetParticipant())
 	var qbody string
 	if qm := ci.GetQuotedMessage(); qm != nil {
 		if t := qm.GetConversation(); t != "" {
@@ -576,23 +571,6 @@ func extractContextQuote(ci *waE2E.ContextInfo) (string, string, string) {
 		}
 	}
 	return qid, qpart, strings.TrimSpace(qbody)
-}
-
-func formatPhoneFromJID(jid string) string {
-	user := jid
-	if idx := strings.IndexByte(user, '@'); idx > 0 {
-		user = user[:idx]
-	}
-	if idx := strings.IndexByte(user, ':'); idx > 0 {
-		user = user[:idx]
-	}
-	if len(user) >= 10 && strings.HasPrefix(user, "62") {
-		return fmt.Sprintf("+62 %s-%s-%s", user[2:5], user[5:9], user[9:])
-	}
-	if user != "" {
-		return "+" + user
-	}
-	return ""
 }
 
 func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
@@ -718,6 +696,7 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 	case *events.Connected:
 		e.setSessionStatus(r, "WORKING")
 		go e.syncGroupsAndChannels(r)
+		go e.refreshIdentityAndHeal(r)
 	case *events.Disconnected:
 		e.setSessionStatus(r, "STARTING")
 	case *events.LoggedOut:
@@ -732,19 +711,28 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		if em.isViewOnce || em.body == "" {
 			return
 		}
-		chatID := evt.Info.Chat.ToNonAD().String()
-		fromJID := evt.Info.Sender.ToNonAD().String()
+		// Learn LID<->PN mappings from alternate addresses (issue 1).
+		e.recordAltPair(r, evt.Info.Sender, evt.Info.SenderAlt)
+		e.recordAltPair(r, evt.Info.Chat, evt.Info.RecipientAlt)
+		if !evt.Info.IsGroup && !evt.Info.IsFromMe {
+			e.recordAltPair(r, evt.Info.Chat, evt.Info.SenderAlt)
+		}
+		chatID := e.canonicalChatID(r, evt.Info.Chat.ToNonAD().String())
+		fromJID := e.canonicalChatID(r, evt.Info.Sender.ToNonAD().String())
 		toJID := chatID
 		if !evt.Info.IsFromMe && r.client.Store.ID != nil {
-			toJID = r.client.Store.ID.ToNonAD().String()
+			toJID = e.canonicalChatID(r, r.client.Store.ID.ToNonAD().String())
 		}
 		ts := evt.Info.Timestamp.Unix()
 		msgID := evt.Info.ID
 		fallbackName := evt.Info.PushName
 		if evt.Info.IsFromMe {
 			fallbackName = ""
+		} else if evt.Info.PushName != "" {
+			e.upsertContactNames(r.name, fromJID, contactNames{Push: evt.Info.PushName})
 		}
 		name := e.resolveChatName(r, chatID, fallbackName)
+		_, senderName, senderPhone := e.resolveSenderDisplay(r, fromJID, fallbackName)
 		var isChan int64 = 0
 		if strings.HasSuffix(chatID, "@newsletter") {
 			isChan = 1
@@ -760,20 +748,24 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			Event:   "message",
 			Session: r.name,
 			Payload: map[string]any{
-				"id":        msgID,
-				"from":      chatID,
-				"to":        chatID,
-				"fromMe":    evt.Info.IsFromMe,
-				"body":      em.body,
-				"timestamp": ts,
-				"ack":       1,
-				"type":      em.msgType,
+				"id":          msgID,
+				"from":        chatID,
+				"to":          chatID,
+				"fromMe":      evt.Info.IsFromMe,
+				"body":        em.body,
+				"timestamp":   ts,
+				"ack":         1,
+				"type":        em.msgType,
+				"senderJid":   fromJID,
+				"senderName":  senderName,
+				"senderPhone": senderPhone,
 			},
 		})
 	case *events.HistorySync:
 		if evt.Data == nil {
 			return
 		}
+		e.ingestHistoryIdentity(r, evt.Data)
 		syncedCount := 0
 		var stickersToSync []struct {
 			msgID, mime, protoB64 string
@@ -805,10 +797,11 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		}
 
 		for _, conv := range evt.Data.GetConversations() {
-			chatID := conv.GetID()
-			if chatID == "" || strings.HasSuffix(chatID, "@broadcast") {
+			rawChatID := conv.GetID()
+			if rawChatID == "" || strings.HasSuffix(rawChatID, "@broadcast") {
 				continue
 			}
+			chatID := e.canonicalChatID(r, rawChatID)
 			rawName := conv.GetName()
 			if rawName == "" {
 				rawName = conv.GetDisplayName()
@@ -868,7 +861,10 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 					INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel)
 					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(session_name, chat_id) DO UPDATE SET
-						name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+						name = CASE
+							WHEN excluded.name GLOB '*[^0-9+() .-]*' AND excluded.name NOT IN ('Pengguna WhatsApp', 'Grup', 'Saluran WhatsApp') THEN excluded.name
+							WHEN (chats.name = '' OR chats.name = chats.chat_id OR chats.name LIKE '%@%' OR chats.name NOT GLOB '*[^0-9+() .-]*') AND excluded.name != '' THEN excluded.name
+							ELSE chats.name END,
 						unread_count = excluded.unread_count,
 						is_archived = excluded.is_archived,
 						is_pinned = excluded.is_pinned,
@@ -886,6 +882,8 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 			}()
 		}
 
+		e.healIdentityCache(r)
+
 		e.broadcast(wsEnvelope{
 			ID:      fmt.Sprintf("history-%s-%d", r.name, time.Now().UnixNano()),
 			Event:   "history.synced",
@@ -895,6 +893,21 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 				"messages": syncedCount,
 			},
 		})
+	case *events.Contact:
+		e.onContactEvent(r, evt)
+	case *events.PushName:
+		e.onPushNameEvent(r, evt)
+	case *events.BusinessName:
+		e.onBusinessNameEvent(r, evt)
+	case *events.AppStateSyncComplete:
+		// Saved contacts arrive via critical_unblock_low full sync, which
+		// writes straight into whatsmeow's store without per-contact
+		// events: pull the full list and heal names.
+		if string(evt.Name) == "critical_unblock_low" {
+			go e.refreshIdentityAndHeal(r)
+		}
+	case *events.OfflineSyncCompleted:
+		go e.refreshIdentityAndHeal(r)
 	}
 }
 
@@ -905,13 +918,37 @@ func (e *Engine) saveMessage(
 	ts int64,
 	explicitUnread, archived, pinned, isChan int64,
 ) {
+	sr, _ := e.getSession(sessionName)
+	if chatID != "status@broadcast" {
+		chatID = e.canonicalChatID(sr, chatID)
+	}
+	if fromJID != "" {
+		fromJID = e.canonicalChatID(sr, fromJID)
+	}
+	if toJID != "" && toJID != "status@broadcast" {
+		toJID = e.canonicalChatID(sr, toJID)
+	}
+	if chatID != "status@broadcast" {
+		resolved := e.resolveChatName(sr, chatID, chatName)
+		if isPlaceholderName(resolved, chatID) && e.cacheDB != nil {
+			var existing string
+			if err := e.cacheDB.QueryRow(
+				`SELECT name FROM chats WHERE session_name = ? AND chat_id = ?`,
+				sessionName, chatID).Scan(&existing); err == nil && !isPlaceholderName(existing, chatID) {
+				resolved = existing
+			}
+		}
+		chatName = resolved
+	}
 	senderName := ""
 	senderPhone := ""
-	if !fromMe && fromJID != "" && fromJID != chatID {
-		senderPhone = formatPhoneFromJID(fromJID)
-		if sr, ok := e.getSession(sessionName); ok {
-			senderName = e.resolveChatName(sr, fromJID, "")
+	if !fromMe && fromJID != "" {
+		if jid, ok := parseNormalizedJID(fromJID); ok && isUserServer(jid.Server) {
+			_, senderName, senderPhone = e.resolveSenderDisplay(sr, fromJID, "")
 		}
+	}
+	if em.quotedSender != "" {
+		em.quotedSender = e.resolveQuotedSender(sr, em.quotedSender)
 	}
 	fromMeInt := 0
 	unreadInc := int64(1)
@@ -931,8 +968,11 @@ func (e *Engine) saveMessage(
 			msg_type = excluded.msg_type,
 			media_proto_b64 = CASE WHEN excluded.media_proto_b64 != '' THEN excluded.media_proto_b64 ELSE messages.media_proto_b64 END,
 			media_thumb_b64 = CASE WHEN excluded.media_thumb_b64 != '' THEN excluded.media_thumb_b64 ELSE messages.media_thumb_b64 END,
-			sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-			sender_phone = CASE WHEN excluded.sender_phone != '' THEN excluded.sender_phone ELSE messages.sender_phone END,
+			sender_name = CASE
+				WHEN excluded.sender_name GLOB '*[^0-9+() .-]*' AND excluded.sender_name NOT IN ('Pengguna WhatsApp', 'Grup', 'Saluran WhatsApp') THEN excluded.sender_name
+				WHEN (messages.sender_name = '' OR messages.sender_name LIKE '%@%' OR messages.sender_name NOT GLOB '*[^0-9+() .-]*') AND excluded.sender_name != '' THEN excluded.sender_name
+				ELSE messages.sender_name END,
+			sender_phone = excluded.sender_phone,
 			quoted_id = CASE WHEN excluded.quoted_id != '' THEN excluded.quoted_id ELSE messages.quoted_id END,
 			quoted_sender = CASE WHEN excluded.quoted_sender != '' THEN excluded.quoted_sender ELSE messages.quoted_sender END,
 			quoted_body = CASE WHEN excluded.quoted_body != '' THEN excluded.quoted_body ELSE messages.quoted_body END,
@@ -957,7 +997,10 @@ func (e *Engine) saveMessage(
 			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_name, chat_id) DO UPDATE SET
-				name = CASE WHEN excluded.name != '' AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+				name = CASE
+					WHEN excluded.name GLOB '*[^0-9+() .-]*' AND excluded.name NOT IN ('Pengguna WhatsApp', 'Grup', 'Saluran WhatsApp') THEN excluded.name
+					WHEN (chats.name = '' OR chats.name = chats.chat_id OR chats.name LIKE '%@%' OR chats.name NOT GLOB '*[^0-9+() .-]*') AND excluded.name != '' THEN excluded.name
+					ELSE chats.name END,
 				unread_count = excluded.unread_count,
 				is_archived = excluded.is_archived,
 				is_pinned = excluded.is_pinned,
@@ -970,7 +1013,10 @@ func (e *Engine) saveMessage(
 			INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_name, chat_id) DO UPDATE SET
-				name = CASE WHEN chats.name = chats.chat_id AND excluded.name != excluded.chat_id THEN excluded.name ELSE chats.name END,
+				name = CASE
+					WHEN excluded.name GLOB '*[^0-9+() .-]*' AND excluded.name NOT IN ('Pengguna WhatsApp', 'Grup', 'Saluran WhatsApp') THEN excluded.name
+					WHEN (chats.name = '' OR chats.name = chats.chat_id OR chats.name LIKE '%@%' OR chats.name NOT GLOB '*[^0-9+() .-]*') AND excluded.name != '' THEN excluded.name
+					ELSE chats.name END,
 				unread_count = chats.unread_count + ?,
 				is_channel = MAX(chats.is_channel, excluded.is_channel),
 				last_message_ts = MAX(chats.last_message_ts, excluded.last_message_ts),
@@ -1289,20 +1335,17 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 			if err := rows.Scan(&id, &fromJID, &body, &msgType, &mediaPath, &ts, &senderName); err != nil {
 				continue
 			}
-			if senderName == "" && fromJID != "" {
-				senderName = e.resolveChatName(sr, fromJID, "")
-			}
-			if senderName == "" {
-				senderName = formatPhoneFromJID(fromJID)
-			}
+			canonFrom, resolvedName, senderPhone := e.resolveSenderDisplay(sr, fromJID, senderName)
+			senderName = resolvedName
 			out = append(out, map[string]any{
-				"id":         id,
-				"senderJid":  fromJID,
-				"senderName": senderName,
-				"body":       body,
-				"msgType":    msgType,
-				"mediaPath":  mediaPath,
-				"timestamp":  ts,
+				"id":          id,
+				"senderJid":   canonFrom,
+				"senderName":  senderName,
+				"senderPhone": senderPhone,
+				"body":        body,
+				"msgType":     msgType,
+				"mediaPath":   mediaPath,
+				"timestamp":   ts,
 			})
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -1329,7 +1372,7 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 			return
 		}
 
-		jid, err := types.ParseJID(chatID)
+		jid, err := types.ParseJID(e.canonicalChatID(sr, chatID))
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "invalid jid"})
 			return
@@ -1458,48 +1501,129 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 	case sub == "chats/overview":
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 150, 1, 200)
 		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 100000)
+		// Fetch extra so LID/PN duplicate rows merge before paging (issue 1).
+		fetch := offset + limit + 50
+		if fetch > 500 {
+			fetch = 500
+		}
 		rows, err := e.cacheDB.Query(`
 			SELECT chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel
 			FROM chats WHERE session_name = ?
-			ORDER BY is_pinned DESC, last_message_ts DESC LIMIT ? OFFSET ?
-		`, sessName, limit, offset)
+			ORDER BY is_pinned DESC, last_message_ts DESC LIMIT ?
+		`, sessName, fetch)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		defer rows.Close()
-		out := make([]map[string]any, 0)
+		type overviewRow struct {
+			id, name, body, phone, lid, pn string
+			unread, ts                     int64
+			archived, pinned, isChan       bool
+		}
+		merged := make([]*overviewRow, 0)
+		byCanon := map[string]*overviewRow{}
 		for rows.Next() {
 			var id, name, body string
 			var unread, ts, archived, pinned, isChan int64
-			if err := rows.Scan(&id, &name, &unread, &ts, &body, &archived, &pinned, &isChan); err == nil {
-				resolvedName := e.resolveChatName(sr, id, name)
-				out = append(out, map[string]any{
-					"id":          id,
-					"name":        resolvedName,
-					"unreadCount": unread,
-					"archived":    archived != 0,
-					"pinned":      pinned != 0,
-					"isChannel":   isChan != 0 || strings.HasSuffix(id, "@newsletter"),
-					"lastMessage": map[string]any{
-						"body":      body,
-						"timestamp": ts,
-					},
-				})
+			if err := rows.Scan(&id, &name, &unread, &ts, &body, &archived, &pinned, &isChan); err != nil {
+				continue
 			}
+			ident := e.resolveIdentity(sr, id)
+			row := &overviewRow{
+				id: ident.Canon, name: e.resolveChatName(sr, ident.Canon, name), body: body,
+				phone: ident.phone(), lid: ident.LID, pn: ident.PN,
+				unread: unread, ts: ts,
+				archived: archived != 0, pinned: pinned != 0,
+				isChan: isChan != 0 || strings.HasSuffix(ident.Canon, "@newsletter"),
+			}
+			if prev, dup := byCanon[ident.Canon]; dup {
+				if isPlaceholderName(prev.name, prev.id) && !isPlaceholderName(row.name, row.id) {
+					prev.name = row.name
+				}
+				if row.ts > prev.ts {
+					prev.ts, prev.body = row.ts, row.body
+				}
+				if row.unread > prev.unread {
+					prev.unread = row.unread
+				}
+				prev.archived = prev.archived || row.archived
+				prev.pinned = prev.pinned || row.pinned
+				prev.isChan = prev.isChan || row.isChan
+				if prev.phone == "" {
+					prev.phone = row.phone
+				}
+				if prev.lid == "" {
+					prev.lid = row.lid
+				}
+				if prev.pn == "" {
+					prev.pn = row.pn
+				}
+				continue
+			}
+			byCanon[ident.Canon] = row
+			merged = append(merged, row)
+		}
+		out := make([]map[string]any, 0)
+		for i, row := range merged {
+			if i < offset {
+				continue
+			}
+			if len(out) >= limit {
+				break
+			}
+			out = append(out, map[string]any{
+				"id":          row.id,
+				"name":        row.name,
+				"phone":       row.phone,
+				"lid":         row.lid,
+				"pnJid":       row.pn,
+				"unreadCount": row.unread,
+				"archived":    row.archived,
+				"pinned":      row.pinned,
+				"isChannel":   row.isChan,
+				"lastMessage": map[string]any{
+					"body":      row.body,
+					"timestamp": row.ts,
+				},
+			})
 		}
 		writeJSON(w, http.StatusOK, out)
 
 	case strings.HasPrefix(sub, "chats/") && strings.HasSuffix(sub, "/messages"):
-		chatID := strings.TrimSuffix(strings.TrimPrefix(sub, "chats/"), "/messages")
+		rawChatID := strings.TrimSuffix(strings.TrimPrefix(sub, "chats/"), "/messages")
+		ident := e.resolveIdentity(sr, rawChatID)
+		chatID := ident.Canon
+		// Read history stored under either identity form (issue 1).
+		altIDs := []string{chatID}
+		for _, alt := range []string{ident.LID, ident.PN, normalizeJIDString(rawChatID)} {
+			if alt == "" {
+				continue
+			}
+			seen := false
+			for _, existing := range altIDs {
+				if existing == alt {
+					seen = true
+				}
+			}
+			if !seen {
+				altIDs = append(altIDs, alt)
+			}
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(altIDs)), ",")
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 50, 1, 50)
 		sinceTS := int64(parseBoundedInt(r.URL.Query().Get("filter.timestamp.gte"), 0, 0, 2147483647))
+		queryArgs := []any{sessName}
+		for _, alt := range altIDs {
+			queryArgs = append(queryArgs, alt)
+		}
+		queryArgs = append(queryArgs, sinceTS, limit)
 		rows, err := e.cacheDB.Query(`
 			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, media_local_path, media_filename, media_mime, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, COALESCE(ack, 1), COALESCE(file_size, 0), COALESCE(duration_s, 0), COALESCE(expires_at, 0), timestamp
 			FROM messages
-			WHERE session_name = ? AND chat_id = ? AND timestamp >= ?
+			WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ?
 			ORDER BY timestamp DESC LIMIT ?
-		`, sessName, chatID, sinceTS, limit)
+		`, queryArgs...)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -1511,6 +1635,14 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 			var fromMe int
 			var ack, fsize, durS, expAt, ts int64
 			if err := rows.Scan(&id, &from, &to, &fromMe, &body, &mtype, &localPath, &fname, &mime, &sName, &sPhone, &qID, &qSender, &qBody, &react, &ack, &fsize, &durS, &expAt, &ts); err == nil {
+				// Re-resolve frozen sender identity at read time (issue 1+2).
+				if fromMe == 0 && from != "" {
+					canonFrom, resolvedName, resolvedPhone := e.resolveSenderDisplay(sr, from, sName)
+					from, sName, sPhone = canonFrom, resolvedName, resolvedPhone
+				}
+				if qSender != "" {
+					qSender = e.resolveQuotedSender(sr, qSender)
+				}
 				out = append(out, map[string]any{
 					"id":           id,
 					"from":         chatID,
@@ -1580,7 +1712,7 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 				Text: proto.String(req.Text),
 				ContextInfo: &waE2E.ContextInfo{
 					StanzaID:    proto.String(req.ReplyToID),
-					Participant: proto.String(req.ReplyToSender),
+					Participant: proto.String(normalizeReplyParticipant(req.ReplyToSender)),
 					QuotedMessage: &waE2E.Message{
 						Conversation: proto.String(req.ReplyToBody),
 					},
@@ -1597,7 +1729,7 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	chatStr := jid.ToNonAD().String()
+	chatStr := e.canonicalChatID(sr, jid.ToNonAD().String())
 	name := e.resolveChatName(sr, chatStr, "")
 	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{msgType: "text", body: req.Text}, resp.Timestamp.Unix(), -1, -1, -1, 0)
 	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID})
@@ -1772,7 +1904,7 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	localPath := filepath.Join(dir, hashHex+ext)
 	_ = os.WriteFile(localPath, rawBytes, 0o600)
 
-	chatStr := jid.ToNonAD().String()
+	chatStr := e.canonicalChatID(sr, jid.ToNonAD().String())
 	name := e.resolveChatName(sr, chatStr, "")
 	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{
 		msgType:  msgType,

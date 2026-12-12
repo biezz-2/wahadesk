@@ -158,28 +158,36 @@ func (e *Engine) handleGroupInfo(w http.ResponseWriter, r *http.Request, sr *Ses
 
 	members := make([]map[string]any, 0, len(info.Participants))
 	myJID := ""
+	myLID := ""
 	if sr.client.Store.ID != nil {
 		myJID = sr.client.Store.ID.ToNonAD().String()
 	}
+	if !sr.client.Store.LID.IsEmpty() {
+		myLID = sr.client.Store.LID.ToNonAD().String()
+	}
 	amAdmin := false
 	for _, p := range info.Participants {
-		pjid := p.JID.ToNonAD().String()
-		phoneSrc := pjid
+		// Participants carry both identities when revealed: record the
+		// mapping and resolve name/phone through it (issue 1+2).
+		if !p.PhoneNumber.IsEmpty() && !p.LID.IsEmpty() {
+			e.recordLIDMapping(sr, p.LID.ToNonAD().String(), p.PhoneNumber.ToNonAD().String())
+		}
+		e.recordAltPair(sr, p.JID, p.PhoneNumber)
+		e.recordAltPair(sr, p.JID, p.LID)
+		rawJID := p.JID.ToNonAD().String()
 		if !p.PhoneNumber.IsEmpty() {
-			phoneSrc = p.PhoneNumber.ToNonAD().String()
+			rawJID = p.PhoneNumber.ToNonAD().String()
 		}
-		name := p.DisplayName
-		if name == "" {
-			name = e.resolveChatName(sr, pjid, "")
-		}
+		canonJID, name, phone := e.resolveSenderDisplay(sr, rawJID, p.DisplayName)
 		isAdmin := p.IsAdmin || p.IsSuperAdmin
-		if myJID != "" && pjid == myJID && isAdmin {
+		pjid := p.JID.ToNonAD().String()
+		if isAdmin && ((myJID != "" && (pjid == myJID || canonJID == myJID)) || (myLID != "" && pjid == myLID)) {
 			amAdmin = true
 		}
 		members = append(members, map[string]any{
-			"jid":      pjid,
+			"jid":      canonJID,
 			"name":     name,
-			"phone":    formatPhoneFromJID(phoneSrc),
+			"phone":    phone,
 			"is_admin": isAdmin,
 		})
 	}
