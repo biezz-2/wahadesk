@@ -45,7 +45,7 @@ pub fn render_assistant_view(
     // Col 2: Assistant Sessions Sidebar (412px)
     egui::SidePanel::left("wahadesk_assistant_sessions")
         .resizable(false)
-        .exact_width(SIDEBAR_W)
+        .exact_width(crate::ui::responsive::sidebar_width(ctx))
         .frame(
             egui::Frame::new()
                 .fill(BG_SURFACE)

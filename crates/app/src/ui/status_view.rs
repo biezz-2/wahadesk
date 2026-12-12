@@ -849,15 +849,18 @@ pub fn render_status_viewer_overlay(
         });
 
     let dt = ctx.input(|i| i.unstable_dt);
+    // Reduced-motion: status tidak berpindah otomatis dan tidak ada
+    // repaint berkala; navigasi manual tetap bekerja.
+    let status_reduced = crate::ui::anim::reduced_motion();
     let _ = step_status_timer(
         active_idx,
         statuses.len(),
         &mut viewer_state.elapsed_s,
         dt,
-        viewer_state.paused,
+        viewer_state.paused || status_reduced,
         reply_has_focus,
     );
-    if active_idx.is_some() && !viewer_state.paused && !reply_has_focus {
+    if active_idx.is_some() && !viewer_state.paused && !reply_has_focus && !status_reduced {
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
     }
 

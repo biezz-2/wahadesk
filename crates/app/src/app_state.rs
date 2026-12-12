@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::demo::{build_demo_snapshot, DemoConfig, DemoScreenPreset, DemoStore, DEMO_QR_RAW};
-use crate::theme::{self, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_SURFACE, BORDER_SUBTLE, SIDEBAR_W};
+use crate::theme::{self, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_SURFACE, BORDER_SUBTLE};
 use crate::ui::helpers::build_qr_texture;
 use crate::ui::{
     is_muted_at, popover_outside_click_closes, CalendarPickerState, ChatFilter, MediaHubTab,
@@ -79,6 +79,11 @@ pub(crate) struct WahaDeskApp {
     pub(crate) auto_download_media: bool,
     pub(crate) stay_logged_in: bool,
     pub(crate) hide_notif_preview: bool,
+    /// Preferensi gerak tri-state + zoom UI (persisten via app_settings).
+    pub(crate) motion_preference: crate::ui::responsive::MotionPreference,
+    pub(crate) ui_zoom: f32,
+    /// Mode satu panel (<900): true = percakapan tampil, false = daftar.
+    pub(crate) compact_show_conversation: bool,
 
     // Voice recorder
     pub(crate) voice_recorder: VoiceRecorder,
@@ -266,6 +271,9 @@ impl WahaDeskApp {
             auto_download_media: true,
             stay_logged_in: true,
             hide_notif_preview: false,
+            motion_preference: crate::ui::responsive::MotionPreference::System,
+            ui_zoom: 1.0,
+            compact_show_conversation: false,
             voice_recorder: VoiceRecorder::default(),
             chat_filter: ChatFilter::All,
             show_new_chat: false,
@@ -431,6 +439,9 @@ impl WahaDeskApp {
             auto_download_media: true,
             stay_logged_in: true,
             hide_notif_preview: false,
+            motion_preference: crate::ui::responsive::MotionPreference::System,
+            ui_zoom: 1.0,
+            compact_show_conversation: false,
             voice_recorder: VoiceRecorder::default(),
             chat_filter: preset.chat_filter,
             show_new_chat: false,
@@ -732,6 +743,8 @@ impl WahaDeskApp {
     /// F4-17: Saves the active chat's composer text as a draft, selects `new_chat_id`,
     /// restores any draft for `new_chat_id`, and respects F4-15 focus rules.
     pub(crate) fn open_chat(&mut self, new_chat_id: String, window_focused: bool) {
+        // Mode satu panel (<900): membuka chat menampilkan percakapan.
+        self.compact_show_conversation = true;
         let reopening_same = self.selected_chat_id.as_deref() == Some(new_chat_id.as_str());
         // Klik chat yang sama = no-op total: tidak reset drawer/seleksi/
         // draf dan tidak reload. Pengecualian: muat sebelumnya gagal
@@ -1444,6 +1457,12 @@ impl WahaDeskApp {
                     self.send_cmd(AppCommand::LoadSetting {
                         key: "chat_theme".into(),
                     });
+                    self.send_cmd(AppCommand::LoadSetting {
+                        key: "motion_preference".into(),
+                    });
+                    self.send_cmd(AppCommand::LoadSetting {
+                        key: "ui_zoom".into(),
+                    });
                 }
                 AppEvent::ConnectionTested(res) => {
                     self.last_test_result = Some(res);
@@ -2076,6 +2095,18 @@ impl WahaDeskApp {
                         if let Some(idx) = value.as_deref().and_then(chat_theme_idx_from_setting) {
                             self.chat_theme_idx = idx;
                         }
+                    } else if key == "motion_preference" {
+                        if let Some(p) = value
+                            .as_deref()
+                            .and_then(crate::ui::responsive::MotionPreference::from_setting)
+                        {
+                            self.motion_preference = p;
+                            crate::ui::responsive::set_motion_preference(p);
+                        }
+                    } else if key == "ui_zoom" {
+                        if let Some(z) = value.as_deref().and_then(|v| v.parse::<f32>().ok()) {
+                            self.ui_zoom = crate::ui::responsive::clamp_zoom(z);
+                        }
                     } else if key == "app_lock_enabled" {
                         let enabled = matches!(value.as_deref(), Some("1") | Some("true"));
                         self.app_lock_enabled = enabled;
@@ -2556,7 +2587,7 @@ impl WahaDeskApp {
 
         egui::SidePanel::left("figcraft_status_sidebar")
             .resizable(false)
-            .exact_width(SIDEBAR_W)
+            .exact_width(crate::ui::responsive::sidebar_width(ctx))
             .frame(
                 egui::Frame::new()
                     .fill(BG_SURFACE)
@@ -3184,6 +3215,38 @@ impl WahaDeskApp {
         let today = Local::now().date_naive();
         let window_focused = ctx.input(|i| i.focused);
 
+        // Mode satu panel (<900): daftar ATAU percakapan, tidak keduanya
+        // terjepit. Percakapan mendapat bilah kembali; Esc juga kembali
+        // (handle_global_shortcuts). Di >=900 perilaku lama persis.
+        let single_panel = crate::ui::responsive::current_layout(ctx).single_panel;
+        let show_conversation =
+            !single_panel || (self.compact_show_conversation && self.selected_chat_id.is_some());
+        if single_panel && show_conversation {
+            let mut back = false;
+            egui::TopBottomPanel::top("compact_back_bar")
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_SURFACE)
+                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                )
+                .show(ctx, |ui| {
+                    let resp = ui.button("Kembali ke daftar chat");
+                    crate::ui::responsive::a11y(
+                        &resp,
+                        egui::WidgetType::Button,
+                        "Kembali ke daftar chat",
+                        None,
+                    );
+                    crate::ui::responsive::focus_ring(ui, &resp, 8.0, 0.0);
+                    back = resp.clicked();
+                });
+            if back {
+                self.compact_show_conversation = false;
+            }
+            self.render_conversation_panel(ctx, today);
+            return;
+        }
+
         // F5-07 (Layar 07): Diarsipkan replaces entire Column 2
         if self.nav_tab == NavTab::Archived {
             match crate::ui::archived_view::render_archived_sidebar(
@@ -3253,7 +3316,19 @@ impl WahaDeskApp {
             self.render_chat_list_sidebar(ctx, today);
         }
 
-        self.render_conversation_panel(ctx, today);
+        if show_conversation {
+            self.render_conversation_panel(ctx, today);
+        } else {
+            // Satu panel + daftar tampil: panel tengah kosong tidak
+            // dirender; daftar memenuhi sisa jendela (chat_sidebar_w).
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_SURFACE)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ctx, |_ui| {});
+        }
     }
 }
 
@@ -3312,16 +3387,21 @@ impl WahaDeskApp {
 
     /// F11-02: Global keyboard accessibility & shortcuts (Ctrl+F, Alt+Up/Down, Ctrl+L, Esc).
     pub(crate) fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        let (esc, ctrl_f, ctrl_l, alt_up, alt_down, window_focused) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Escape),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::F),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::L),
-                i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp),
-                i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown),
-                i.focused,
-            )
-        });
+        let (esc, ctrl_f, ctrl_l, alt_up, alt_down, window_focused, zoom_in, zoom_out, zoom_reset) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::L),
+                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp),
+                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown),
+                    i.focused,
+                    i.modifiers.ctrl
+                        && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::Minus),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::Num0),
+                )
+            });
 
         if esc {
             if self.media_viewer.open {
@@ -3338,6 +3418,16 @@ impl WahaDeskApp {
                 crate::ui::conversation::close_message_menu(ctx);
             } else if self.chat_options_open {
                 self.chat_options_open = false;
+                // Fokus kembali ke baris chat asal menu (id stabil).
+                if let Some(cid) = self
+                    .chat_options_target
+                    .clone()
+                    .or_else(|| self.selected_chat_id.clone())
+                {
+                    ctx.memory_mut(|m| {
+                        m.request_focus(egui::Id::new(("wahadesk_chat_row", cid.as_str())))
+                    });
+                }
             } else if self.label_filter_open {
                 self.label_filter_open = false;
             } else if self.sidebar_menu_open {
@@ -3349,6 +3439,11 @@ impl WahaDeskApp {
                 self.selected_message_ids.clear();
             } else if self.right_drawer != RightDrawerMode::None {
                 self.right_drawer = RightDrawerMode::None;
+            } else if self.compact_show_conversation
+                && crate::ui::responsive::current_layout(ctx).single_panel
+            {
+                // Mode satu panel: Esc kembali ke daftar chat.
+                self.compact_show_conversation = false;
             } else {
                 self.show_sticker_drawer = false;
                 self.show_attach_menu = false;
@@ -3383,9 +3478,33 @@ impl WahaDeskApp {
         } else if alt_down {
             self.cycle_chat_selection(1, window_focused);
         }
+
+        // Zoom UI Ctrl +/-/0, persisten sebagai setelan.
+        let new_zoom = if zoom_in {
+            Some(crate::ui::responsive::step_zoom(self.ui_zoom, 1))
+        } else if zoom_out {
+            Some(crate::ui::responsive::step_zoom(self.ui_zoom, -1))
+        } else if zoom_reset {
+            Some(1.0)
+        } else {
+            None
+        };
+        if let Some(z) = new_zoom {
+            if (z - self.ui_zoom).abs() > f32::EPSILON {
+                self.ui_zoom = z;
+                self.send_cmd(AppCommand::SaveSetting {
+                    key: "ui_zoom".into(),
+                    value: z.to_string(),
+                });
+            }
+        }
     }
 
     pub(crate) fn render_ui(&mut self, ctx: &egui::Context) {
+        // Zoom UI persisten (Ctrl +/-/0 atau Setelan); no-op bila sama.
+        if (ctx.zoom_factor() - self.ui_zoom).abs() > f32::EPSILON {
+            ctx.set_zoom_factor(self.ui_zoom);
+        }
         self.drain_events(ctx);
 
         // F11-03: Full-window Argon2id App Lock Screen — blocks ALL content until unlocked.
@@ -3738,10 +3857,13 @@ impl WahaDeskApp {
                 .current_account()
                 .and_then(|a| a.me_id.as_deref())
                 .map(|s| s.to_string());
+            let layout = crate::ui::responsive::current_layout(ctx);
             match crate::ui::right_drawer::render_right_drawer(
                 ctx,
                 drawer_mode,
-                crate::theme::RIGHT_DRAWER_W * drawer_t,
+                layout.drawer_w * drawer_t,
+                layout.drawer_w,
+                layout.drawer_overlay,
                 active_chat.as_ref(),
                 active_meta.as_ref(),
                 my_jid.as_deref(),
@@ -4694,6 +4816,68 @@ mod tests {
             assert!(
                 !output.shapes.is_empty(),
                 "Demo screen {screen:?} produced zero egui paint shapes"
+            );
+        }
+    }
+
+    #[test]
+    fn g5_idle_demo_chat_requests_no_repaint() {
+        // Bukti idle: setelah animasi masuk selesai, frame demo chat
+        // tidak meminta repaint sama sekali (repaint_delay = MAX),
+        // jadi CPU idle ~0. Situs repaint berkala hanya aktif saat
+        // mengetik/merekam/status berjalan.
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        crate::theme::apply_figcraft_dark_theme(&ctx);
+        let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(DemoScreen::Chat));
+        let mut last_delay = std::time::Duration::ZERO;
+        for t in [0.0, 0.3, 0.6, 1.0, 2.0, 3.0] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1440.0, 900.0),
+                )),
+                time: Some(t),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| app.render_ui(ctx));
+            last_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert_eq!(
+            last_delay,
+            std::time::Duration::MAX,
+            "frame idle masih meminta repaint setelah {last_delay:?}"
+        );
+    }
+
+    #[test]
+    fn g5_compact_and_overlay_layouts_render_headless() {
+        // 900x580: drawer overlay; 720x520: satu panel daftar lalu
+        // percakapan. Semua harus menghasilkan shape tanpa panik.
+        for (screen, w, h, compact_conv) in [
+            (DemoScreen::InfoGrup, 900.0, 580.0, false),
+            (DemoScreen::Chat, 900.0, 580.0, false),
+            (DemoScreen::Chat, 720.0, 520.0, false),
+            (DemoScreen::Chat, 720.0, 520.0, true),
+            (DemoScreen::Settings, 720.0, 520.0, false),
+        ] {
+            let ctx = egui::Context::default();
+            crate::theme::configure_fonts(&ctx);
+            crate::theme::apply_figcraft_dark_theme(&ctx);
+            let mut app = WahaDeskApp::new_demo(ctx.clone(), DemoConfig::new(screen));
+            app.compact_show_conversation = compact_conv;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(w, h),
+                )),
+                time: Some(1.0),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| app.render_ui(ctx));
+            assert!(
+                !output.shapes.is_empty(),
+                "{screen:?} {w}x{h} compact_conv={compact_conv} tanpa shape"
             );
         }
     }

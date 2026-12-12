@@ -35,6 +35,8 @@ pub fn render_right_drawer(
     ctx: &egui::Context,
     mode: RightDrawerMode,
     animated_width: f32,
+    full_width: f32,
+    overlay: bool,
     chat: Option<&Chat>,
     group_meta: Option<&GroupMetadata>,
     my_jid: Option<&str>,
@@ -65,69 +67,125 @@ pub fn render_right_drawer(
 
     let mut action = RightDrawerAction::None;
 
-    egui::SidePanel::right("figcraft_right_drawer")
-        .resizable(false)
-        .exact_width(animated_width.max(1.0))
-        .frame(
-            egui::Frame::new()
-                .fill(BG_SURFACE)
-                .inner_margin(egui::Margin::ZERO),
-        )
-        .show(ctx, |ui| {
-            let rect = ui.max_rect();
-            ui.painter().line_segment(
-                [rect.left_top(), rect.left_bottom()],
-                egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
-            );
+    // Isi drawer sama untuk mode kolom (>=1200, menggeser kanvas) dan
+    // mode overlay (<1200, melayang di atas percakapan dengan scrim;
+    // kanvas tidak terjepit sampai belasan piksel).
+    let mut body = |ui: &mut egui::Ui| {
+        let rect = ui.max_rect();
+        ui.painter().line_segment(
+            [rect.left_top(), rect.left_bottom()],
+            egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
 
-            // Isi dirender pada lebar tetap RIGHT_DRAWER_W yang menempel
-            // di tepi kanan dan di-clip ke panel yang sedang menganimasi,
-            // jadi teks/baris tidak reflow selama slide masuk/keluar
-            // (sebelumnya lebar isi mengikuti animated_width).
-            let content_rect = egui::Rect::from_min_size(
-                egui::pos2(rect.right() - RIGHT_DRAWER_W, rect.top()),
-                egui::vec2(RIGHT_DRAWER_W, rect.height()),
-            );
-            let mut content_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(content_rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            content_ui.set_clip_rect(rect);
-            // Selama slide, bagian isi yang masih ter-clip tidak boleh
-            // menangkap klik di atas percakapan.
-            if animated_width < RIGHT_DRAWER_W - 1.0 {
-                content_ui.disable();
-            }
-            let ui = &mut content_ui;
+        // Isi dirender pada lebar tetap full_width yang menempel
+        // di tepi kanan dan di-clip ke panel yang sedang menganimasi,
+        // jadi teks/baris tidak reflow selama slide masuk/keluar
+        // (sebelumnya lebar isi mengikuti animated_width).
+        let content_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - full_width, rect.top()),
+            egui::vec2(full_width, rect.height()),
+        );
+        let mut content_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        content_ui.set_clip_rect(rect);
+        // Selama slide, bagian isi yang masih ter-clip tidak boleh
+        // menangkap klik di atas percakapan.
+        if animated_width < full_width - 1.0 {
+            content_ui.disable();
+        }
+        let ui = &mut content_ui;
 
-            match mode {
-                RightDrawerMode::GroupInfo => {
-                    action = render_group_info_drawer(
-                        ui,
-                        chat,
-                        group_meta,
-                        my_jid,
-                        messages,
-                        media_textures,
-                        avatar_textures,
-                        info_state,
-                    );
-                }
-                RightDrawerMode::SearchMessages => {
-                    action = render_search_messages_drawer(
-                        ctx,
-                        ui,
-                        chat,
-                        messages,
-                        drawer_search_query,
-                        calendar,
-                        focus_search,
-                    );
-                }
-                RightDrawerMode::None => {}
+        match mode {
+            RightDrawerMode::GroupInfo => {
+                action = render_group_info_drawer(
+                    ui,
+                    chat,
+                    group_meta,
+                    my_jid,
+                    messages,
+                    media_textures,
+                    avatar_textures,
+                    info_state,
+                );
             }
-        });
+            RightDrawerMode::SearchMessages => {
+                action = render_search_messages_drawer(
+                    ctx,
+                    ui,
+                    chat,
+                    messages,
+                    drawer_search_query,
+                    calendar,
+                    focus_search,
+                );
+            }
+            RightDrawerMode::None => {}
+        }
+    };
+
+    if overlay {
+        let screen = ctx.screen_rect();
+        // Scrim: klik di luar drawer menutupnya. Hanya menangkap klik
+        // saat drawer terbuka penuh agar slide tidak memblokir kanvas.
+        let ratio = (animated_width / full_width.max(1.0)).clamp(0.0, 1.0);
+        let scrim_w = (screen.width() - animated_width).max(0.0);
+        let scrim_resp = egui::Area::new(egui::Id::new("figcraft_right_drawer_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let sense = if animated_width >= full_width - 1.0 {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(scrim_w, screen.height()), sense);
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_black_alpha((90.0 * ratio) as u8),
+                );
+                resp
+            })
+            .inner;
+        egui::Area::new(egui::Id::new("figcraft_right_drawer_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(screen.right() - animated_width, screen.top()))
+            .show(ctx, |ui| {
+                ui.set_width(animated_width.max(1.0));
+                ui.set_height(screen.height());
+                egui::Frame::new()
+                    .fill(BG_SURFACE)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [-4, 0],
+                        blur: 16,
+                        spread: 0,
+                        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                    })
+                    .inner_margin(egui::Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_width(animated_width.max(1.0));
+                        ui.set_height(screen.height());
+                        body(ui);
+                    });
+            });
+        if scrim_resp.clicked() {
+            action = RightDrawerAction::Close;
+        }
+    } else {
+        egui::SidePanel::right("figcraft_right_drawer")
+            .resizable(false)
+            .exact_width(animated_width.max(1.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SURFACE)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| body(ui));
+    }
 
     action
 }

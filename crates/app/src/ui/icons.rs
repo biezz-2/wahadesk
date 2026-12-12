@@ -600,6 +600,19 @@ pub fn icon_button(
     }
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
     paint_icon(ui, icon, icon_rect, color);
+    // Aksesibilitas: tooltip pemanggil adalah nama tombol untuk
+    // pembaca layar; ring fokus eksplisit untuk navigasi keyboard.
+    crate::ui::responsive::a11y(
+        &resp,
+        egui::WidgetType::Button,
+        if tooltip.is_empty() {
+            "Tombol"
+        } else {
+            tooltip
+        },
+        None,
+    );
+    crate::ui::responsive::focus_ring(ui, &resp, btn_size.x.min(btn_size.y) * 0.5, 0.0);
     if tooltip.is_empty() {
         resp
     } else {

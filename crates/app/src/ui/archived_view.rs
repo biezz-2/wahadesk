@@ -32,7 +32,7 @@ pub fn render_archived_sidebar(
 
     egui::SidePanel::left("wahadesk_archived_sidebar")
         .resizable(false)
-        .exact_width(SIDEBAR_W)
+        .exact_width(crate::ui::responsive::chat_sidebar_width(ctx))
         .frame(
             egui::Frame::new()
                 .fill(BG_SURFACE)

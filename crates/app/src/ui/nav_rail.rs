@@ -350,6 +350,10 @@ fn rail_icon_btn_ex(
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
     paint_icon(ui, icon, icon_rect, color);
 
+    let a11y_label = match &badge {
+        Some(b) => format!("{tooltip} ({b})"),
+        None => tooltip.to_string(),
+    };
     if let Some(b) = badge {
         let badge_pos = egui::pos2(rect.right() - 8.0, rect.top() + 8.0);
         let badge_w = if b.len() > 2 { 22.0 } else { 18.0 };
@@ -367,5 +371,7 @@ fn rail_icon_btn_ex(
         ui.painter().circle_filled(dot_pos, 4.5, ACCENT_GREEN);
     }
 
+    crate::ui::responsive::a11y(&resp, egui::WidgetType::Button, a11y_label, Some(active));
+    crate::ui::responsive::focus_ring(ui, &resp, 20.0, 0.0);
     resp.on_hover_text(tooltip).clicked()
 }

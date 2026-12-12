@@ -4,7 +4,7 @@ use crate::app_state::WahaDeskApp;
 use crate::theme::{
     font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_BLUE,
     ACCENT_GREEN, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_INPUT,
-    BG_NAV_RAIL, BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W,
+    BG_NAV_RAIL, BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED,
     TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::anim::{
@@ -30,7 +30,7 @@ impl WahaDeskApp {
 
         egui::SidePanel::left("whatsapp_sidebar")
             .resizable(false)
-            .exact_width(SIDEBAR_W)
+            .exact_width(crate::ui::responsive::chat_sidebar_width(ctx))
             .frame(
                 egui::Frame::new()
                     .fill(BG_SURFACE)
@@ -762,10 +762,32 @@ impl WahaDeskApp {
                             let photo = self.avatar_textures.get(&chat.chat_id);
                             let draft_text = self.drafts.get(&chat.chat_id);
 
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                            let (row_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 68.0),
+                                egui::Sense::hover(),
+                            );
+                            // Id stabil per chat: fokus keyboard dan
+                            // AccessKit tidak berpindah saat baris
+                            // ter-virtualisasi oleh show_rows.
+                            let row_resp = ui.interact(
+                                row_rect,
+                                egui::Id::new(("wahadesk_chat_row", chat.chat_id.as_str())),
                                 egui::Sense::click(),
                             );
+                            crate::ui::responsive::a11y(
+                                &row_resp,
+                                egui::WidgetType::Button,
+                                if chat.unread_count > 0 {
+                                    format!(
+                                        "Obrolan {}, {} pesan belum dibaca",
+                                        chat.name, chat.unread_count
+                                    )
+                                } else {
+                                    format!("Obrolan {}", chat.name)
+                                },
+                                Some(is_selected),
+                            );
+                            crate::ui::responsive::focus_ring(ui, &row_resp, 8.0, 2.0);
                             let hover_t = anim_hover(
                                 ui.ctx(),
                                 egui::Id::new(("wahadesk_chat_row_hover", chat.chat_id.as_str())),
@@ -931,8 +953,9 @@ impl WahaDeskApp {
 
                             // Gambar klaster kanan dari kanan ke kiri.
                             let mut cx = right;
-                            if hover_t > 0.01 {
+                            if hover_t > 0.01 || row_resp.has_focus() {
                                 // Chevron fade + geser 4px dari kanan.
+                                // Fokus keyboard juga menampilkannya.
                                 let chev_center =
                                     egui::pos2(cx - 10.0 + (1.0 - hover_t) * 4.0, preview_y);
                                 let chev_rect = egui::Rect::from_center_size(
@@ -947,11 +970,21 @@ impl WahaDeskApp {
                                     )),
                                     egui::Sense::click(),
                                 );
-                                if chev_resp.hovered() {
+                                crate::ui::responsive::a11y(
+                                    &chev_resp,
+                                    egui::WidgetType::Button,
+                                    format!("Menu cepat obrolan {}", chat.name),
+                                    None,
+                                );
+                                crate::ui::responsive::focus_ring(ui, &chev_resp, 10.0, 0.0);
+                                if chev_resp.hovered() || chev_resp.has_focus() {
                                     ui.painter().circle_filled(
                                         chev_center,
                                         10.0,
-                                        fade(BG_HOVER_SUBTLE, hover_t),
+                                        fade(
+                                            BG_HOVER_SUBTLE,
+                                            if chev_resp.has_focus() { 1.0 } else { hover_t },
+                                        ),
                                     );
                                 }
                                 paint_icon(
@@ -961,7 +994,14 @@ impl WahaDeskApp {
                                         chev_center,
                                         egui::vec2(13.0, 13.0),
                                     ),
-                                    fade(ICON_MUTED, hover_t),
+                                    fade(
+                                        ICON_MUTED,
+                                        if chev_resp.has_focus() || row_resp.has_focus() {
+                                            1.0
+                                        } else {
+                                            hover_t
+                                        },
+                                    ),
                                 );
                                 if chev_resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1386,6 +1426,13 @@ fn filter_chip_rect(
         font_medium(12.5),
         lerp_color(ICON_MUTED, ACTIVE_PILL_TEXT, active_t),
     );
+    crate::ui::responsive::a11y(
+        &resp,
+        egui::WidgetType::Button,
+        format!("Filter {label}"),
+        Some(active),
+    );
+    crate::ui::responsive::focus_ring(ui, &resp, 16.0, 0.0);
     let clicked = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked();
