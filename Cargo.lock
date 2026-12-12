@@ -4662,6 +4662,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wahadesk-assistant",
+ "wahadesk-assistant-mcp",
  "wahadesk-core",
  "wahadesk-storage",
  "wahadesk-waha-client",
@@ -4680,8 +4682,25 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
  "wahadesk-core",
+ "wahadesk-storage",
  "wahadesk-waha-client",
+]
+
+[[package]]
+name = "wahadesk-assistant-mcp"
+version = "0.2.0"
+dependencies = [
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wahadesk-assistant",
+ "wahadesk-core",
+ "wahadesk-storage",
 ]
 
 [[package]]

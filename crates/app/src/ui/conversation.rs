@@ -1434,7 +1434,8 @@ impl WahaDeskApp {
                         self.reply_target = None;
                     }
                     ComposerAction::OpenWritingHelp => {
-                        self.nav_tab = crate::ui::NavTab::Assistant;
+                        self.assistant_ui.writing_help_result = None;
+                        self.assistant_ui.writing_help_open = true;
                     }
                     ComposerAction::None => {}
                 }
