@@ -1,7 +1,7 @@
 use crate::embedded_engine::{EmbeddedEngine, EMBEDDED_ACCOUNT_ID, EMBEDDED_INSTANCE_ID};
 use chrono::Utc;
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use wahadesk_core::{
     GroupMetadata, MediaHubItem, MediaHubSort, MediaHubTabKind, Message, MessageDirection,
     OutboundRateLimiter, SecurityEvent, SessionInfo, StatusPostPayload, SyncCursor, WahaInstance,
 };
-use wahadesk_storage::{Storage, DEFAULT_RETENTION_DAYS};
+use wahadesk_storage::{ChatListFilter, Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
     spawn_ws_listener, DownloadedMedia, KeyringStore, MessageDto, SendOutcome, StatusDto,
     WahaClient, WsAuthMode, WsClientEvent, WsConfig, WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
@@ -126,6 +126,13 @@ pub enum AppCommand {
     },
     LoadStatuses {
         account_id: String,
+    },
+    /// Muat satu halaman daftar chat (Arsip/Channel) dari engine
+    /// dengan paginasi penuh, bukan filter jendela 200 teratas
+    /// (issue 3).
+    LoadChatPage {
+        account_id: String,
+        filter: ChatListFilter,
     },
     SearchLocal {
         account_id: String,
@@ -321,6 +328,43 @@ pub enum AppEvent {
     },
     ConnectionTested(ConnectionTestResult),
     StatusesLoaded(Vec<StatusDto>),
+    StatusesLoadFailed(String),
+    ChatPageLoaded {
+        account_id: String,
+        filter: ChatListFilter,
+        chats: Vec<Chat>,
+        truncated: bool,
+    },
+    ChatPageLoadFailed {
+        filter: ChatListFilter,
+        error: String,
+    },
+    /// Bendera satu chat berubah dari perangkat lain (app-state /
+    /// newsletter). `muted_until`: None = tidak berubah,
+    /// Some(None) = unmute, Some(Some(v)) = bisu (v=-1 selamanya).
+    ChatFlagsChanged {
+        account_id: String,
+        chat_id: String,
+        archived: Option<bool>,
+        pinned: Option<bool>,
+        muted_until: Option<Option<i64>>,
+        is_channel: Option<bool>,
+        unread_count: Option<i64>,
+    },
+    /// App-state full sync selesai; halaman aktif perlu dimuat ulang.
+    ChatFlagsSynced {
+        account_id: String,
+    },
+    /// Status baru masuk live; halaman Status perlu dimuat ulang.
+    StatusPageStale {
+        account_id: String,
+    },
+    /// Aktivitas channel live; halaman Channel perlu dimuat ulang.
+    ChannelPageStale {
+        account_id: String,
+        chat_id: String,
+    },
+    CallsLoadFailed(String),
     InstanceSaved(WahaInstance),
     SessionsRefreshed {
         instance_id: String,
@@ -1305,20 +1349,31 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     emit(AppEvent::Error("Nomor WhatsApp tidak valid".into()));
                                     continue;
                                 }
-                                let chat = Chat {
-                                    account_id: account_id.clone(),
-                                    chat_id: normalized.clone(),
-                                    name: phone_or_jid.trim().to_string(),
-                                    unread_count: 0,
-                                    last_message_ts: Some(Utc::now().timestamp()),
-                                    last_message_preview: None,
-                                    picture_ref: None,
-                                    is_archived: false,
-                                    is_pinned: false,
-                                    is_channel: normalized.ends_with("@newsletter"),
-                                    ..Default::default()
-                                };
-                                let _ = storage.upsert_chat(&chat).await;
+                                // Hanya buat baris bila belum ada: upsert
+                                // default akan menghapus bendera tersinkron
+                                // (arsip/pin/mute) chat yang sudah dikenal.
+                                let exists = storage
+                                    .get_chat(&account_id, &normalized)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some();
+                                if !exists {
+                                    let chat = Chat {
+                                        account_id: account_id.clone(),
+                                        chat_id: normalized.clone(),
+                                        name: phone_or_jid.trim().to_string(),
+                                        unread_count: 0,
+                                        last_message_ts: Some(Utc::now().timestamp()),
+                                        last_message_preview: None,
+                                        picture_ref: None,
+                                        is_archived: false,
+                                        is_pinned: false,
+                                        is_channel: normalized.ends_with("@newsletter"),
+                                        ..Default::default()
+                                    };
+                                    let _ = storage.upsert_chat(&chat).await;
+                                }
                                 if let Ok(updated) = storage.list_chats(&account_id, 200, 0).await {
                                     emit(AppEvent::ChatsLoaded {
                                         account_id: account_id.clone(),
@@ -1982,43 +2037,239 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 }
                             }
                             AppCommand::LoadStatuses { account_id } => {
+                                // Paginasi penuh + filter 24 jam di worker
+                                // sebagai pagar kedua (engine juga memfilter);
+                                // kegagalan adalah StatusesLoadFailed agar UI
+                                // membedakan error dari kosong beneran.
                                 let acc_opt = find_account(&storage, &account_id).await;
-                                if acc_opt.is_none() {
-                                    emit(AppEvent::Error(
+                                match acc_opt {
+                                    None => emit(AppEvent::StatusesLoadFailed(
                                         "Akun tidak ditemukan; status tidak dapat dimuat.".into(),
-                                    ));
+                                    )),
+                                    Some(acc) => {
+                                        match build_client_for_instance(
+                                            &storage,
+                                            &keyring,
+                                            embedded_api_key.as_deref(),
+                                            &acc.instance_id,
+                                        )
+                                        .await
+                                        {
+                                            Err(e) => emit(AppEvent::StatusesLoadFailed(format!(
+                                                "Klien engine tidak tersedia; status tidak dapat dimuat: {e}"
+                                            ))),
+                                            Ok(client) => {
+                                                let evt_tx_bg = evt_tx.clone();
+                                                let ctx_bg = ctx.clone();
+                                                let sess = acc.session_name.clone();
+                                                tokio::spawn(async move {
+                                                    let cutoff = Utc::now().timestamp() - 24 * 3600;
+                                                    let mut all = Vec::new();
+                                                    let mut offset = 0usize;
+                                                    let mut failure: Option<String> = None;
+                                                    // Maks 10 halaman x 100 = 1000 status <24 jam.
+                                                    for _ in 0..10 {
+                                                        match client
+                                                            .list_statuses_page(&sess, 100, offset)
+                                                            .await
+                                                        {
+                                                            Ok(page) => {
+                                                                let n = page.len();
+                                                                all.extend(
+                                                                    page.into_iter().filter(|st| {
+                                                                        st.timestamp >= cutoff
+                                                                    }),
+                                                                );
+                                                                offset += n;
+                                                                if n < 100 {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                failure = Some(format!(
+                                                                    "Gagal memuat status: {e}"
+                                                                ));
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    match failure {
+                                                        Some(msg) => {
+                                                            let _ = evt_tx_bg.send(
+                                                                AppEvent::StatusesLoadFailed(msg),
+                                                            );
+                                                        }
+                                                        None => {
+                                                            let _ = evt_tx_bg.send(
+                                                                AppEvent::StatusesLoaded(all),
+                                                            );
+                                                        }
+                                                    }
+                                                    ctx_bg.request_repaint();
+                                                });
+                                            }
+                                        }
+                                    }
                                 }
-                                if let Some(acc) = acc_opt {
-                                    if let Ok(client) = build_client_for_instance(
-                                        &storage,
-                                        &keyring,
-                                        embedded_api_key.as_deref(),
-                                        &acc.instance_id,
-                                    )
-                                    .await
+                            }
+                            AppCommand::LoadChatPage { account_id, filter } => {
+                                // Halaman Arsip/Channel: paginasi overview
+                                // berfilter sampai habis (maks 25x200),
+                                // upsert ke storage, rekonsiliasi bendera
+                                // lokal yang sudah tidak ada di hasil, lalu
+                                // kirim subset dari storage ke UI.
+                                let acc_opt = find_account(&storage, &account_id).await;
+                                let Some(acc) = acc_opt else {
+                                    emit(AppEvent::ChatPageLoadFailed {
+                                        filter,
+                                        error: "Akun tidak ditemukan; halaman tidak dapat dimuat."
+                                            .into(),
+                                    });
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::ChatPageLoadFailed {
+                                            filter,
+                                            error: format!(
+                                                "Klien engine tidak tersedia; halaman tidak dapat dimuat: {e}"
+                                            ),
+                                        });
+                                        continue;
+                                    }
+                                };
+                                let mut keep_ids: HashSet<String> = HashSet::new();
+                                let mut offset = 0usize;
+                                let mut truncated = false;
+                                let mut failure: Option<String> = None;
+                                for page_idx in 0..25 {
+                                    match client
+                                        .list_chats_page(
+                                            &account_id,
+                                            &acc.session_name,
+                                            200,
+                                            offset,
+                                            Some(filter.as_engine_param()),
+                                        )
+                                        .await
                                     {
-                                        let evt_tx_bg = evt_tx.clone();
-                                        let ctx_bg = ctx.clone();
-                                        let sess = acc.session_name.clone();
-                                        tokio::spawn(async move {
-                                            match client.list_statuses(&sess).await {
-                                                Ok(list) => {
-                                                    let _ = evt_tx_bg
-                                                        .send(AppEvent::StatusesLoaded(list));
+                                        Ok(page) => {
+                                            let n = page.len();
+                                            for c in &page {
+                                                keep_ids.insert(c.chat_id.clone());
+                                                let _ = storage.upsert_chat(c).await;
+                                            }
+                                            offset += n;
+                                            if n < 200 {
+                                                break;
+                                            }
+                                            if page_idx == 24 {
+                                                truncated = true;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            failure = Some(format!(
+                                                "Gagal memuat halaman dari engine: {e}"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(error) = failure {
+                                    emit(AppEvent::ChatPageLoadFailed { filter, error });
+                                    continue;
+                                }
+                                if !truncated {
+                                    // Bendera lokal yang tidak ada di hasil
+                                    // otoritatif berarti sudah unarchive /
+                                    // leave-channel di perangkat lain.
+                                    let mut stale: Vec<String> = Vec::new();
+                                    let mut local_offset = 0i64;
+                                    loop {
+                                        match storage
+                                            .list_chats_filtered(
+                                                &account_id,
+                                                filter,
+                                                200,
+                                                local_offset,
+                                            )
+                                            .await
+                                        {
+                                            Ok(page) => {
+                                                let n = page.len() as i64;
+                                                for c in page {
+                                                    if !keep_ids.contains(&c.chat_id) {
+                                                        stale.push(c.chat_id);
+                                                    }
                                                 }
-                                                Err(e) => {
-                                                    let _ = evt_tx_bg.send(AppEvent::Error(
-                                                        format!("Gagal memuat status: {e}"),
-                                                    ));
+                                                local_offset += n;
+                                                if n < 200 {
+                                                    break;
                                                 }
                                             }
-                                            ctx_bg.request_repaint();
-                                        });
-                                    } else {
-                                        emit(AppEvent::Error(
-                                            "Klien engine tidak tersedia; status tidak dapat dimuat.".into(),
-                                        ));
+                                            Err(_) => break,
+                                        }
                                     }
+                                    for chat_id in stale {
+                                        match filter {
+                                            ChatListFilter::Archived => {
+                                                let _ = storage
+                                                    .set_chat_archived(&account_id, &chat_id, false)
+                                                    .await;
+                                            }
+                                            ChatListFilter::Channels => {
+                                                let _ = storage
+                                                    .set_chat_channel(&account_id, &chat_id, false)
+                                                    .await;
+                                            }
+                                            ChatListFilter::All => {}
+                                        }
+                                    }
+                                }
+                                let mut chats: Vec<Chat> = Vec::new();
+                                let mut local_failed = false;
+                                let mut local_offset = 0i64;
+                                loop {
+                                    match storage
+                                        .list_chats_filtered(&account_id, filter, 200, local_offset)
+                                        .await
+                                    {
+                                        Ok(page) => {
+                                            let n = page.len() as i64;
+                                            chats.extend(page);
+                                            local_offset += n;
+                                            if n < 200 || chats.len() >= 5000 {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            emit(AppEvent::ChatPageLoadFailed {
+                                                filter,
+                                                error: format!(
+                                                    "Gagal membaca cache lokal halaman: {e}"
+                                                ),
+                                            });
+                                            chats.clear();
+                                            local_failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !local_failed {
+                                    emit(AppEvent::ChatPageLoaded {
+                                        account_id,
+                                        filter,
+                                        chats,
+                                        truncated,
+                                    });
                                 }
                             }
                             AppCommand::LoadStickers { account_id } => {
@@ -2126,8 +2377,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 )));
                             }
                             AppCommand::LoadSecurityEvents => {
-                                let evs = storage.list_security_events(50).await.unwrap_or_default();
-                                emit(AppEvent::SecurityEventsLoaded(evs));
+                                match storage.list_security_events(50).await {
+                                    Ok(evs) => emit(AppEvent::SecurityEventsLoaded(evs)),
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Gagal memuat kejadian keamanan: {e}"
+                                    ))),
+                                }
                             }
                             AppCommand::FetchGroupInfo {
                                 account_id,
@@ -2244,7 +2499,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        if let Err(e) = client
+                                        // synced=false dari engine adalah
+                                        // kegagalan jujur, bukan sukses diam.
+                                        match client
                                             .sync_chat_state(
                                                 &acc.session_name,
                                                 &chat_id,
@@ -2252,9 +2509,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             )
                                             .await
                                         {
-                                            emit(AppEvent::Error(format!(
+                                            Ok(true) => {}
+                                            Ok(false) => emit(AppEvent::Error(
+                                                "Sinkronisasi arsip ke engine gagal: engine menolak app-state.".into(),
+                                            )),
+                                            Err(e) => emit(AppEvent::Error(format!(
                                                 "Sinkronisasi arsip ke engine gagal: {e}"
-                                            )));
+                                            ))),
                                         }
                                     } else {
                                         emit(AppEvent::Error("Sinkronisasi arsip tidak dilakukan: klien engine tidak tersedia.".into()));
@@ -2307,7 +2568,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        if let Err(e) = client
+                                        // synced=false dari engine adalah
+                                        // kegagalan jujur, bukan sukses diam.
+                                        match client
                                             .sync_chat_state(
                                                 &acc.session_name,
                                                 &chat_id,
@@ -2315,9 +2578,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             )
                                             .await
                                         {
-                                            emit(AppEvent::Error(format!(
+                                            Ok(true) => {}
+                                            Ok(false) => emit(AppEvent::Error(
+                                                "Sinkronisasi bisu ke engine gagal: engine menolak app-state.".into(),
+                                            )),
+                                            Err(e) => emit(AppEvent::Error(format!(
                                                 "Sinkronisasi bisu ke engine gagal: {e}"
-                                            )));
+                                            ))),
                                         }
                                     } else {
                                         emit(AppEvent::Error("Sinkronisasi bisu tidak dilakukan: klien engine tidak tersedia.".into()));
@@ -2354,7 +2621,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     )
                                     .await
                                     {
-                                        if let Err(e) = client
+                                        // synced=false dari engine adalah
+                                        // kegagalan jujur, bukan sukses diam.
+                                        match client
                                             .sync_chat_state(
                                                 &acc.session_name,
                                                 &chat_id,
@@ -2362,9 +2631,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                             )
                                             .await
                                         {
-                                            emit(AppEvent::Error(format!(
+                                            Ok(true) => {}
+                                            Ok(false) => emit(AppEvent::Error(
+                                                "Sinkronisasi semat ke engine gagal: engine menolak app-state.".into(),
+                                            )),
+                                            Err(e) => emit(AppEvent::Error(format!(
                                                 "Sinkronisasi semat ke engine gagal: {e}"
-                                            )));
+                                            ))),
                                         }
                                     } else {
                                         emit(AppEvent::Error("Sinkronisasi semat tidak dilakukan: klien engine tidak tersedia.".into()));
@@ -2783,11 +3056,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     .await;
                             }
                             AppCommand::LoadAssistantAudit { account_id } => {
-                                let rows = storage
-                                    .list_ai_audit(&account_id, 100)
-                                    .await
-                                    .unwrap_or_default();
-                                emit(AppEvent::AssistantAuditLoaded(rows));
+                                match storage.list_ai_audit(&account_id, 100).await {
+                                    Ok(rows) => emit(AppEvent::AssistantAuditLoaded(rows)),
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Gagal memuat log audit asisten: {e}"
+                                    ))),
+                                }
                             }
                             AppCommand::ClearAssistantAudit { account_id } => {
                                 let _ = storage.clear_ai_audit(&account_id).await;
@@ -2800,11 +3074,12 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 ));
                             }
                             AppCommand::LoadCalls { account_id } => {
-                                let rows = storage
-                                    .list_calls(&account_id, 100)
-                                    .await
-                                    .unwrap_or_default();
-                                emit(AppEvent::CallsLoaded(rows));
+                                match storage.list_calls(&account_id, 100).await {
+                                    Ok(rows) => emit(AppEvent::CallsLoaded(rows)),
+                                    Err(e) => emit(AppEvent::CallsLoadFailed(format!(
+                                        "Gagal memuat riwayat panggilan: {e}"
+                                    ))),
+                                }
                             }
                             AppCommand::SaveCallRecord { record } => {
                                 let acc_id = record.account_id.clone();
@@ -2926,6 +3201,18 @@ async fn handle_waha_ws_event<F>(
     let event_id = env.dedupe_event_id();
     let now_ts = Utc::now().timestamp();
 
+    // Status live dari backend mana pun tidak boleh jadi chat semu
+    // status@broadcast di daftar chat (issue 3); halaman Status saja
+    // yang dimuat ulang.
+    if matches!(env.event.as_str(), "message" | "message.any") {
+        let from = env.payload.get("from").and_then(|v| v.as_str());
+        let to = env.payload.get("to").and_then(|v| v.as_str());
+        if from == Some("status@broadcast") || to == Some("status@broadcast") {
+            emit(AppEvent::StatusPageStale { account_id });
+            return;
+        }
+    }
+
     match env.event.as_str() {
         "message" | "message.any" => {
             if let Ok(dto) = serde_json::from_value::<MessageDto>(env.payload) {
@@ -3028,6 +3315,65 @@ async fn handle_waha_ws_event<F>(
                     status: status.to_string(),
                 });
             }
+        }
+        "chat.state" => {
+            // Bendera berubah dari HP/perangkat lain (issue 3):
+            // perbarui storage lokal lalu beri tahu UI.
+            let chat_id = env
+                .payload
+                .get("chatId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if chat_id.is_empty() {
+                return;
+            }
+            let archived = env.payload.get("archived").and_then(|v| v.as_bool());
+            let pinned = env.payload.get("pinned").and_then(|v| v.as_bool());
+            let is_channel = env.payload.get("isChannel").and_then(|v| v.as_bool());
+            let unread_count = env.payload.get("unreadCount").and_then(|v| v.as_i64());
+            let muted_until = env.payload.get("mutedUntil").and_then(|v| v.as_i64()).map(
+                |v| if v == 0 { None } else { Some(v) },
+            );
+            if let Some(v) = archived {
+                let _ = storage.set_chat_archived(&account_id, &chat_id, v).await;
+            }
+            if let Some(v) = pinned {
+                let _ = storage.set_chat_pinned(&account_id, &chat_id, v).await;
+            }
+            if let Some(v) = is_channel {
+                let _ = storage.set_chat_channel(&account_id, &chat_id, v).await;
+            }
+            if let Some(v) = muted_until {
+                let _ = storage.set_chat_muted(&account_id, &chat_id, v).await;
+            }
+            emit(AppEvent::ChatFlagsChanged {
+                account_id,
+                chat_id,
+                archived,
+                pinned,
+                muted_until,
+                is_channel,
+                unread_count,
+            });
+        }
+        "chat.flags.synced" => {
+            emit(AppEvent::ChatFlagsSynced { account_id });
+        }
+        "status.updated" => {
+            emit(AppEvent::StatusPageStale { account_id });
+        }
+        "channel.updated" => {
+            let chat_id = env
+                .payload
+                .get("chatId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            emit(AppEvent::ChannelPageStale {
+                account_id,
+                chat_id,
+            });
         }
         _ => {}
     }

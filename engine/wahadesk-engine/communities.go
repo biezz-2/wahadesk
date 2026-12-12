@@ -747,6 +747,16 @@ func (e *Engine) onNewsletterJoin(r *SessionRunner, evt *events.NewsletterJoin) 
 		VALUES (?, ?, ?, 0, 0, '', 1)
 		ON CONFLICT(session_name, chat_id) DO UPDATE SET name = CASE WHEN excluded.name = 'Saluran WhatsApp' AND chats.name NOT LIKE '%@%' AND chats.name != '' THEN chats.name ELSE excluded.name END, is_channel = 1
 	`, r.name, nid, nname)
+	fields := map[string]any{"isChannel": true}
+	if evt.ViewerMeta != nil {
+		var mutedUntil int64
+		if evt.ViewerMeta.Mute == types.NewsletterMuteOn {
+			mutedUntil = -1
+		}
+		e.updateChatFlagColumns(r.name, nid, map[string]int64{"muted_until": mutedUntil})
+		fields["mutedUntil"] = mutedUntil
+	}
+	e.broadcastChatState(r, nid, fields)
 	e.broadcast(wsEnvelope{
 		ID:      fmt.Sprintf("newsletter-join-%s-%d", r.name, time.Now().UnixNano()),
 		Event:   "history.synced",
@@ -761,6 +771,7 @@ func (e *Engine) onNewsletterLeave(r *SessionRunner, evt *events.NewsletterLeave
 		return
 	}
 	_, _ = e.cacheDB.Exec(`DELETE FROM chats WHERE session_name = ? AND chat_id = ? AND is_channel = 1`, r.name, nid)
+	e.broadcastChatState(r, nid, map[string]any{"isChannel": false})
 	e.broadcast(wsEnvelope{
 		ID:      fmt.Sprintf("newsletter-leave-%s-%d", r.name, time.Now().UnixNano()),
 		Event:   "history.synced",

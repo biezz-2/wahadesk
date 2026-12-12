@@ -1,10 +1,14 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
+	"time"
 
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
@@ -84,5 +88,150 @@ func TestCapabilitiesEndpointReturnsEmbeddedFlags(t *testing.T) {
 	}
 	if caps["remote_waha"] {
 		t.Fatalf("embedded engine must not report remote_waha=true")
+	}
+}
+
+func testEngineWithCache(t *testing.T) *Engine {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := initCacheSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	return &Engine{
+		cacheDB:  db,
+		sessions: map[string]*SessionRunner{"default": {name: "default"}},
+	}
+}
+
+func overviewIDs(t *testing.T, eng *Engine, query string) ([]string, int) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/default/chats/overview?"+query, nil)
+	rec := httptest.NewRecorder()
+	eng.handleSessionScopedRoutes(rec, req)
+	if rec.Code != http.StatusOK {
+		return nil, rec.Code
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(out))
+	for _, row := range out {
+		ids = append(ids, row["id"].(string))
+	}
+	return ids, rec.Code
+}
+
+// Issue 3: arsip/channel lama tidak terdorong jendela 200 teratas
+// karena overview berfilter memuat subset-nya sendiri.
+func TestOverviewFilterArchivedAndChannel(t *testing.T) {
+	eng := testEngineWithCache(t)
+	for i := 0; i < 210; i++ {
+		_, err := eng.cacheDB.Exec(
+			`INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body)
+			 VALUES ('default', ?, ?, 0, ?, '')`,
+			fmt.Sprintf("6280000000%03d@s.whatsapp.net", i), fmt.Sprintf("Kontak %d", i), 10000+i)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = eng.cacheDB.Exec(
+		`INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, muted_until)
+		 VALUES ('default', '6280000000999@s.whatsapp.net', 'Arsip Lama', 0, 1, '', 1, -1)`)
+	_, _ = eng.cacheDB.Exec(
+		`INSERT INTO chats (session_name, chat_id, name, unread_count, last_message_ts, last_message_body, is_channel)
+		 VALUES ('default', '120363000000000001@newsletter', 'Channel Sepi', 0, 0, '', 1)`)
+
+	top, code := overviewIDs(t, eng, "limit=200&offset=0")
+	if code != http.StatusOK || len(top) != 200 {
+		t.Fatalf("overview utama: code=%d len=%d", code, len(top))
+	}
+	archived, code := overviewIDs(t, eng, "filter=archived&limit=200&offset=0")
+	if code != http.StatusOK || len(archived) != 1 || archived[0] != "6280000000999@s.whatsapp.net" {
+		t.Fatalf("filter archived: code=%d ids=%v", code, archived)
+	}
+	channels, code := overviewIDs(t, eng, "filter=channel&limit=200&offset=0")
+	if code != http.StatusOK || len(channels) != 1 || channels[0] != "120363000000000001@newsletter" {
+		t.Fatalf("filter channel: code=%d ids=%v", code, channels)
+	}
+	if _, code := overviewIDs(t, eng, "filter=ngawur"); code != http.StatusBadRequest {
+		t.Fatalf("filter tidak dikenal harus 400, dapat %d", code)
+	}
+	// Paginasi stabil: halaman kedua tidak mengulang halaman pertama.
+	page2, _ := overviewIDs(t, eng, "limit=200&offset=200")
+	seen := map[string]bool{}
+	for _, id := range top {
+		seen[id] = true
+	}
+	for _, id := range page2 {
+		if seen[id] {
+			t.Fatalf("paginasi mengulang %s", id)
+		}
+	}
+	if len(page2) != 12 {
+		t.Fatalf("halaman kedua harus 12 baris, dapat %d", len(page2))
+	}
+}
+
+// Issue 3: status >24 jam tidak tampil; yang masih berlaku tampil.
+func TestStatusesFilteredTo24Hours(t *testing.T) {
+	eng := testEngineWithCache(t)
+	now := time.Now().Unix()
+	for _, row := range []struct {
+		id string
+		ts int64
+	}{
+		{"baru", now - 3600},
+		{"tepat-24jam", now - 24*3600 + 60},
+		{"lama", now - 25*3600},
+	} {
+		_, err := eng.cacheDB.Exec(
+			`INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, timestamp)
+			 VALUES ('default', ?, 'status@broadcast', '6280000000001@s.whatsapp.net', 'status@broadcast', 0, 'isi', 'text', ?)`,
+			row.id, row.ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/default/statuses?limit=100&offset=0", nil)
+	rec := httptest.NewRecorder()
+	eng.handleSessionScopedRoutes(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("statuses code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("harus 2 status <24 jam, dapat %d: %v", len(out), out)
+	}
+}
+
+func TestMuteConversions(t *testing.T) {
+	if got := mutedUntilFromMuteAction(false, 123); got != 0 {
+		t.Fatalf("unmute = %d", got)
+	}
+	if got := mutedUntilFromMuteAction(true, -1); got != -1 {
+		t.Fatalf("mute selamanya = %d", got)
+	}
+	if got := mutedUntilFromMuteAction(true, 1700000000000); got != 1700000000 {
+		t.Fatalf("mute ms->detik = %d", got)
+	}
+	if got := normalizeHistoryMuteEndTime(0); got != 0 {
+		t.Fatalf("history 0 = %d", got)
+	}
+	if got := normalizeHistoryMuteEndTime(1700000000); got != 1700000000 {
+		t.Fatalf("history detik = %d", got)
+	}
+	if got := normalizeHistoryMuteEndTime(1700000000000); got != 1700000000 {
+		t.Fatalf("history ms = %d", got)
+	}
+	if got := normalizeHistoryMuteEndTime(^uint64(0)); got != -1 {
+		t.Fatalf("history sentinel = %d", got)
 	}
 }

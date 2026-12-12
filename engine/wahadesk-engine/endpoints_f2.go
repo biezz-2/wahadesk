@@ -422,34 +422,47 @@ func (e *Engine) handleChatState(w http.ResponseWriter, r *http.Request, sr *Ses
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	// Cache bendera hanya diperbarui SETELAH SendAppState berhasil;
+	// sebelumnya cache berubah walau sync gagal sehingga overview
+	// berikutnya mengembalikan bendera yang salah (issue 3).
 	var patch appstate.PatchInfo
+	var applyCache func()
+	chatID := jid.ToNonAD().String()
 	switch req.Action {
 	case "mute":
+		var mutedUntil int64
 		if req.MutedUntil == nil {
 			patch = appstate.BuildMute(jid, false, 0)
+			mutedUntil = 0
 		} else if *req.MutedUntil < 0 {
 			patch = appstate.BuildMute(jid, true, 0)
+			mutedUntil = -1
 		} else {
-			patch = appstate.BuildMuteAbs(jid, true, req.MutedUntil)
+			// Domain app memakai detik Unix; BuildMuteAbs mengharapkan
+			// milidetik (sama seperti MuteAction). Konversi di sini.
+			muteEndMs := *req.MutedUntil * 1000
+			patch = appstate.BuildMuteAbs(jid, true, &muteEndMs)
+			mutedUntil = *req.MutedUntil
+		}
+		applyCache = func() {
+			e.updateChatFlagColumns(sr.name, chatID, map[string]int64{"muted_until": mutedUntil})
 		}
 	case "pin":
 		patch = appstate.BuildPin(jid, req.Pinned)
-		pinInt := 0
-		if req.Pinned {
-			pinInt = 1
+		applyCache = func() {
+			e.updateChatFlagColumns(sr.name, chatID, map[string]int64{"is_pinned": boolToInt64(req.Pinned)})
 		}
-		_, _ = e.cacheDB.Exec(`UPDATE chats SET is_pinned = ? WHERE session_name = ? AND chat_id = ?`, pinInt, sr.name, jid.ToNonAD().String())
 	case "archive":
 		patch = appstate.BuildArchive(jid, req.Archived, time.Time{}, nil)
-		archInt := 0
-		if req.Archived {
-			archInt = 1
+		applyCache = func() {
+			e.updateChatFlagColumns(sr.name, chatID, map[string]int64{"is_archived": boolToInt64(req.Archived)})
 		}
-		_, _ = e.cacheDB.Exec(`UPDATE chats SET is_archived = ? WHERE session_name = ? AND chat_id = ?`, archInt, sr.name, jid.ToNonAD().String())
 	case "mark_read":
 		patch = appstate.BuildMarkChatAsRead(jid, req.Read, time.Time{}, nil)
 		if req.Read {
-			_, _ = e.cacheDB.Exec(`UPDATE chats SET unread_count = 0 WHERE session_name = ? AND chat_id = ?`, sr.name, jid.ToNonAD().String())
+			applyCache = func() {
+				e.updateChatFlagColumns(sr.name, chatID, map[string]int64{"unread_count": 0})
+			}
 		}
 	case "star_message":
 		patch = appstate.BuildStar(jid, types.EmptyJID, req.MessageID, false, req.Starred)
@@ -465,6 +478,9 @@ func (e *Engine) handleChatState(w http.ResponseWriter, r *http.Request, sr *Ses
 	if err := sr.client.SendAppState(ctx, patch); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"synced": false, "error": err.Error()})
 		return
+	}
+	if applyCache != nil {
+		applyCache()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"synced": true})
 }

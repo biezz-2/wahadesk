@@ -1,8 +1,9 @@
 use eframe::egui;
 
-use crate::app_state::WahaDeskApp;
+use crate::app_state::{PageLoadState, WahaDeskApp};
 use crate::theme::{
-    font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_GREEN,
+    font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_DANGER,
+    ACCENT_GREEN,
     ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_INPUT, BG_NAV_RAIL,
     BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W, TEXT_BRIGHT,
     TEXT_PRIMARY, TEXT_SECONDARY,
@@ -419,7 +420,31 @@ impl WahaDeskApp {
                                 .inner_margin(egui::Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(rich_medium("Saluran (Channels)", 15.5, TEXT_BRIGHT));
+                                    ui.horizontal(|ui| {
+                                        ui.label(rich_medium(
+                                            "Saluran (Channels)",
+                                            15.5,
+                                            TEXT_BRIGHT,
+                                        ));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::Refresh,
+                                                    15.0,
+                                                    egui::vec2(30.0, 30.0),
+                                                    TEXT_BRIGHT,
+                                                    BG_HOVER_SUBTLE,
+                                                    "Muat ulang saluran",
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.begin_tab_load(NavTab::Channels);
+                                                }
+                                            },
+                                        );
+                                    });
                                     let channel_total = self
                                         .chats
                                         .iter()
@@ -441,6 +466,29 @@ impl WahaDeskApp {
                                         12.0,
                                         TEXT_SECONDARY,
                                     ));
+                                    match self.channels_page_state.clone() {
+                                        PageLoadState::Loading | PageLoadState::Idle => {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(rich_regular(
+                                                    "Memuat saluran yang Anda ikuti...",
+                                                    12.0,
+                                                    TEXT_SECONDARY,
+                                                ));
+                                            });
+                                        }
+                                        PageLoadState::Failed(err) => {
+                                            ui.label(rich_regular(
+                                                format!("Gagal memuat saluran: {err}"),
+                                                12.0,
+                                                ACCENT_DANGER,
+                                            ));
+                                            if ui.button("Coba lagi").clicked() {
+                                                self.begin_tab_load(NavTab::Channels);
+                                            }
+                                        }
+                                        PageLoadState::Loaded => {}
+                                    }
                                 });
                         });
                 } else {
@@ -586,8 +634,9 @@ impl WahaDeskApp {
                     .filter(|(_, c)| {
                         // Saluran hanya di tab Saluran (tidak bila
                         // terarsip); filter lain mengecualikannya.
-                        let is_channel =
-                            c.is_channel || c.chat_id.ends_with("@newsletter");
+                        // Bendera saja: channel yang sudah ditinggalkan
+                        // (is_channel=false) tidak hidup lagi oleh suffix.
+                        let is_channel = c.is_channel;
                         let matches_tab = match self.nav_tab {
                             NavTab::Archived => c.is_archived,
                             NavTab::Channels => !c.is_archived && is_channel,
@@ -639,6 +688,27 @@ impl WahaDeskApp {
                     should_show_status_banner(&self.engine_health, self.unhealthy_since, now_secs);
                 let banner_reserve = if banner_visible { 68.0 } else { 0.0 };
                 let list_h = (ui.available_height() - banner_reserve).max(120.0);
+
+                if visible_indices.is_empty()
+                    && self.nav_tab == NavTab::Channels
+                    && self.channels_page_state == PageLoadState::Loaded
+                    && self.search_query.trim().is_empty()
+                {
+                    ui.add_space(48.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(rich_regular(
+                            "Anda belum mengikuti saluran WhatsApp.",
+                            13.5,
+                            TEXT_SECONDARY,
+                        ));
+                        ui.add_space(6.0);
+                        ui.label(rich_regular(
+                            "Saluran yang Anda ikuti di ponsel akan muncul di sini.",
+                            12.0,
+                            TEXT_SECONDARY,
+                        ));
+                    });
+                }
 
                 let now_ts = chrono::Local::now().timestamp();
                 let mut clicked_chat_id: Option<String> = None;

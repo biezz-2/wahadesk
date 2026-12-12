@@ -1,3 +1,4 @@
+use crate::app_state::PageLoadState;
 use crate::theme::*;
 use crate::ui::avatar::draw_circle_avatar;
 use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
@@ -60,6 +61,48 @@ pub const STATUS_BG_PRESETS: &[(&str, egui::Color32)] = &[
 
 pub const STATUS_AUTO_ADVANCE_SECS: f32 = 5.0;
 
+/// Satu baris daftar Status per pengirim (issue 3): status-status
+/// seorang kontak tidak lagi tampil sebagai baris terpisah.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusSenderRow {
+    /// Indeks item yang ditampilkan di baris (status terbaru grup).
+    pub display_idx: usize,
+    /// Indeks yang dibuka viewer (status belum dilihat pertama,
+    /// atau yang terbaru bila semua sudah dilihat).
+    pub open_idx: usize,
+    pub count: usize,
+    pub all_viewed: bool,
+}
+
+pub fn status_sender_rows(statuses: &[StatusItem]) -> Vec<StatusSenderRow> {
+    let mut order: Vec<String> = Vec::new();
+    let mut rows: HashMap<String, StatusSenderRow> = HashMap::new();
+    for (idx, st) in statuses.iter().enumerate() {
+        let entry = rows.entry(st.sender_jid.clone()).or_insert_with(|| {
+            order.push(st.sender_jid.clone());
+            StatusSenderRow {
+                display_idx: idx,
+                open_idx: idx,
+                count: 0,
+                all_viewed: true,
+            }
+        });
+        entry.count += 1;
+        entry.display_idx = idx;
+        if !st.viewed {
+            if entry.all_viewed {
+                entry.open_idx = idx;
+            }
+            entry.all_viewed = false;
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|sender| rows.remove(&sender))
+        .collect()
+}
+
+
 /// F6-03: Deterministic timer step for the 5-second status viewer auto-advance (tested in unit tests).
 pub fn step_status_timer(
     active_idx: &mut Option<usize>,
@@ -96,6 +139,7 @@ pub fn render_status_sidebar(
     avatar_textures: &HashMap<String, egui::TextureHandle>,
     my_name: &str,
     my_last_status_time: Option<&str>,
+    page_state: &PageLoadState,
 ) -> StatusSidebarAction {
     let mut action = StatusSidebarAction::None;
 
@@ -154,11 +198,7 @@ pub fn render_status_sidebar(
             });
         });
 
-    // Count status segments per contact for segmented ring rendering
-    let mut seg_counts: HashMap<&str, usize> = HashMap::new();
-    for st in statuses {
-        *seg_counts.entry(st.sender_jid.as_str()).or_insert(0) += 1;
-    }
+    let sender_rows = status_sender_rows(statuses);
 
     egui::ScrollArea::vertical()
         .id_salt("figcraft_status_list")
@@ -214,26 +254,54 @@ pub fn render_status_sidebar(
                 ACCENT_TEAL,
             );
 
+            match page_state {
+                PageLoadState::Loading | PageLoadState::Idle => {
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        ui.spinner();
+                        ui.label(rich_regular("Memuat status...", 13.0, TEXT_SECONDARY));
+                    });
+                }
+                PageLoadState::Failed(err) => {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(rich_regular(
+                            format!("Gagal memuat status: {err}"),
+                            13.0,
+                            ACCENT_DANGER,
+                        ));
+                        ui.add_space(8.0);
+                        if ui.button("Coba lagi").clicked() {
+                            action = StatusSidebarAction::Refresh;
+                        }
+                    });
+                }
+                PageLoadState::Loaded => {}
+            }
+
             if statuses.is_empty() {
-                ui.add_space(28.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(rich_regular(
-                        "Belum ada pembaruan status dari kontak Anda",
-                        13.5,
-                        TEXT_SECONDARY,
-                    ));
-                    ui.add_space(6.0);
-                    ui.label(rich_regular(
-                        "Status WhatsApp baru akan muncul otomatis di sini.",
-                        12.0,
-                        TEXT_DIM,
-                    ));
-                });
+                if matches!(page_state, PageLoadState::Loaded) {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(rich_regular(
+                            "Belum ada pembaruan status dari kontak Anda",
+                            13.5,
+                            TEXT_SECONDARY,
+                        ));
+                        ui.add_space(6.0);
+                        ui.label(rich_regular(
+                            "Hanya status berumur kurang dari 24 jam yang tampil; status baru muncul saat diterima perangkat ini.",
+                            12.0,
+                            TEXT_DIM,
+                        ));
+                    });
+                }
             } else {
-                for (idx, st) in statuses.iter().enumerate().filter(|(_, s)| !s.viewed) {
-                    let segs = *seg_counts.get(st.sender_jid.as_str()).unwrap_or(&1);
-                    if status_row(ui, st, avatar_textures.get(&st.sender_jid), true, segs) {
-                        action = StatusSidebarAction::OpenStatus(idx);
+                for row in sender_rows.iter().filter(|r| !r.all_viewed) {
+                    let st = &statuses[row.display_idx];
+                    if status_row(ui, st, avatar_textures.get(&st.sender_jid), true, row.count) {
+                        action = StatusSidebarAction::OpenStatus(row.open_idx);
                     }
                 }
 
@@ -249,10 +317,10 @@ pub fn render_status_sidebar(
                     TEXT_SECONDARY,
                 );
 
-                for (idx, st) in statuses.iter().enumerate().filter(|(_, s)| s.viewed) {
-                    let segs = *seg_counts.get(st.sender_jid.as_str()).unwrap_or(&1);
-                    if status_row(ui, st, avatar_textures.get(&st.sender_jid), false, segs) {
-                        action = StatusSidebarAction::OpenStatus(idx);
+                for row in sender_rows.iter().filter(|r| r.all_viewed) {
+                    let st = &statuses[row.display_idx];
+                    if status_row(ui, st, avatar_textures.get(&st.sender_jid), false, row.count) {
+                        action = StatusSidebarAction::OpenStatus(row.open_idx);
                     }
                 }
             }
@@ -913,5 +981,37 @@ mod tests {
         }
         assert!(advanced);
         assert_eq!(idx, Some(1));
+    }
+    #[test]
+    fn status_sender_rows_group_per_sender() {
+        // Issue 3: satu baris per pengirim; buka dari belum-dilihat
+        // pertama; grup semua-dilihat terpisah.
+        let mk = |id: &str, sender: &str, viewed: bool| StatusItem {
+            id: id.into(),
+            sender_jid: sender.into(),
+            name: sender.into(),
+            timestamp_label: String::new(),
+            caption: String::new(),
+            msg_type: "text".into(),
+            media_path: None,
+            accent: egui::Color32::BLACK,
+            viewed,
+        };
+        // Urutan sesudah group_status_items: grup A lama->baru, lalu B.
+        let items = vec![
+            mk("a1", "a@s.whatsapp.net", true),
+            mk("a2", "a@s.whatsapp.net", false),
+            mk("a3", "a@s.whatsapp.net", false),
+            mk("b1", "b@s.whatsapp.net", true),
+        ];
+        let rows = status_sender_rows(&items);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].count, 3);
+        assert_eq!(rows[0].display_idx, 2);
+        assert_eq!(rows[0].open_idx, 1);
+        assert!(!rows[0].all_viewed);
+        assert_eq!(rows[1].count, 1);
+        assert!(rows[1].all_viewed);
+        assert_eq!(rows[1].open_idx, 3);
     }
 }

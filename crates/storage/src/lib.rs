@@ -16,6 +16,27 @@ use wahadesk_core::{
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
 pub const MAX_PAGE_SIZE: i64 = 200;
 
+/// Filter halaman daftar chat (issue 3). Halaman Arsip/Channel memuat
+/// subset-nya sendiri dari engine + storage, bukan memfilter jendela
+/// 200 chat teratas yang bisa menyembunyikan arsip/channel lama.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatListFilter {
+    All,
+    Archived,
+    Channels,
+}
+
+impl ChatListFilter {
+    /// Nilai parameter `filter` overview engine.
+    pub fn as_engine_param(self) -> &'static str {
+        match self {
+            ChatListFilter::All => "all",
+            ChatListFilter::Archived => "archived",
+            ChatListFilter::Channels => "channel",
+        }
+    }
+}
+
 /// F2-02: 7 default local labels matching Screen 13 (`13_filter_daftar_label.png`).
 pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Pesanan baru", "#53A6FD"),
@@ -414,6 +435,11 @@ impl Storage {
         })
     }
 
+    /// Upsert chat dari overview engine. Bendera tersinkron
+    /// (arsip/pin/channel/mute) otoritatif dari engine sehingga bisa
+    /// turun (unarchive/unpin/unmute dari HP tercermin); bendera lokal
+    /// murni (favorit/kunci) dipertahankan dengan MAX karena engine
+    /// tidak mengenalnya (issue 3).
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), StorageError> {
         let mut tx = self.pool.begin().await?;
         // Merge legacy LID-keyed copy into canonical PN chat (issue 1).
@@ -451,11 +477,11 @@ impl Storage {
                last_message_ts = MAX(COALESCE(chats.last_message_ts, 0), COALESCE(excluded.last_message_ts, 0)),
                last_message_preview = COALESCE(excluded.last_message_preview, chats.last_message_preview),
                picture_ref = COALESCE(excluded.picture_ref, chats.picture_ref),
-               is_archived = MAX(chats.is_archived, excluded.is_archived),
-               is_pinned = MAX(chats.is_pinned, excluded.is_pinned),
-               is_channel = MAX(chats.is_channel, excluded.is_channel),
+               is_archived = excluded.is_archived,
+               is_pinned = excluded.is_pinned,
+               is_channel = excluded.is_channel,
                is_favorite = MAX(chats.is_favorite, excluded.is_favorite),
-               muted_until = COALESCE(excluded.muted_until, chats.muted_until),
+               muted_until = excluded.muted_until,
                is_locked = MAX(chats.is_locked, excluded.is_locked),
                community_jid = COALESCE(excluded.community_jid, chats.community_jid),
                community_name = COALESCE(excluded.community_name, chats.community_name),
@@ -665,21 +691,41 @@ impl Storage {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Chat>, StorageError> {
+        self.list_chats_filtered(account_id, ChatListFilter::All, limit, offset)
+            .await
+    }
+
+    /// Daftar chat per halaman (Arsip/Channel) dengan predikat bendera
+    /// di SQL, bukan filter di memori atas jendela 200 teratas
+    /// (issue 3). Urutan stabil (chat_id sebagai tiebreak) agar
+    /// paginasi offset tidak melewatkan/menggandakan baris.
+    pub async fn list_chats_filtered(
+        &self,
+        account_id: &str,
+        filter: ChatListFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Chat>, StorageError> {
         let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
         let safe_offset = offset.max(0);
-
-        let rows = sqlx::query(
+        let predicate = match filter {
+            ChatListFilter::All => "",
+            ChatListFilter::Archived => " AND is_archived = 1",
+            ChatListFilter::Channels => " AND is_channel = 1 AND is_archived = 0",
+        };
+        let sql = format!(
             "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement
              FROM chats
-             WHERE account_id = ?1
-             ORDER BY is_pinned DESC, COALESCE(last_message_ts, 0) DESC, name ASC
-             LIMIT ?2 OFFSET ?3",
-        )
-        .bind(account_id)
-        .bind(capped_limit)
-        .bind(safe_offset)
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE account_id = ?1 AND chat_id != 'status@broadcast'{predicate}
+             ORDER BY is_pinned DESC, COALESCE(last_message_ts, 0) DESC, name ASC, chat_id ASC
+             LIMIT ?2 OFFSET ?3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(account_id)
+            .bind(capped_limit)
+            .bind(safe_offset)
+            .fetch_all(&self.pool)
+            .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -747,6 +793,21 @@ impl Storage {
             .bind(account_id)
             .bind(chat_id)
             .bind(if is_pinned { 1i64 } else { 0i64 })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_channel(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        is_channel: bool,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET is_channel = ?3 WHERE account_id = ?1 AND chat_id = ?2")
+            .bind(account_id)
+            .bind(chat_id)
+            .bind(if is_channel { 1i64 } else { 0i64 })
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -3233,5 +3294,121 @@ mod tests {
             .unwrap()
             .expect("chat row remains");
         assert!(sub.community_jid.is_none());
+    }
+
+    #[tokio::test]
+    async fn upsert_chat_synced_flags_can_go_down_local_flags_stay() {
+        // Issue 3: unarchive/unpin/unmute/leave-channel dari HP harus
+        // tercermin; favorit/kunci lokal tidak boleh terhapus sync.
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        let base = Chat {
+            account_id: "acc-1".into(),
+            chat_id: "120363000000000001@newsletter".into(),
+            name: "Saluran Uji".into(),
+            is_archived: true,
+            is_pinned: true,
+            is_channel: true,
+            is_favorite: true,
+            muted_until: Some(-1),
+            is_locked: true,
+            ..Default::default()
+        };
+        storage.upsert_chat(&base).await.unwrap();
+        let cleared = Chat {
+            is_archived: false,
+            is_pinned: false,
+            is_channel: false,
+            is_favorite: false,
+            muted_until: None,
+            is_locked: false,
+            ..base.clone()
+        };
+        storage.upsert_chat(&cleared).await.unwrap();
+        let got = storage
+            .get_chat("acc-1", "120363000000000001@newsletter")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!got.is_archived, "unarchive harus tercermin");
+        assert!(!got.is_pinned, "unpin harus tercermin");
+        assert!(!got.is_channel, "leave channel harus tercermin");
+        assert_eq!(got.muted_until, None, "unmute harus tercermin");
+        assert!(got.is_favorite, "favorit lokal dipertahankan");
+        assert!(got.is_locked, "kunci lokal dipertahankan");
+    }
+
+    #[tokio::test]
+    async fn list_chats_filtered_finds_archived_and_channel_beyond_top_200() {
+        // Issue 3: arsip/channel lama (ts kecil/0) terdorong keluar
+        // jendela 200 teratas; query per bendera harus menemukannya.
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        for i in 0..210 {
+            storage
+                .upsert_chat(&Chat {
+                    account_id: "acc-1".into(),
+                    chat_id: format!("6280000000{i:03}@s.whatsapp.net"),
+                    name: format!("Kontak {i}"),
+                    last_message_ts: Some(10_000 + i),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: "6280000000999@s.whatsapp.net".into(),
+                name: "Arsip Lama".into(),
+                last_message_ts: Some(1),
+                is_archived: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: "120363000000000002@newsletter".into(),
+                name: "Channel Sepi".into(),
+                last_message_ts: Some(0),
+                is_channel: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let top = storage.list_chats("acc-1", 200, 0).await.unwrap();
+        assert_eq!(top.len(), 200);
+        assert!(top.iter().all(|c| !c.is_archived && !c.is_channel));
+
+        let archived = storage
+            .list_chats_filtered("acc-1", ChatListFilter::Archived, 200, 0)
+            .await
+            .unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].name, "Arsip Lama");
+
+        let channels = storage
+            .list_chats_filtered("acc-1", ChatListFilter::Channels, 200, 0)
+            .await
+            .unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].name, "Channel Sepi");
     }
 }

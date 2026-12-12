@@ -17,7 +17,7 @@ use wahadesk_core::{
     EngineCapabilities, EngineHealth, FeatureFlags, GroupMetadata, MediaHubItem, Message,
     MessageDirection, SecurityEvent, WahaInstance,
 };
-use wahadesk_storage::DEFAULT_RETENTION_DAYS;
+use wahadesk_storage::{ChatListFilter, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{SendOutcome, WsAuthMode};
 
 pub(crate) enum AppRuntime {
@@ -37,6 +37,18 @@ pub(crate) fn chat_theme_idx_from_setting(value: &str) -> Option<usize> {
         return (idx < CHAT_THEME_NAMES.len()).then_some(idx);
     }
     CHAT_THEME_NAMES.iter().position(|name| *name == value.trim())
+}
+
+/// Keadaan muat satu halaman (issue 3): membedakan sedang memuat,
+/// kosong beneran (Loaded + data kosong), dan gagal + retry, agar
+/// halaman tidak tampil kosong diam seolah belum ter-load.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum PageLoadState {
+    #[default]
+    Idle,
+    Loading,
+    Loaded,
+    Failed(String),
 }
 
 pub(crate) struct WahaDeskApp {
@@ -210,6 +222,87 @@ pub(crate) struct WahaDeskApp {
     pub(crate) app_locked: bool,
     pub(crate) app_lock_pin_input: String,
     pub(crate) app_lock_error: Option<String>,
+    // Issue 3: keadaan muat per halaman + pelacakan tab/akun untuk
+    // pemicu fetch terpusat dan merge daftar chat.
+    pub(crate) archived_page_state: PageLoadState,
+    pub(crate) channels_page_state: PageLoadState,
+    pub(crate) status_page_state: PageLoadState,
+    pub(crate) communities_page_state: PageLoadState,
+    pub(crate) calls_page_state: PageLoadState,
+    pub(crate) chats_account_id: Option<String>,
+    pub(crate) last_nav_tab: Option<NavTab>,
+    pub(crate) last_channel_reload_ts: i64,
+}
+
+
+/// Urutan daftar chat sama seperti storage: pinned, pesan terakhir,
+/// nama, chat_id (tiebreak stabil untuk paginasi).
+pub(crate) fn sort_chats_for_list(chats: &mut [Chat]) {
+    chats.sort_by(|a, b| {
+        b.is_pinned
+            .cmp(&a.is_pinned)
+            .then_with(|| {
+                b.last_message_ts
+                    .unwrap_or(0)
+                    .cmp(&a.last_message_ts.unwrap_or(0))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.chat_id.cmp(&b.chat_id))
+    });
+}
+
+/// Gabungkan hasil fetch (jendela utama 200 atau halaman
+/// Arsip/Channel) ke daftar yang sudah ada tanpa membuang chat di
+/// luar jendela itu (issue 3). Baris masuk menggantikan baris lama
+/// dengan chat_id sama; bendera lokal favorit/kunci dipertahankan
+/// bila baris masuk tidak membawanya.
+pub(crate) fn merge_chats(existing: &mut Vec<Chat>, incoming: Vec<Chat>) {
+    for mut chat in incoming {
+        if let Some(old) = existing.iter_mut().find(|c| c.chat_id == chat.chat_id) {
+            if old.is_favorite {
+                chat.is_favorite = true;
+            }
+            if old.is_locked {
+                chat.is_locked = true;
+            }
+            if chat.community_jid.is_none() {
+                chat.community_jid = old.community_jid.clone();
+            }
+            if chat.description.is_none() {
+                chat.description = old.description.clone();
+            }
+            if chat.participant_count == 0 {
+                chat.participant_count = old.participant_count;
+            }
+            *old = chat;
+        } else {
+            existing.push(chat);
+        }
+    }
+    sort_chats_for_list(existing);
+}
+
+/// Kelompokkan status per pengirim untuk tampilan + viewer: grup
+/// diurutkan dari status terbaru grupnya, di dalam grup dari yang
+/// terlama ke terbaru (urutan putar WhatsApp). Input diasumsikan
+/// urut timestamp menurun dari engine.
+pub(crate) fn group_status_items(items: Vec<StatusItem>) -> Vec<StatusItem> {
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<StatusItem>> = HashMap::new();
+    for item in items {
+        if !groups.contains_key(&item.sender_jid) {
+            group_order.push(item.sender_jid.clone());
+        }
+        groups.entry(item.sender_jid.clone()).or_default().push(item);
+    }
+    let mut out = Vec::new();
+    for sender in group_order {
+        if let Some(mut group) = groups.remove(&sender) {
+            group.reverse();
+            out.extend(group);
+        }
+    }
+    out
 }
 
 impl WahaDeskApp {
@@ -361,6 +454,14 @@ impl WahaDeskApp {
             app_locked: false,
             app_lock_pin_input: String::new(),
             app_lock_error: None,
+            archived_page_state: PageLoadState::Idle,
+            channels_page_state: PageLoadState::Idle,
+            status_page_state: PageLoadState::Idle,
+            communities_page_state: PageLoadState::Idle,
+            calls_page_state: PageLoadState::Idle,
+            chats_account_id: None,
+            last_nav_tab: None,
+            last_channel_reload_ts: 0,
         }
     }
 
@@ -578,6 +679,14 @@ impl WahaDeskApp {
             app_locked: false,
             app_lock_pin_input: String::new(),
             app_lock_error: None,
+            archived_page_state: PageLoadState::Loaded,
+            channels_page_state: PageLoadState::Loaded,
+            status_page_state: PageLoadState::Loaded,
+            communities_page_state: PageLoadState::Loaded,
+            calls_page_state: PageLoadState::Loaded,
+            chats_account_id: None,
+            last_nav_tab: Some(preset.nav_tab),
+            last_channel_reload_ts: 0,
         }
     }
 
@@ -759,6 +868,96 @@ impl WahaDeskApp {
     pub(crate) fn is_demo(&self) -> bool {
         matches!(self.runtime, AppRuntime::Demo(_))
     }
+    /// Pemicu fetch terpusat saat halaman dibuka (issue 3). Dipanggil
+    /// detektor perubahan tab di render_ui sehingga SEMUA jalur masuk
+    /// (rail, baris Diarsipkan, drawer, menu) memuat datanya, bukan
+    /// hanya jalur yang kebetulan mengirim command. Klik ulang tab
+    /// yang sama juga memanggil ini sebagai refresh.
+    pub(crate) fn begin_tab_load(&mut self, tab: NavTab) {
+        if self.is_demo() {
+            match tab {
+                NavTab::Archived => self.archived_page_state = PageLoadState::Loaded,
+                NavTab::Channels => self.channels_page_state = PageLoadState::Loaded,
+                NavTab::Status => self.status_page_state = PageLoadState::Loaded,
+                NavTab::Communities => self.communities_page_state = PageLoadState::Loaded,
+                NavTab::Calls => self.calls_page_state = PageLoadState::Loaded,
+                _ => {}
+            }
+            return;
+        }
+        let acc_id = self.selected_account_id.clone();
+        let no_account = "Tidak ada akun terpilih; halaman tidak dapat dimuat.".to_string();
+        match tab {
+            NavTab::Archived => match acc_id {
+                Some(acc_id) => {
+                    self.archived_page_state = PageLoadState::Loading;
+                    self.send_cmd(AppCommand::LoadChatPage {
+                        account_id: acc_id,
+                        filter: ChatListFilter::Archived,
+                    });
+                }
+                None => self.archived_page_state = PageLoadState::Failed(no_account),
+            },
+            NavTab::Channels => match acc_id {
+                Some(acc_id) => {
+                    self.channels_page_state = PageLoadState::Loading;
+                    self.last_channel_reload_ts = Local::now().timestamp();
+                    self.send_cmd(AppCommand::LoadChatPage {
+                        account_id: acc_id,
+                        filter: ChatListFilter::Channels,
+                    });
+                }
+                None => self.channels_page_state = PageLoadState::Failed(no_account),
+            },
+            NavTab::Status => match acc_id {
+                Some(acc_id) => {
+                    self.status_page_state = PageLoadState::Loading;
+                    self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
+                }
+                None => self.status_page_state = PageLoadState::Failed(no_account),
+            },
+            NavTab::Communities => match acc_id {
+                Some(acc_id) => {
+                    self.communities_page_state = PageLoadState::Loading;
+                    self.communities_loading = true;
+                    self.communities_error = None;
+                    self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
+                }
+                None => self.communities_page_state = PageLoadState::Failed(no_account),
+            },
+            NavTab::Calls => match acc_id {
+                Some(acc_id) => {
+                    self.calls_page_state = PageLoadState::Loading;
+                    self.send_cmd(AppCommand::LoadCalls { account_id: acc_id });
+                }
+                None => self.calls_page_state = PageLoadState::Failed(no_account),
+            },
+            NavTab::Settings => {
+                self.send_cmd(AppCommand::LoadSecurityEvents);
+                if let Some(acc_id) = acc_id {
+                    self.send_cmd(AppCommand::LoadAssistantAudit { account_id: acc_id });
+                }
+            }
+            NavTab::Assistant => {
+                if let Some(acc_id) = acc_id {
+                    self.send_cmd(AppCommand::LoadAssistantAudit { account_id: acc_id });
+                }
+            }
+            NavTab::Chats => {}
+        }
+    }
+
+    pub(crate) fn page_state_mut(&mut self, tab: NavTab) -> Option<&mut PageLoadState> {
+        match tab {
+            NavTab::Archived => Some(&mut self.archived_page_state),
+            NavTab::Channels => Some(&mut self.channels_page_state),
+            NavTab::Status => Some(&mut self.status_page_state),
+            NavTab::Communities => Some(&mut self.communities_page_state),
+            NavTab::Calls => Some(&mut self.calls_page_state),
+            _ => None,
+        }
+    }
+
     pub(crate) fn calls_supported(&self) -> bool {
         self.is_demo()
             || (self.feature_flags.calls_audio && self.engine_capabilities.supports_any_calls())
@@ -1239,6 +1438,7 @@ impl WahaDeskApp {
                 AppCommand::FetchAvatar { .. }
                 | AppCommand::FetchMedia { .. }
                 | AppCommand::LoadStatuses { .. }
+                | AppCommand::LoadChatPage { .. }
                 | AppCommand::LoadSecurityEvents
                 | AppCommand::LoadStickers { .. }
                 | AppCommand::SelectAccount { .. }
@@ -1364,6 +1564,7 @@ impl WahaDeskApp {
                     self.qr_texture = None;
                 }
                 AppEvent::StatusesLoaded(list) => {
+                    self.status_page_state = PageLoadState::Loaded;
                     let viewed_ids: HashSet<String> = self
                         .statuses
                         .iter()
@@ -1446,8 +1647,158 @@ impl WahaDeskApp {
                             }
                         })
                         .collect();
+                    let items = std::mem::take(&mut self.statuses);
+                    self.statuses = group_status_items(items);
                     for cmd in cmds {
                         self.send_cmd(cmd);
+                    }
+                }
+                AppEvent::StatusesLoadFailed(msg) => {
+                    self.status_page_state = PageLoadState::Failed(msg.clone());
+                    self.banner_error = Some(msg);
+                }
+                AppEvent::ChatPageLoaded {
+                    account_id,
+                    filter,
+                    chats,
+                    truncated,
+                } => {
+                    if self.selected_account_id.is_none()
+                        || self.selected_account_id.as_deref() == Some(account_id.as_str())
+                    {
+                        self.selected_account_id = Some(account_id.clone());
+                        if self.chats_account_id.as_deref() != Some(account_id.as_str()) {
+                            self.chats.clear();
+                            self.chats_account_id = Some(account_id);
+                        }
+                        if !truncated {
+                            // Hasil halaman otoritatif: chat lokal yang
+                            // tidak ada di hasil sudah unarchive /
+                            // leave-channel di perangkat lain.
+                            let keep: HashSet<&str> =
+                                chats.iter().map(|c| c.chat_id.as_str()).collect();
+                            for chat in self.chats.iter_mut() {
+                                if keep.contains(chat.chat_id.as_str()) {
+                                    continue;
+                                }
+                                match filter {
+                                    ChatListFilter::Archived if chat.is_archived => {
+                                        chat.is_archived = false;
+                                    }
+                                    ChatListFilter::Channels
+                                        if chat.is_channel && !chat.is_archived =>
+                                    {
+                                        chat.is_channel = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        merge_chats(&mut self.chats, chats);
+                        self.hydrate_chat_flags();
+                        self.last_sync_ts = Some(Local::now().timestamp());
+                        match filter {
+                            ChatListFilter::Archived => {
+                                self.archived_page_state = PageLoadState::Loaded
+                            }
+                            ChatListFilter::Channels => {
+                                self.channels_page_state = PageLoadState::Loaded
+                            }
+                            ChatListFilter::All => {}
+                        }
+                        if truncated {
+                            self.banner_info = Some(
+                                "Menampilkan 5.000 entri pertama halaman ini; sisanya belum dimuat."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                AppEvent::ChatPageLoadFailed { filter, error } => {
+                    match filter {
+                        ChatListFilter::Archived => {
+                            self.archived_page_state = PageLoadState::Failed(error.clone())
+                        }
+                        ChatListFilter::Channels => {
+                            self.channels_page_state = PageLoadState::Failed(error.clone())
+                        }
+                        ChatListFilter::All => {}
+                    }
+                    self.banner_error = Some(error);
+                }
+                AppEvent::ChatFlagsChanged {
+                    account_id,
+                    chat_id,
+                    archived,
+                    pinned,
+                    muted_until,
+                    is_channel,
+                    unread_count,
+                } => {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                        let present = self.chats.iter().any(|c| c.chat_id == chat_id);
+                        if let Some(chat) =
+                            self.chats.iter_mut().find(|c| c.chat_id == chat_id)
+                        {
+                            if let Some(v) = archived {
+                                chat.is_archived = v;
+                            }
+                            if let Some(v) = pinned {
+                                chat.is_pinned = v;
+                            }
+                            if let Some(v) = muted_until {
+                                chat.muted_until = v;
+                            }
+                            if let Some(v) = is_channel {
+                                chat.is_channel = v;
+                            }
+                            if let Some(v) = unread_count {
+                                chat.unread_count = v;
+                            }
+                        }
+                        sort_chats_for_list(&mut self.chats);
+                        self.hydrate_chat_flags();
+                        // Chat yang baru masuk subset halaman aktif tapi
+                        // belum ada di memori: muat ulang halaman itu.
+                        if !present {
+                            if archived == Some(true)
+                                && self.nav_tab == NavTab::Archived
+                                && self.archived_page_state != PageLoadState::Loading
+                            {
+                                self.begin_tab_load(NavTab::Archived);
+                            } else if is_channel == Some(true)
+                                && self.nav_tab == NavTab::Channels
+                                && self.channels_page_state != PageLoadState::Loading
+                            {
+                                self.begin_tab_load(NavTab::Channels);
+                            }
+                        }
+                    }
+                }
+                AppEvent::ChatFlagsSynced { account_id } => {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str())
+                        && matches!(self.nav_tab, NavTab::Archived | NavTab::Channels)
+                    {
+                        let tab = self.nav_tab;
+                        self.begin_tab_load(tab);
+                    }
+                }
+                AppEvent::StatusPageStale { account_id } => {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str())
+                        && self.nav_tab == NavTab::Status
+                        && self.status_page_state != PageLoadState::Loading
+                    {
+                        self.begin_tab_load(NavTab::Status);
+                    }
+                }
+                AppEvent::ChannelPageStale { account_id, .. } => {
+                    let now_ts = Local::now().timestamp();
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str())
+                        && self.nav_tab == NavTab::Channels
+                        && self.channels_page_state != PageLoadState::Loading
+                        && now_ts - self.last_channel_reload_ts >= 10
+                    {
+                        self.begin_tab_load(NavTab::Channels);
                     }
                 }
                 AppEvent::ChatsLoaded {
@@ -1456,8 +1807,39 @@ impl WahaDeskApp {
                     if self.selected_account_id.is_none()
                         || self.selected_account_id.as_deref() == Some(account_id.as_str())
                     {
-                        self.selected_account_id = Some(account_id);
-                        self.chats = chats;
+                        let account_changed =
+                            self.chats_account_id.as_deref() != Some(account_id.as_str());
+                        self.selected_account_id = Some(account_id.clone());
+                        if account_changed {
+                            // Akun lain: daftar lama tidak boleh bocor;
+                            // halaman aktif dimuat ulang untuk akun baru.
+                            self.chats = chats;
+                            self.chats_account_id = Some(account_id);
+                            self.statuses.clear();
+                            self.communities.clear();
+                            self.calls_ui.history.clear();
+                            self.archived_page_state = PageLoadState::Idle;
+                            self.channels_page_state = PageLoadState::Idle;
+                            self.status_page_state = PageLoadState::Idle;
+                            self.communities_page_state = PageLoadState::Idle;
+                            self.calls_page_state = PageLoadState::Idle;
+                            if matches!(
+                                self.nav_tab,
+                                NavTab::Archived
+                                    | NavTab::Channels
+                                    | NavTab::Status
+                                    | NavTab::Communities
+                                    | NavTab::Calls
+                            ) {
+                                let tab = self.nav_tab;
+                                self.begin_tab_load(tab);
+                            }
+                        } else {
+                            // Jendela utama 200 digabung, bukan mengganti,
+                            // agar arsip/channel hasil fetch halaman tidak
+                            // hilang setiap refresh daftar utama.
+                            merge_chats(&mut self.chats, chats);
+                        }
                         self.hydrate_chat_flags();
                         self.last_sync_ts = Some(Local::now().timestamp());
                     }
@@ -1879,9 +2261,11 @@ impl WahaDeskApp {
                         }
                     }
                     self.communities = list;
+                    self.communities_page_state = PageLoadState::Loaded;
                 }
                 AppEvent::CommunitiesFailed { error } => {
                     self.communities_loading = false;
+                    self.communities_page_state = PageLoadState::Failed(error.clone());
                     self.communities_error = Some(error);
                 }
                 AppEvent::LabelsLoaded {
@@ -1965,6 +2349,11 @@ impl WahaDeskApp {
                 }
                 AppEvent::CallsLoaded(rows) => {
                     self.calls_ui.history = rows;
+                    self.calls_page_state = PageLoadState::Loaded;
+                }
+                AppEvent::CallsLoadFailed(msg) => {
+                    self.calls_page_state = PageLoadState::Failed(msg.clone());
+                    self.banner_error = Some(msg);
                 }
                 AppEvent::StatusNotice(msg) => {
                     self.banner_info = Some(msg);
@@ -2347,6 +2736,7 @@ impl WahaDeskApp {
                     &self.avatar_textures,
                     &my_name,
                     self.my_last_status_time.as_deref(),
+                    &self.status_page_state.clone(),
                 ) {
                     crate::ui::status_view::StatusSidebarAction::OpenStatus(idx) => {
                         self.active_status_idx = Some(idx);
@@ -2386,13 +2776,7 @@ impl WahaDeskApp {
                         }
                     }
                     crate::ui::status_view::StatusSidebarAction::Refresh => {
-                        if let Some(acc_id) = self.selected_account_id.clone() {
-                            self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
-                        } else {
-                            self.banner_error = Some(
-                                "Tidak ada akun terpilih; status tidak dapat disegarkan.".into(),
-                            );
-                        }
+                        self.begin_tab_load(NavTab::Status);
                     }
                     crate::ui::status_view::StatusSidebarAction::None => {}
                 }
@@ -3019,6 +3403,7 @@ impl WahaDeskApp {
                 &self.avatar_textures,
                 self.keep_archived,
                 today,
+                &self.archived_page_state.clone(),
             ) {
                 crate::ui::archived_view::ArchivedViewAction::BackToChats => {
                     self.nav_tab = NavTab::Chats;
@@ -3034,6 +3419,9 @@ impl WahaDeskApp {
                             archived: false,
                         });
                     }
+                }
+                crate::ui::archived_view::ArchivedViewAction::Refresh => {
+                    self.begin_tab_load(NavTab::Archived);
                 }
                 crate::ui::archived_view::ArchivedViewAction::None => {}
             }
@@ -3071,11 +3459,7 @@ impl WahaDeskApp {
                     self.open_chat(cid, window_focused);
                 }
                 crate::ui::communities_view::CommunitiesAction::Refresh => {
-                    if let Some(acc_id) = self.selected_account_id.clone() {
-                        self.communities_loading = true;
-                        self.communities_error = None;
-                        self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
-                    }
+                    self.begin_tab_load(NavTab::Communities);
                 }
                 crate::ui::communities_view::CommunitiesAction::None => {}
             }
@@ -3290,6 +3674,14 @@ impl WahaDeskApp {
             return;
         }
 
+        // Pemicu fetch halaman terpusat (issue 3): setiap perubahan
+        // tab dari jalur mana pun memuat data halaman itu.
+        if self.last_nav_tab != Some(self.nav_tab) {
+            self.last_nav_tab = Some(self.nav_tab);
+            let tab = self.nav_tab;
+            self.begin_tab_load(tab);
+        }
+
         self.handle_global_shortcuts(ctx);
 
         if self.show_design_sheet {
@@ -3453,8 +3845,7 @@ impl WahaDeskApp {
             .chats
             .iter()
             .filter(|c| {
-                (c.is_channel || c.chat_id.ends_with("@newsletter"))
-                    && !c.is_archived
+                c.is_channel && !c.is_archived
                     && c.unread_count > 0
             })
             .count();
@@ -3492,28 +3883,18 @@ impl WahaDeskApp {
             },
         ) {
             crate::ui::nav_rail::NavRailAction::SelectTab(tab) => {
+                let same_tab = self.nav_tab == tab;
                 self.nav_tab = tab;
                 self.profile_popover_open = false;
-                if tab == NavTab::Settings {
+                if matches!(tab, NavTab::Settings | NavTab::Status | NavTab::Calls) {
                     self.right_drawer = RightDrawerMode::None;
-                    self.send_cmd(AppCommand::LoadSecurityEvents);
-                } else if tab == NavTab::Status {
-                    self.right_drawer = RightDrawerMode::None;
-                    if let Some(acc_id) = self.selected_account_id.clone() {
-                        self.send_cmd(AppCommand::LoadStatuses { account_id: acc_id });
-                    }
-                } else if tab == NavTab::Communities {
-                    if let Some(acc_id) = self.selected_account_id.clone() {
-                        self.communities_loading = true;
-                        self.communities_error = None;
-                        self.send_cmd(AppCommand::LoadCommunities { account_id: acc_id });
-                    }
-                } else if tab == NavTab::Calls {
-                    self.right_drawer = RightDrawerMode::None;
-                    if let Some(acc_id) = self.selected_account_id.clone() {
-                        self.send_cmd(AppCommand::LoadCalls { account_id: acc_id });
-                    }
                 }
+                if same_tab {
+                    // Klik ulang tab aktif = muat ulang halaman.
+                    self.begin_tab_load(tab);
+                }
+                // Ganti tab: detektor di render_ui memanggil
+                // begin_tab_load frame berikutnya.
             }
             crate::ui::nav_rail::NavRailAction::OpenMediaHub => {
                 let tab = self.media_hub_tab;
@@ -4220,6 +4601,10 @@ impl WahaDeskApp {
                         sort,
                         cursor_ts,
                     });
+                } else {
+                    self.banner_error = Some(
+                        "Tidak ada akun terpilih; Media Hub tidak dapat dimuat.".into(),
+                    );
                 }
             }
             crate::ui::media_hub::MediaHubAction::OpenLocalFile(path) => {
@@ -5184,5 +5569,94 @@ mod tests {
         );
         assert!(app.chat_is_read_only(&gid));
         assert!(!app.chat_is_read_only("628@s.whatsapp.net"));
+    }
+    #[test]
+    fn merge_chats_keeps_page_chats_outside_main_window() {
+        // Issue 3: refresh jendela utama 200 tidak boleh membuang
+        // arsip/channel hasil fetch halaman; baris baru menggantikan
+        // bendera tersinkron, favorit/kunci lokal dipertahankan.
+        let mk = |id: &str, ts: i64| Chat {
+            account_id: "acc-1".into(),
+            chat_id: id.into(),
+            name: id.into(),
+            last_message_ts: Some(ts),
+            ..Default::default()
+        };
+        let mut chats = vec![
+            Chat {
+                is_archived: true,
+                is_favorite: true,
+                is_locked: true,
+                ..mk("arsip@s.whatsapp.net", 1)
+            },
+            mk("utama@s.whatsapp.net", 100),
+        ];
+        // Refresh utama hanya membawa chat utama + versi unarchive arsip.
+        merge_chats(
+            &mut chats,
+            vec![mk("utama@s.whatsapp.net", 200), mk("arsip@s.whatsapp.net", 1)],
+        );
+        assert_eq!(chats.len(), 2);
+        let arsip = chats
+            .iter()
+            .find(|c| c.chat_id == "arsip@s.whatsapp.net")
+            .unwrap();
+        assert!(!arsip.is_archived, "unarchive dari fetch harus tercermin");
+        assert!(arsip.is_favorite && arsip.is_locked);
+        // Fetch halaman menambah channel ts=0 tanpa membuang yang lain.
+        merge_chats(
+            &mut chats,
+            vec![Chat {
+                is_channel: true,
+                ..mk("120363000000000001@newsletter", 0)
+            }],
+        );
+        assert_eq!(chats.len(), 3);
+        assert_eq!(chats[0].chat_id, "utama@s.whatsapp.net");
+    }
+
+    #[test]
+    fn group_status_items_orders_groups_and_oldest_first() {
+        let mk = |id: &str, sender: &str| StatusItem {
+            id: id.into(),
+            sender_jid: sender.into(),
+            name: sender.into(),
+            timestamp_label: String::new(),
+            caption: String::new(),
+            msg_type: "text".into(),
+            media_path: None,
+            accent: egui::Color32::BLACK,
+            viewed: false,
+        };
+        // Input engine: timestamp menurun global.
+        let items = vec![
+            mk("a3", "a@s.whatsapp.net"),
+            mk("b1", "b@s.whatsapp.net"),
+            mk("a2", "a@s.whatsapp.net"),
+            mk("a1", "a@s.whatsapp.net"),
+        ];
+        let grouped = group_status_items(items);
+        let ids: Vec<&str> = grouped.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["a1", "a2", "a3", "b1"]);
+    }
+
+    #[test]
+    fn begin_tab_load_demo_marks_pages_loaded() {
+        let ctx = egui::Context::default();
+        let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
+        for tab in [
+            NavTab::Archived,
+            NavTab::Channels,
+            NavTab::Status,
+            NavTab::Communities,
+            NavTab::Calls,
+        ] {
+            app.begin_tab_load(tab);
+            assert_eq!(
+                app.page_state_mut(tab).cloned(),
+                Some(PageLoadState::Loaded),
+                "tab {tab:?}"
+            );
+        }
     }
 }
