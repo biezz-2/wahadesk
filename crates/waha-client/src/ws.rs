@@ -84,6 +84,9 @@ fn build_ws_url(cfg: &WsConfig) -> Result<Url, String> {
         pairs.append_pair("events", "message.edited");
         pairs.append_pair("events", "message.revoked");
         pairs.append_pair("events", "message.ack");
+        pairs.append_pair("events", "message.reaction");
+        pairs.append_pair("events", "presence.update");
+        pairs.append_pair("events", "chat.archive");
         pairs.append_pair("events", "session.status");
         if cfg.auth_mode == WsAuthMode::QueryParam {
             pairs.append_pair("x-api-key", &cfg.api_key);

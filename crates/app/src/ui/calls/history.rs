@@ -31,7 +31,7 @@ pub fn render_calls_history_view(
     // Col 2: Call History Sidebar (412px)
     egui::SidePanel::left("wahadesk_calls_history_col2")
         .resizable(false)
-        .exact_width(SIDEBAR_W)
+        .exact_width(crate::ui::responsive::sidebar_width(ctx))
         .frame(
             egui::Frame::new()
                 .fill(BG_SURFACE)

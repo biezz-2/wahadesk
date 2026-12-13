@@ -95,6 +95,7 @@ pub fn render_chat_options_popover(
     assistant_enabled: bool,
     labels: &[ChatLabel],
     assigned_label_names: Option<&HashSet<String>>,
+    pin_mute_local_only: bool,
 ) -> ChatMenuAction {
     // Fase keluar: tetap render fade-out 100 ms setelah `open` false,
     // tetapi aksi klik diabaikan (lihat pengembalian di akhir).
@@ -219,7 +220,13 @@ pub fn render_chat_options_popover(
                     if menu_row(
                         ui,
                         Icon::Mute,
-                        if is_muted {
+                        if pin_mute_local_only {
+                            if is_muted {
+                                "Notifikasi disenyapkan (lokal)"
+                            } else {
+                                "Senyapkan notifikasi (lokal)"
+                            }
+                        } else if is_muted {
                             "Notifikasi disenyapkan"
                         } else {
                             "Senyapkan notifikasi"
@@ -321,7 +328,13 @@ pub fn render_chat_options_popover(
                     if menu_row(
                         ui,
                         Icon::Pin,
-                        if is_pinned {
+                        if pin_mute_local_only {
+                            if is_pinned {
+                                "Lepas sematan (lokal)"
+                            } else {
+                                "Sematkan (lokal)"
+                            }
+                        } else if is_pinned {
                             "Lepas sematan"
                         } else {
                             "Sematkan"

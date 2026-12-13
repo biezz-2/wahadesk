@@ -20,8 +20,9 @@ impl WahaDeskApp {
         // Left Settings List (matching WhatsApp Desktop screenshot)
         egui::SidePanel::left("settings_sidebar")
             .resizable(true)
-            .default_width(320.0)
-            .min_width(270.0)
+            .default_width(crate::ui::responsive::sidebar_width(ctx).min(320.0))
+            .min_width(240.0)
+            .max_width(crate::ui::responsive::sidebar_width(ctx))
             .frame(egui::Frame::new().fill(BG_SIDEBAR).inner_margin(14.0))
             .show(ctx, |ui| {
                 ui.label(
@@ -516,6 +517,73 @@ impl WahaDeskApp {
                         ui.colored_label(
                             TEXT_MUTED,
                             "Dokumen dan voice note tetap diunduh on-demand saat kamu klik tombol Buka/Putar.",
+                        );
+
+                        ui.add_space(16.0);
+                        ui.heading("Gerak & aksesibilitas");
+                        ui.add_space(8.0);
+                        ui.label("Animasi antarmuka:");
+                        let mut motion = self.motion_preference;
+                        ui.radio_value(
+                            &mut motion,
+                            crate::ui::responsive::MotionPreference::System,
+                            "Ikuti sistem",
+                        );
+                        ui.radio_value(
+                            &mut motion,
+                            crate::ui::responsive::MotionPreference::Reduced,
+                            "Kurangi gerak",
+                        );
+                        ui.radio_value(
+                            &mut motion,
+                            crate::ui::responsive::MotionPreference::Full,
+                            "Animasi penuh",
+                        );
+                        if motion != self.motion_preference {
+                            self.motion_preference = motion;
+                            crate::ui::responsive::set_motion_preference(motion);
+                            self.send_cmd(AppCommand::SaveSetting {
+                                key: "motion_preference".into(),
+                                value: motion.as_setting().into(),
+                            });
+                        }
+                        ui.colored_label(
+                            TEXT_MUTED,
+                            "Kurangi gerak membuat transisi seketika, indikator mengetik statis, dan status tidak berpindah otomatis.",
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "Zoom antarmuka: {}%",
+                                (self.ui_zoom * 100.0).round() as i32
+                            ));
+                            let mut new_zoom = None;
+                            if ui.button("Perkecil").clicked() {
+                                new_zoom = Some(crate::ui::responsive::step_zoom(
+                                    self.ui_zoom,
+                                    -1,
+                                ));
+                            }
+                            if ui.button("Atur ulang").clicked() {
+                                new_zoom = Some(1.0);
+                            }
+                            if ui.button("Perbesar").clicked() {
+                                new_zoom =
+                                    Some(crate::ui::responsive::step_zoom(self.ui_zoom, 1));
+                            }
+                            if let Some(z) = new_zoom {
+                                if (z - self.ui_zoom).abs() > f32::EPSILON {
+                                    self.ui_zoom = z;
+                                    self.send_cmd(AppCommand::SaveSetting {
+                                        key: "ui_zoom".into(),
+                                        value: z.to_string(),
+                                    });
+                                }
+                            }
+                        });
+                        ui.colored_label(
+                            TEXT_MUTED,
+                            "Juga bisa dengan Ctrl + +, Ctrl + -, dan Ctrl + 0.",
                         );
                     }
                     SettingsSection::VoiceAndAudio => {

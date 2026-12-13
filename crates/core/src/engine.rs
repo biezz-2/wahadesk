@@ -16,6 +16,15 @@ pub struct EngineCapabilities {
     pub calls_video_1to1: bool,
     pub calls_group: bool,
     pub remote_waha: bool,
+    /// Presence (subscribe/event/GET) dicoba; gagal = subtitle faktual.
+    #[serde(default)]
+    pub presence: bool,
+    /// Kirim start/stopTyping (atau presence typing) dari composer.
+    #[serde(default)]
+    pub typing: bool,
+    /// Arsip via endpoint resmi WAHA POST .../chats/{id}/archive.
+    #[serde(default)]
+    pub archive_remote: bool,
 }
 
 impl EngineCapabilities {
@@ -32,7 +41,17 @@ impl EngineCapabilities {
             calls_video_1to1: false,
             calls_group: false,
             remote_waha: false,
+            // Embedded Go kustom: dicoba, kegagalan tidak dipalsukan.
+            presence: true,
+            typing: true,
+            archive_remote: false,
         }
+    }
+
+    /// Fallback terbatas saat probe capabilities gagal/tidak diketahui:
+    /// tidak mengklaim appstate/presence/typing apa pun.
+    pub fn limited_unknown() -> Self {
+        Self::default()
     }
 
     /// Safe fallback capabilities for external WAHA Remote instances where custom
@@ -49,6 +68,11 @@ impl EngineCapabilities {
             calls_video_1to1: false,
             calls_group: false,
             remote_waha: true,
+            // WAHA resmi mendukung presence/typing/arsip chat
+            // (docs waha.devlike.pro/docs/how-to/presence/ dan /chats/).
+            presence: true,
+            typing: true,
+            archive_remote: true,
         }
     }
 

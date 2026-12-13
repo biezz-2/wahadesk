@@ -2,11 +2,10 @@ use eframe::egui;
 
 use crate::app_state::{PageLoadState, WahaDeskApp};
 use crate::theme::{
-    font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_DANGER,
-    ACCENT_GREEN,
-    ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE, BG_INPUT, BG_NAV_RAIL,
-    BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED, SIDEBAR_W, TEXT_BRIGHT,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_BLUE,
+    ACCENT_DANGER, ACCENT_GREEN, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED,
+    BG_HOVER_SUBTLE, BG_INPUT, BG_NAV_RAIL, BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT,
+    BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::anim::{
     anim_bool, anim_hover, fade, lerp_color, popover_alpha, DUR_POPOVER, DUR_POPOVER_EXIT, DUR_TAB,
@@ -31,7 +30,7 @@ impl WahaDeskApp {
 
         egui::SidePanel::left("whatsapp_sidebar")
             .resizable(false)
-            .exact_width(SIDEBAR_W)
+            .exact_width(crate::ui::responsive::chat_sidebar_width(ctx))
             .frame(
                 egui::Frame::new()
                     .fill(BG_SURFACE)
@@ -841,10 +840,32 @@ impl WahaDeskApp {
                             let photo = self.avatar_textures.get(&chat.chat_id);
                             let draft_text = self.drafts.get(&chat.chat_id);
 
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                            let (row_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 68.0),
+                                egui::Sense::hover(),
+                            );
+                            // Id stabil per chat: fokus keyboard dan
+                            // AccessKit tidak berpindah saat baris
+                            // ter-virtualisasi oleh show_rows.
+                            let row_resp = ui.interact(
+                                row_rect,
+                                egui::Id::new(("wahadesk_chat_row", chat.chat_id.as_str())),
                                 egui::Sense::click(),
                             );
+                            crate::ui::responsive::a11y(
+                                &row_resp,
+                                egui::WidgetType::Button,
+                                if chat.unread_count > 0 {
+                                    format!(
+                                        "Obrolan {}, {} pesan belum dibaca",
+                                        chat.name, chat.unread_count
+                                    )
+                                } else {
+                                    format!("Obrolan {}", chat.name)
+                                },
+                                Some(is_selected),
+                            );
+                            crate::ui::responsive::focus_ring(ui, &row_resp, 8.0, 2.0);
                             let hover_t = anim_hover(
                                 ui.ctx(),
                                 egui::Id::new(("wahadesk_chat_row_hover", chat.chat_id.as_str())),
@@ -952,8 +973,8 @@ impl WahaDeskApp {
                                 .fold(0.0_f32, |acc, w| if acc > 0.0 { acc + 5.0 + w } else { *w });
 
                             // Baris bawah: preview 13 (ellipsis piksel),
-                            // draf, dan centang bila preview berprefiks
-                            // "✓"/"✓✓" (model Chat belum punya field status
+                            // draf, dan centang dari field nyata
+                            // last_message_from_me/ack (bukan prefiks teks).
                             // pesan terakhir; lihat laporan Fase 4).
                             let preview_max = (right - text_x - cluster_w - 8.0).max(40.0);
                             if let Some(draft) = draft_text {
@@ -980,17 +1001,17 @@ impl WahaDeskApp {
                                 );
                             } else {
                                 let prev_raw = chat.last_message_preview.as_deref().unwrap_or("");
-                                let (tick, prev) = if let Some(rest) = prev_raw.strip_prefix("✓✓ ")
-                                {
-                                    (Some(Icon::CheckDouble), rest)
-                                } else if let Some(rest) = prev_raw.strip_prefix("✓ ") {
-                                    (Some(Icon::CheckSingle), rest)
-                                } else {
-                                    (None, prev_raw)
+                                let prev = prev_raw;
+                                let tick = match chat.last_tick_ack() {
+                                    Some(0) => Some((Icon::Clock, ICON_MUTED)),
+                                    Some(1) => Some((Icon::CheckSingle, ICON_MUTED)),
+                                    Some(2) => Some((Icon::CheckDouble, ICON_MUTED)),
+                                    Some(_) => Some((Icon::CheckDouble, ACCENT_BLUE)),
+                                    None => None,
                                 };
                                 let mut px = text_x;
                                 let mut avail = preview_max;
-                                if let Some(tick_icon) = tick {
+                                if let Some((tick_icon, tick_color)) = tick {
                                     paint_icon(
                                         ui,
                                         tick_icon,
@@ -998,7 +1019,7 @@ impl WahaDeskApp {
                                             egui::pos2(px + 8.0, preview_y),
                                             egui::vec2(16.0, 16.0),
                                         ),
-                                        ICON_MUTED,
+                                        tick_color,
                                     );
                                     px += 20.0;
                                     avail = (avail - 20.0).max(24.0);
@@ -1015,8 +1036,9 @@ impl WahaDeskApp {
 
                             // Gambar klaster kanan dari kanan ke kiri.
                             let mut cx = right;
-                            if hover_t > 0.01 {
+                            if hover_t > 0.01 || row_resp.has_focus() {
                                 // Chevron fade + geser 4px dari kanan.
+                                // Fokus keyboard juga menampilkannya.
                                 let chev_center =
                                     egui::pos2(cx - 10.0 + (1.0 - hover_t) * 4.0, preview_y);
                                 let chev_rect = egui::Rect::from_center_size(
@@ -1031,11 +1053,21 @@ impl WahaDeskApp {
                                     )),
                                     egui::Sense::click(),
                                 );
-                                if chev_resp.hovered() {
+                                crate::ui::responsive::a11y(
+                                    &chev_resp,
+                                    egui::WidgetType::Button,
+                                    format!("Menu cepat obrolan {}", chat.name),
+                                    None,
+                                );
+                                crate::ui::responsive::focus_ring(ui, &chev_resp, 10.0, 0.0);
+                                if chev_resp.hovered() || chev_resp.has_focus() {
                                     ui.painter().circle_filled(
                                         chev_center,
                                         10.0,
-                                        fade(BG_HOVER_SUBTLE, hover_t),
+                                        fade(
+                                            BG_HOVER_SUBTLE,
+                                            if chev_resp.has_focus() { 1.0 } else { hover_t },
+                                        ),
                                     );
                                 }
                                 paint_icon(
@@ -1045,7 +1077,14 @@ impl WahaDeskApp {
                                         chev_center,
                                         egui::vec2(13.0, 13.0),
                                     ),
-                                    fade(ICON_MUTED, hover_t),
+                                    fade(
+                                        ICON_MUTED,
+                                        if chev_resp.has_focus() || row_resp.has_focus() {
+                                            1.0
+                                        } else {
+                                            hover_t
+                                        },
+                                    ),
                                 );
                                 if chev_resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1470,6 +1509,13 @@ fn filter_chip_rect(
         font_medium(12.5),
         lerp_color(ICON_MUTED, ACTIVE_PILL_TEXT, active_t),
     );
+    crate::ui::responsive::a11y(
+        &resp,
+        egui::WidgetType::Button,
+        format!("Filter {label}"),
+        Some(active),
+    );
+    crate::ui::responsive::focus_ring(ui, &resp, 16.0, 0.0);
     let clicked = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked();

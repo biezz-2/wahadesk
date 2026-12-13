@@ -402,6 +402,14 @@ impl Storage {
             participant_count: row.try_get("participant_count")?,
             phone: row.try_get("phone").unwrap_or(None),
             lid: row.try_get("lid").unwrap_or(None),
+            // Kolom turunan opsional (subquery pesan terakhir); query lama
+            // tanpa kolom ini menghasilkan None, bukan galat.
+            last_message_from_me: row
+                .try_get::<Option<i64>, _>("last_from_me")
+                .ok()
+                .flatten()
+                .map(|v| v != 0),
+            last_message_ack: row.try_get::<Option<i64>, _>("last_ack").ok().flatten(),
         })
     }
 
@@ -671,7 +679,7 @@ impl Storage {
         chat_id: &str,
     ) -> Result<Option<Chat>, StorageError> {
         let row = sqlx::query(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement, (SELECT CASE WHEN m.direction = 'outbound' THEN 1 ELSE 0 END FROM messages m WHERE m.account_id = chats.account_id AND m.chat_id = chats.chat_id ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1) AS last_from_me, (SELECT m.ack FROM messages m WHERE m.account_id = chats.account_id AND m.chat_id = chats.chat_id ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1) AS last_ack
              FROM chats WHERE account_id = ?1 AND chat_id = ?2",
         )
         .bind(account_id)
@@ -714,7 +722,7 @@ impl Storage {
             ChatListFilter::Channels => " AND is_channel = 1 AND is_archived = 0",
         };
         let sql = format!(
-            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement
+            "SELECT account_id, chat_id, name, unread_count, last_message_ts, last_message_preview, picture_ref, is_archived, is_pinned, is_channel, is_favorite, muted_until, is_locked, community_jid, description, participant_count, phone, lid, community_name, is_announcement, (SELECT CASE WHEN m.direction = 'outbound' THEN 1 ELSE 0 END FROM messages m WHERE m.account_id = chats.account_id AND m.chat_id = chats.chat_id ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1) AS last_from_me, (SELECT m.ack FROM messages m WHERE m.account_id = chats.account_id AND m.chat_id = chats.chat_id ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1) AS last_ack
              FROM chats
              WHERE account_id = ?1 AND chat_id != 'status@broadcast'{predicate}
              ORDER BY is_pinned DESC, COALESCE(last_message_ts, 0) DESC, name ASC, chat_id ASC
@@ -1109,6 +1117,78 @@ impl Storage {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Reaksi masuk (event message.reaction): simpan emoji sasaran;
+    /// `None` = reaksi dicabut.
+    pub async fn update_message_reaction(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        emoji: Option<&str>,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE messages SET reaction = ?3 WHERE account_id = ?1 AND message_id = ?2")
+            .bind(account_id)
+            .bind(message_id)
+            .bind(emoji)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Hapus baris pesan lokal (setelah hapus-untuk-semua terkonfirmasi
+    /// engine, atau pembersihan lokal eksplisit).
+    pub async fn delete_message_local(
+        &self,
+        account_id: &str,
+        message_id: &str,
+    ) -> Result<u64, StorageError> {
+        let n = sqlx::query("DELETE FROM messages WHERE account_id = ?1 AND message_id = ?2")
+            .bind(account_id)
+            .bind(message_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n)
+    }
+
+    fn hidden_messages_key(account_id: &str) -> String {
+        format!("hidden_messages:{account_id}")
+    }
+
+    /// Tombstone persisten "sembunyikan di komputer ini": id pesan
+    /// disimpan di app_settings (tanpa migrasi baru) dan disaring dari
+    /// list_messages, jadi tidak muncul lagi setelah restart/backfill.
+    /// Pesan tetap ada di WhatsApp; ini bukan hapus-untuk-semua.
+    pub async fn hide_messages_local(
+        &self,
+        account_id: &str,
+        message_ids: &[String],
+    ) -> Result<(), StorageError> {
+        let mut hidden = self.hidden_message_ids(account_id).await?;
+        for id in message_ids {
+            if !hidden.contains(id) {
+                hidden.push(id.clone());
+            }
+        }
+        let value = hidden.join("\n");
+        self.set_setting(&Self::hidden_messages_key(account_id), &value)
+            .await
+    }
+
+    pub async fn hidden_message_ids(&self, account_id: &str) -> Result<Vec<String>, StorageError> {
+        let raw = self
+            .get_setting(&Self::hidden_messages_key(account_id))
+            .await?;
+        Ok(raw
+            .map(|v| {
+                v.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     // -------------------------------------------------------------------------
@@ -1676,9 +1756,18 @@ impl Storage {
         .fetch_all(&self.pool)
         .await?;
 
+        let hidden: std::collections::HashSet<String> = self
+            .hidden_message_ids(account_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(Self::row_to_message(&row)?);
+            let msg = Self::row_to_message(&row)?;
+            if !hidden.contains(&msg.message_id) {
+                out.push(msg);
+            }
         }
         out.reverse();
         Ok(out)
@@ -1707,9 +1796,18 @@ impl Storage {
         .fetch_all(&self.pool)
         .await?;
 
+        let hidden: std::collections::HashSet<String> = self
+            .hidden_message_ids(account_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(Self::row_to_message(&row)?);
+            let msg = Self::row_to_message(&row)?;
+            if !hidden.contains(&msg.message_id) {
+                out.push(msg);
+            }
         }
         out.reverse();
         Ok(out)
@@ -2446,6 +2544,73 @@ mod tests {
         assert_eq!(chats[0].unread_count, 3);
         assert_eq!(chats[0].last_message_ts, Some(200));
         assert_eq!(chats[0].last_message_preview.as_deref(), Some("Halo baru"));
+    }
+
+    #[tokio::test]
+    async fn last_tick_from_stored_message_and_hidden_tombstone_persists() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        storage
+            .upsert_chat(&Chat {
+                account_id: "acc-1".into(),
+                chat_id: "628@c.us".into(),
+                name: "Budi".into(),
+                last_message_ts: Some(200),
+                last_message_preview: Some("keluar".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (id, dir, ack, ts) in [
+            ("m-in", MessageDirection::Inbound, 0, 100),
+            ("m-out", MessageDirection::Outbound, 3, 200),
+        ] {
+            storage
+                .upsert_message(&Message {
+                    account_id: "acc-1".into(),
+                    message_id: id.into(),
+                    chat_id: "628@c.us".into(),
+                    direction: dir,
+                    msg_type: "text".into(),
+                    body: id.into(),
+                    ack,
+                    timestamp: ts,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let chats = storage.list_chats("acc-1", 50, 0).await.unwrap();
+        assert_eq!(chats[0].last_message_from_me, Some(true));
+        assert_eq!(chats[0].last_tick_ack(), Some(3));
+        // Tombstone: disembunyikan lokal, tidak muncul lagi di list.
+        storage
+            .hide_messages_local("acc-1", &["m-out".to_string()])
+            .await
+            .unwrap();
+        let msgs = storage
+            .list_messages("acc-1", "628@c.us", 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message_id, "m-in");
+        // Reaksi masuk tersimpan/dicabut.
+        storage
+            .update_message_reaction("acc-1", "m-in", Some("x"))
+            .await
+            .unwrap();
+        let msgs = storage
+            .list_messages("acc-1", "628@c.us", 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(msgs[0].reaction.as_deref(), Some("x"));
     }
 
     #[tokio::test]

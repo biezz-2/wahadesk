@@ -18,6 +18,7 @@ pub mod media_viewer;
 pub mod message_bubble;
 pub mod nav_rail;
 pub mod overlays;
+pub mod responsive;
 pub mod right_drawer;
 pub mod settings_view;
 pub mod status_banner;

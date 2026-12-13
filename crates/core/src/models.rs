@@ -94,9 +94,28 @@ pub struct Chat {
     /// legacy LID-keyed rows into this chat.
     #[serde(default)]
     pub lid: Option<String>,
+    /// Arah pesan terakhir dari data nyata (DTO `lastMessage.fromMe` atau
+    /// pesan terakhir tersimpan lokal). `None` = tidak diketahui, UI tidak
+    /// boleh menebak centang dari prefiks teks preview.
+    #[serde(default)]
+    pub last_message_from_me: Option<bool>,
+    /// Ack pesan terakhir (0=pending, 1=terkirim, 2=sampai, >=3=dibaca)
+    /// bila diketahui dari DTO/storage; `None` = tanpa centang.
+    #[serde(default)]
+    pub last_message_ack: Option<i64>,
 }
 
 impl Chat {
+    /// Ack untuk centang preview daftar chat: hanya bila pesan terakhir
+    /// terbukti dari kita DAN ack-nya diketahui. Selain itu `None`
+    /// (tanpa centang), termasuk pesan masuk yang berawalan centang.
+    pub fn last_tick_ack(&self) -> Option<i64> {
+        match (self.last_message_from_me, self.last_message_ack) {
+            (Some(true), Some(ack)) => Some(ack),
+            _ => None,
+        }
+    }
+
     pub fn is_muted_at(&self, now_ts: i64) -> bool {
         match self.muted_until {
             Some(ts) if ts < 0 => true,
@@ -337,5 +356,92 @@ impl ConnectionTestResult {
             Self::Timeout => "Timeout (>10 detik)".to_string(),
             Self::Other(msg) => format!("Galat koneksi: {msg}"),
         }
+    }
+}
+
+/// Status presence nyata dari engine (WAHA `presence.update` /
+/// GET presence). Tidak pernah ditebak UI: tanpa event, subtitle faktual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PresenceKind {
+    Online,
+    Offline,
+    Typing,
+    Recording,
+    Paused,
+}
+
+impl PresenceKind {
+    pub fn from_waha_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "online" | "available" => Some(Self::Online),
+            "offline" | "unavailable" => Some(Self::Offline),
+            "typing" | "composing" => Some(Self::Typing),
+            "recording" => Some(Self::Recording),
+            "paused" => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
+/// Presence satu peserta dalam satu chat, cap waktu terima lokal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPresence {
+    pub chat_id: String,
+    pub participant: String,
+    pub kind: PresenceKind,
+    /// Unix detik terakhir dilihat bila engine melaporkannya.
+    pub last_seen_ts: Option<i64>,
+    /// Unix detik event diterima; typing/recording basi setelah
+    /// `TYPING_FRESH_SECS` agar indikator tidak menggantung selamanya.
+    pub updated_at_ts: i64,
+}
+
+pub const TYPING_FRESH_SECS: i64 = 12;
+
+impl ChatPresence {
+    pub fn is_typing_fresh(&self, now_ts: i64) -> bool {
+        matches!(self.kind, PresenceKind::Typing | PresenceKind::Recording)
+            && now_ts.saturating_sub(self.updated_at_ts) <= TYPING_FRESH_SECS
+            && self.updated_at_ts <= now_ts + TYPING_FRESH_SECS
+    }
+}
+
+#[cfg(test)]
+mod presence_and_tick_tests {
+    use super::*;
+
+    #[test]
+    fn tick_only_from_real_outbound_ack() {
+        let mut chat = Chat::default();
+        // Pesan masuk berawalan centang: tanpa field nyata -> tanpa centang.
+        chat.last_message_preview = Some("\u{2713} halo".into());
+        assert_eq!(chat.last_tick_ack(), None);
+        chat.last_message_from_me = Some(false);
+        chat.last_message_ack = Some(3);
+        assert_eq!(chat.last_tick_ack(), None);
+        chat.last_message_from_me = Some(true);
+        chat.last_message_ack = None;
+        assert_eq!(chat.last_tick_ack(), None);
+        chat.last_message_ack = Some(2);
+        assert_eq!(chat.last_tick_ack(), Some(2));
+    }
+
+    #[test]
+    fn typing_presence_expires() {
+        let p = ChatPresence {
+            chat_id: "1@c.us".into(),
+            participant: "1@c.us".into(),
+            kind: PresenceKind::Typing,
+            last_seen_ts: None,
+            updated_at_ts: 1_000,
+        };
+        assert!(p.is_typing_fresh(1_005));
+        assert!(!p.is_typing_fresh(1_000 + TYPING_FRESH_SECS + 1));
+        assert_eq!(
+            PresenceKind::from_waha_str("composing"),
+            Some(PresenceKind::Typing)
+        );
+        assert_eq!(PresenceKind::from_waha_str("???"), None);
     }
 }

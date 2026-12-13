@@ -29,6 +29,7 @@ pub struct NavRailParams<'a> {
     pub show_calls_tab: bool,
     pub calls_enabled: bool,
     pub profile_popover_open: bool,
+    pub is_demo: bool,
 }
 
 /// Col 1 — Left Navigation Rail (`64 x 900`, bg `#1D1F1F`, right border `1px #FFFFFF@0.10`) — F3-07, F3-08, D1, D6
@@ -67,6 +68,25 @@ pub fn render_nav_rail(ctx: &egui::Context, params: &NavRailParams<'_>) -> NavRa
             );
 
             ui.vertical_centered(|ui| {
+                if params.is_demo {
+                    // Badge Demo permanen: data sintetis tidak boleh
+                    // dikira akun WhatsApp nyata.
+                    let (badge_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(40.0, 18.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        badge_rect,
+                        egui::CornerRadius::same(9),
+                        ACCENT_DANGER,
+                    );
+                    ui.painter().text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Demo",
+                        crate::theme::font_semibold(10.0),
+                        TEXT_BRIGHT,
+                    );
+                    ui.add_space(8.0);
+                }
                 // Top Group (40x40 buttons, gap 6) -- urutan WhatsApp 2026
                 if rail_icon_btn(
                     ui,
@@ -365,6 +385,10 @@ fn rail_icon_btn_ex(
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
     paint_icon(ui, icon, icon_rect, color);
 
+    let a11y_label = match &badge {
+        Some(b) => format!("{tooltip} ({b})"),
+        None => tooltip.to_string(),
+    };
     if let Some(b) = badge {
         let badge_pos = egui::pos2(rect.right() - 8.0, rect.top() + 8.0);
         let badge_w = if b.len() > 2 { 22.0 } else { 18.0 };
@@ -382,5 +406,7 @@ fn rail_icon_btn_ex(
         ui.painter().circle_filled(dot_pos, 4.5, ACCENT_GREEN);
     }
 
+    crate::ui::responsive::a11y(&resp, egui::WidgetType::Button, a11y_label, Some(active));
+    crate::ui::responsive::focus_ring(ui, &resp, 20.0, 0.0);
     resp.on_hover_text(tooltip).clicked()
 }

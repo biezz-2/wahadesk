@@ -110,15 +110,12 @@ pub fn menu_pos(
     (pos, flip_x, flip_y)
 }
 
-/// Reduced-motion: `WAHADESK_REDUCED_MOTION=1` makes every transition
-/// instant (typing indicator excepted, it does not use these helpers).
+/// Reduced-motion efektif: override env `WAHADESK_REDUCED_MOTION`
+/// menang, lalu preferensi tri-state di Setelan, lalu pengaturan
+/// animasi sistem operasi (lihat `ui::responsive`). Semua transisi
+/// menjadi seketika; indikator mengetik/status juga menghormatinya.
 pub fn reduced_motion() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| {
-        std::env::var("WAHADESK_REDUCED_MOTION")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    })
+    crate::ui::responsive::reduced_motion_resolved()
 }
 
 /// Animate a scalar toward `target` over `dur` seconds with ease-out cubic.

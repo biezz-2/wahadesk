@@ -304,8 +304,18 @@ pub fn render_composer_bar(
                         if is_recording {
                             // Pulsing record dot + elapsed (WhatsApp voice note bar)
                             let now = ctx.input(|i| i.time);
-                            ctx.request_repaint();
-                            let pulse = 0.55 + 0.45 * ((now * 4.0).sin() as f32 * 0.5 + 0.5);
+                            // Repaint berkala saja: denyut 100 ms, atau
+                            // 500 ms statis saat reduced-motion (timer
+                            // detik tetap berjalan). Bukan tiap frame.
+                            let rec_reduced = crate::ui::anim::reduced_motion();
+                            ctx.request_repaint_after(std::time::Duration::from_millis(
+                                if rec_reduced { 500 } else { 100 },
+                            ));
+                            let pulse = if rec_reduced {
+                                1.0
+                            } else {
+                                0.55 + 0.45 * ((now * 4.0).sin() as f32 * 0.5 + 0.5)
+                            };
                             let (dot_r, _) =
                                 ui.allocate_exact_size(egui::vec2(22.0, 36.0), egui::Sense::hover());
                             ui.painter().circle_filled(

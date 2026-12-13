@@ -472,7 +472,25 @@ impl WahaDeskApp {
                     }
                 }
 
-                let dynamic_subtitle = if is_group {
+                // Presence nyata (typing segar/online/terakhir dilihat)
+                // menang atas subtitle faktual; tanpa data presence,
+                // tidak ada klaim online/mengetik sama sekali.
+                let presence_sub = if is_channel {
+                    None
+                } else {
+                    self.presence_subtitle(&chat_id, is_group, Local::now().timestamp())
+                };
+                let presence_typing = presence_sub
+                    .as_ref()
+                    .map(|(_, typing)| *typing)
+                    .unwrap_or(false);
+                if presence_typing {
+                    // Bangunkan UI agar indikator basi hilang tepat waktu.
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                }
+                let dynamic_subtitle = if let Some((text, _)) = presence_sub {
+                    text
+                } else if is_group {
                     // Subtitle grup WhatsApp = daftar peserta, bukan
                     // "{N} anggota". Sumber: metadata grup; cadangan:
                     // pengirim yang teramati di pesan termuat.
@@ -546,7 +564,7 @@ impl WahaDeskApp {
                                 font_semibold(16.0),
                                 title_max_w,
                             );
-                            let is_typing = dynamic_subtitle.starts_with("mengetik");
+                            let is_typing = presence_typing;
                             let subtitle_disp = ellipsis_to_width(
                                 ctx,
                                 &dynamic_subtitle,
@@ -585,11 +603,24 @@ impl WahaDeskApp {
                                                     ACCENT_GREEN,
                                                 ));
                                                 let now = ctx.input(|i| i.time);
-                                                ctx.request_repaint();
+                                                // Reduced-motion: titik statis
+                                                // tanpa repaint berkala (repaint
+                                                // 1 dtk untuk kedaluwarsa
+                                                // presence tetap di atas).
+                                                let typing_reduced = reduced_motion();
+                                                if !typing_reduced {
+                                                    ctx.request_repaint_after(
+                                                        std::time::Duration::from_millis(33),
+                                                    );
+                                                }
                                                 for k in 0..3 {
                                                     let phase =
                                                         ((now * 2.4) - k as f64 * 0.35).sin() as f32;
-                                                    let a = 0.35 + 0.65 * (phase * 0.5 + 0.5);
+                                                    let a = if typing_reduced {
+                                                        0.85
+                                                    } else {
+                                                        0.35 + 0.65 * (phase * 0.5 + 0.5)
+                                                    };
                                                     let (dr, _) = ui.allocate_exact_size(
                                                         egui::vec2(5.0, 12.0),
                                                         egui::Sense::hover(),
@@ -618,8 +649,19 @@ impl WahaDeskApp {
                                     });
                                 })
                                 .response
-                                .interact(egui::Sense::click())
-                                .on_hover_text(if is_group {
+                                .interact(egui::Sense::click());
+                            crate::ui::responsive::a11y(
+                                &header_left,
+                                egui::WidgetType::Button,
+                                if is_group {
+                                    format!("Info grup {chat_title}")
+                                } else {
+                                    format!("Info kontak {chat_title}")
+                                },
+                                None,
+                            );
+                            crate::ui::responsive::focus_ring(ui, &header_left, 12.0, 0.0);
+                            let header_left = header_left.on_hover_text(if is_group {
                                     "Info grup"
                                 } else {
                                     "Info kontak"
@@ -988,11 +1030,41 @@ impl WahaDeskApp {
                     self.highlighted_message_id = None;
                 }
                 let mut consume_scroll_target = false;
+                // Jendela render pesan: hanya N pesan terakhir yang
+                // dirender per frame (tombol "Muat pesan lebih lama"
+                // memperluasnya). Target lompat/banner unread di luar
+                // jendela otomatis memperluas jendela agar tidak hilang.
+                let total_msgs = self.messages.len();
+                let win_id = egui::Id::new(("wahadesk_msg_window", &chat_id));
+                let mut win_shown = ctx.data_mut(|d| {
+                    *d.get_temp_mut_or_insert_with::<usize>(
+                        win_id,
+                        || crate::ui::responsive::MSG_WINDOW_INITIAL,
+                    )
+                });
+                let mut win_need = win_shown;
+                if let Some(target) = self.scroll_to_message_id.as_deref() {
+                    if let Some(pos) =
+                        self.messages.iter().position(|m| m.message_id == target)
+                    {
+                        win_need = win_need.max(total_msgs - pos);
+                    }
+                }
+                if let Some(banner_idx) = unread_banner_idx {
+                    if self.chat_initial_unread > 0 {
+                        win_need = win_need.max(total_msgs - banner_idx);
+                    }
+                }
+                if win_need != win_shown {
+                    win_shown = win_need;
+                    ctx.data_mut(|d| d.insert_temp(win_id, win_shown));
+                }
+                let win_start =
+                    crate::ui::responsive::message_window_start(total_msgs, win_shown);
                 let entrance_progress = message_entrance_progress(
                     ctx,
                     &chat_id,
-                    &self
-                        .messages
+                    &self.messages[win_start..]
                         .iter()
                         .map(|m| m.message_id.clone())
                         .collect::<Vec<_>>(),
@@ -1105,7 +1177,40 @@ impl WahaDeskApp {
                         let is_multi_party = is_group || is_channel;
                         let mut last_date: Option<chrono::NaiveDate> = None;
 
-                        for msg_idx in 0..self.messages.len() {
+                        if win_start > 0 {
+                            ui.vertical_centered(|ui| {
+                                let resp = ui.button(format!(
+                                    "Muat pesan lebih lama ({win_start} pesan tersembunyi)"
+                                ));
+                                crate::ui::responsive::a11y(
+                                    &resp,
+                                    egui::WidgetType::Button,
+                                    format!(
+                                        "Muat pesan lebih lama, {win_start} pesan tersembunyi"
+                                    ),
+                                    None,
+                                );
+                                crate::ui::responsive::focus_ring(ui, &resp, 8.0, 0.0);
+                                if resp.clicked() {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(
+                                            win_id,
+                                            win_shown
+                                                + crate::ui::responsive::MSG_WINDOW_STEP,
+                                        )
+                                    });
+                                    // Jangkar: tetap di pesan pertama yang
+                                    // tadi terlihat setelah jendela meluas.
+                                    if let Some(first) = self.messages.get(win_start) {
+                                        self.scroll_to_message_id =
+                                            Some(first.message_id.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
+
+                        for msg_idx in win_start..self.messages.len() {
                             let msg = &self.messages[msg_idx];
 
                             // F4-07: Date divider pill when calendar day changes
@@ -1216,12 +1321,14 @@ impl WahaDeskApp {
                             }
 
                             // F4-08: <5 min message grouping (spacing 3px vs 12px)
-                            let is_continuation = msg_idx > 0
+                            let is_continuation = msg_idx > win_start
                                 && unread_banner_idx != Some(msg_idx)
                                 && should_group_messages(&self.messages[msg_idx - 1], msg);
-                            let entrance_t =
-                                entrance_progress.get(msg_idx).copied().unwrap_or(1.0);
-                            if msg_idx > 0 {
+                            let entrance_t = entrance_progress
+                                .get(msg_idx - win_start)
+                                .copied()
+                                .unwrap_or(1.0);
+                            if msg_idx > win_start {
                                 ui.add_space(if is_continuation { 3.0 } else { 12.0 });
                             }
                             // New message slides up 8px while fading in.
@@ -2109,6 +2216,30 @@ impl WahaDeskApp {
                                                     })
                                                     .response
                                                     .interact(egui::Sense::click());
+                                                // Aksesibilitas bubble: peran
+                                                // label + pengirim, waktu, isi
+                                                // ringkas untuk pembaca layar.
+                                                {
+                                                    let isi = if clean_caption.trim().is_empty() {
+                                                        "media".to_string()
+                                                    } else {
+                                                        truncate_preview(&clean_caption, 120)
+                                                    };
+                                                    crate::ui::responsive::a11y(
+                                                        &frame_resp,
+                                                        egui::WidgetType::Label,
+                                                        if is_out {
+                                                            format!(
+                                                                "Pesan Anda, {time_str}: {isi}"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Pesan dari {sender_display}, {time_str}: {isi}"
+                                                            )
+                                                        },
+                                                        None,
+                                                    );
+                                                }
 
                                                 let bubble_rect = frame_resp.rect;
 
@@ -2175,6 +2306,15 @@ impl WahaDeskApp {
                                                             &msg.message_id,
                                                         )),
                                                         egui::Sense::click(),
+                                                    );
+                                                    crate::ui::responsive::a11y(
+                                                        &chev_resp,
+                                                        egui::WidgetType::Button,
+                                                        "Menu pesan".to_string(),
+                                                        None,
+                                                    );
+                                                    crate::ui::responsive::focus_ring(
+                                                        ui, &chev_resp, 12.0, 0.0,
                                                     );
                                                     let hover_t = anim_hover(
                                                         ctx,
@@ -2831,6 +2971,17 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                 fade(egui::Color32::from_rgb(0x0A, 0x0A, 0x0A), fab_t),
                             );
                         }
+                        crate::ui::responsive::a11y(
+                            &fab_resp,
+                            egui::WidgetType::Button,
+                            if badge_n > 0 {
+                                format!("Ke pesan terbaru, {badge_n} pesan belum dibaca")
+                            } else {
+                                "Ke pesan terbaru".to_string()
+                            },
+                            None,
+                        );
+                        crate::ui::responsive::focus_ring(ui, &fab_resp, 20.0, 0.0);
                         if fab_resp.on_hover_text("Ke pesan terbaru").clicked() && fab_visible {
                             self.scroll_to_bottom_frames = 6;
                             self.conversation_near_bottom = true;
@@ -3256,20 +3407,80 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                             self.selected_message_ids.clear();
                                         }
                                         if ui
-                                            .add_enabled(count > 0, egui::Button::new("Hapus lokal"))
+                                            .add_enabled(
+                                                count > 0,
+                                                egui::Button::new("Sembunyikan di sini"),
+                                            )
+                                            .on_hover_text(
+                                                "Sembunyikan hanya di komputer ini; pesan tetap ada di WhatsApp",
+                                            )
                                             .clicked()
                                         {
-                                            let del = self.selected_message_ids.clone();
-                                            self.messages
-                                                .retain(|m| !del.contains(&m.message_id));
+                                            let del: Vec<String> = self
+                                                .selected_message_ids
+                                                .iter()
+                                                .cloned()
+                                                .collect();
+                                            if let Some(ref acc_id) = active_acc {
+                                                self.send_cmd(
+                                                    AppCommand::HideMessagesLocal {
+                                                        account_id: acc_id.clone(),
+                                                        chat_id: chat_id.clone(),
+                                                        message_ids: del,
+                                                    },
+                                                );
+                                            }
                                             self.selection_mode = false;
                                             self.selected_message_ids.clear();
-                                            self.banner_info = Some(format!(
-                                                "{count} pesan dihapus dari tampilan lokal."
-                                            ));
+                                        }
+                                        // Hapus untuk semua: hanya pesan
+                                        // sendiri (DELETE resmi WAHA).
+                                        let all_own = count > 0
+                                            && self
+                                                .messages
+                                                .iter()
+                                                .filter(|m| {
+                                                    self.selected_message_ids
+                                                        .contains(&m.message_id)
+                                                })
+                                                .all(|m| {
+                                                    m.direction
+                                                        == MessageDirection::Outbound
+                                                });
+                                        if ui
+                                            .add_enabled(
+                                                all_own,
+                                                egui::Button::new("Hapus untuk semua"),
+                                            )
+                                            .on_hover_text(if all_own {
+                                                "Hapus pesan sendiri untuk semua orang"
+                                            } else {
+                                                "Hanya pesan sendiri yang bisa dihapus untuk semua"
+                                            })
+                                            .clicked()
+                                        {
+                                            let del: Vec<String> = self
+                                                .selected_message_ids
+                                                .iter()
+                                                .cloned()
+                                                .collect();
+                                            if let Some(ref acc_id) = active_acc {
+                                                self.send_cmd(
+                                                    AppCommand::DeleteMessagesForEveryone {
+                                                        account_id: acc_id.clone(),
+                                                        chat_id: chat_id.clone(),
+                                                        message_ids: del,
+                                                    },
+                                                );
+                                            }
+                                            self.selection_mode = false;
+                                            self.selected_message_ids.clear();
                                         }
                                         if ui
-                                            .add_enabled(count > 0, egui::Button::new("Teruskan"))
+                                            .add_enabled(
+                                                count > 0,
+                                                egui::Button::new("Salin ke kolom ketik"),
+                                            )
                                             .clicked()
                                         {
                                             let joined: String = self
@@ -3286,7 +3497,7 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                             self.selection_mode = false;
                                             self.selected_message_ids.clear();
                                             self.banner_info = Some(
-                                                "Pesan terpilih disiapkan di kolom ketik untuk diteruskan."
+                                                "Pesan terpilih disalin ke kolom ketik (belum diteruskan)."
                                                     .into(),
                                             );
                                         }
@@ -3360,6 +3571,44 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                     self.drafts.remove(&chat_id);
                 } else {
                     self.drafts.insert(chat_id.clone(), self.composer_text.clone());
+                }
+
+                // Indikator mengetik nyata: startTyping di-throttle
+                // (maks 1x/4 dtk per chat), stopTyping saat kolom kosong
+                // atau pindah chat. Tanpa capability typing, tidak kirim.
+                if self.engine_capabilities.typing && !is_read_only {
+                    if let Some(ref acc_id) = active_acc {
+                        let has_text = !self.composer_text.trim().is_empty();
+                        match self.typing_sent.clone() {
+                            Some((sent_chat, _sent_at)) if sent_chat != chat_id => {
+                                self.send_cmd(AppCommand::SetTyping {
+                                    account_id: acc_id.clone(),
+                                    chat_id: sent_chat,
+                                    typing: false,
+                                });
+                                self.typing_sent = None;
+                            }
+                            Some((_, sent_at)) if !has_text => {
+                                let _ = sent_at;
+                                self.send_cmd(AppCommand::SetTyping {
+                                    account_id: acc_id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    typing: false,
+                                });
+                                self.typing_sent = None;
+                            }
+                            Some((_, sent_at)) if now_secs - sent_at < 4.0 => {}
+                            _ if has_text => {
+                                self.send_cmd(AppCommand::SetTyping {
+                                    account_id: acc_id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    typing: true,
+                                });
+                                self.typing_sent = Some((chat_id.clone(), now_secs));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
 
                 // Caption media = teks composer saat melampirkan; teks

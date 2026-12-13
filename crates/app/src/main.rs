@@ -101,7 +101,10 @@ fn main() -> eframe::Result<()> {
             .with_resizable(false)
             .with_visible(false);
     } else {
-        viewport = viewport.with_min_inner_size([900.0, 580.0]);
+        viewport = viewport.with_min_inner_size([
+            crate::ui::responsive::WINDOW_MIN_W,
+            crate::ui::responsive::WINDOW_MIN_H,
+        ]);
     }
     let options = eframe::NativeOptions {
         viewport,
