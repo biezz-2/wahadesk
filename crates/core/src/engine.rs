@@ -25,6 +25,10 @@ pub struct EngineCapabilities {
     /// Arsip via endpoint resmi WAHA POST .../chats/{id}/archive.
     #[serde(default)]
     pub archive_remote: bool,
+    /// Kode pairing 8 karakter: embedded via whatsmeow PairPhone,
+    /// WAHA Remote via endpoint resmi auth/request-code.
+    #[serde(default)]
+    pub pairing_code: bool,
 }
 
 impl EngineCapabilities {
@@ -45,6 +49,7 @@ impl EngineCapabilities {
             presence: true,
             typing: true,
             archive_remote: false,
+            pairing_code: true,
         }
     }
 
@@ -73,6 +78,7 @@ impl EngineCapabilities {
             presence: true,
             typing: true,
             archive_remote: true,
+            pairing_code: true,
         }
     }
 
