@@ -5813,6 +5813,7 @@ mod tests {
             DemoScreen::IconSheet,
             DemoScreen::StatusBanner,
             DemoScreen::MediaPreview,
+            DemoScreen::Channels,
         ];
         for screen in screens {
             let ctx = egui::Context::default();

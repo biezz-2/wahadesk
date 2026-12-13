@@ -1,6 +1,7 @@
 mod app_state;
 mod demo;
 mod embedded_engine;
+mod headless_screenshot;
 mod pin_lock;
 mod theme;
 mod ui;
@@ -62,12 +63,47 @@ fn main() -> eframe::Result<()> {
     );
     if demo_cfg.is_none()
         && args.iter().any(|a| {
-            a == "--screenshot" || a.starts_with("--screenshot=") || a.starts_with("--window")
+            a == "--screenshot"
+                || a.starts_with("--screenshot=")
+                || a.starts_with("--window")
+                || a == "--screenshot-window"
         })
     {
         eprintln!(
-            "[wahadesk-screenshot] --screenshot/--window hanya aktif bersama --demo; diabaikan"
+            "[wahadesk-screenshot] --screenshot/--window/--screenshot-window hanya aktif bersama --demo; diabaikan"
         );
+    }
+
+    // Screenshot demo bawaan HEADLESS (tanpa jendela/display) agar aman di
+    // sesi SSH/CI non-interaktif: harness jendela lama menggantung di sana
+    // karena frame event-loop tidak pernah tiba (lihat headless_screenshot.rs).
+    // `--screenshot-window` / WAHADESK_SCREENSHOT_WINDOW=1 memilih jalur
+    // eframe lama (butuh desktop interaktif).
+    if let Some(cfg) = &demo_cfg {
+        if let Some(path) = &cfg.screenshot {
+            let env_window_shot = std::env::var("WAHADESK_SCREENSHOT_WINDOW").ok();
+            if !headless_screenshot::wants_window_screenshot(&args, env_window_shot.as_deref()) {
+                match headless_screenshot::render_demo_screenshot(cfg, path) {
+                    Ok(report) => {
+                        eprintln!(
+                            "[wahadesk-screenshot] tersimpan (headless): {} ({}x{} px, {} frame, {} primitif, {} segitiga, {:?})",
+                            path.display(),
+                            report.width,
+                            report.height,
+                            report.frames,
+                            report.primitives,
+                            report.triangles,
+                            report.elapsed
+                        );
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        eprintln!("[wahadesk-screenshot] GAGAL (headless): {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
     }
 
     let db_path = default_db_path();
