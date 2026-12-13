@@ -8,6 +8,25 @@ pub enum LoginAction {
     OpenRemoteSettings,
     OpenHelp,
     CancelToChats,
+    RequestPairingCode(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginTab {
+    #[default]
+    Qr,
+    PairingCode,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PairingUiState {
+    pub tab: LoginTab,
+    pub phone: String,
+    pub code: Option<String>,
+    pub expires_at: Option<f64>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
 }
 
 /// Screen 01: WhatsApp Web — Login (Light Mode 1440x900) — F3-02, F3-03, F3-04
@@ -24,6 +43,7 @@ pub fn render_login_screen(
     qr_texture: Option<&egui::TextureHandle>,
     stay_logged_in: &mut bool,
     has_other_connected: bool,
+    pairing: &mut PairingUiState,
 ) -> LoginAction {
     let mut action = LoginAction::None;
 
@@ -161,6 +181,31 @@ pub fn render_login_screen(
 
                         ui.add_space(24.0);
 
+                        ui.horizontal(|ui| {
+                            for (tab, label) in [
+                                (LoginTab::Qr, "Kode QR"),
+                                (LoginTab::PairingCode, "Kode pairing"),
+                            ] {
+                                let selected = pairing.tab == tab;
+                                let btn = egui::Button::new(rich_semibold(
+                                    label,
+                                    13.5,
+                                    if selected { egui::Color32::WHITE } else { LOGIN_TEXT },
+                                ))
+                                .fill(if selected { BRAND_TEAL_DARK } else { LOGIN_CARD })
+                                .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
+                                .corner_radius(egui::CornerRadius::same(18))
+                                .min_size(egui::vec2(150.0, 36.0));
+                                if ui.add(btn).clicked() {
+                                    pairing.tab = tab;
+                                }
+                                ui.add_space(8.0);
+                            }
+                        });
+                        ui.add_space(16.0);
+                        if pairing.tab == LoginTab::PairingCode {
+                            action = render_pairing_panel(ui, session_name, pairing, card_w);
+                        } else {
                         // F3-04: Main Login Card (880x364, r=24, pad 44/52, gap 48)
                         egui::Frame::new()
                             .fill(LOGIN_CARD)
@@ -377,6 +422,7 @@ pub fn render_login_screen(
                                 });
                             });
 
+                        } // tab QR
                         ui.add_space(20.0);
 
                         // F11-05 & Lampiran A: Explicit unofficial-client onboarding disclaimer
@@ -431,6 +477,181 @@ pub fn render_login_screen(
                 });
         });
 
+    action
+}
+
+/// Panel tab Kode pairing: input nomor internasional, kode 8
+/// karakter berkelompok, salin, hitung mundur, minta kode baru,
+/// galat jujur (tidak pernah kode palsu).
+fn render_pairing_panel(
+    ui: &mut egui::Ui,
+    session_name: &str,
+    pairing: &mut PairingUiState,
+    card_w: f32,
+) -> LoginAction {
+    let mut action = LoginAction::None;
+    let now = ui.input(|i| i.time);
+    egui::Frame::new()
+        .fill(LOGIN_CARD)
+        .corner_radius(egui::CornerRadius::same(LOGIN_CARD_RADIUS as u8))
+        .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
+        .inner_margin(egui::Margin::symmetric(52, 40))
+        .show(ui, |ui| {
+            ui.set_width(card_w - 104.0);
+            ui.label(rich_regular("Masuk dengan kode pairing", 28.0, LOGIN_TEXT));
+            ui.add_space(6.0);
+            ui.label(rich_regular(
+                format!("Sesi: {session_name} - tautkan tanpa memindai QR."),
+                14.0,
+                LOGIN_SUBTEXT,
+            ));
+            ui.add_space(18.0);
+            for (num, text) in [
+                ("1", "Masukkan nomor WhatsApp format internasional (contoh +62...)"),
+                ("2", "Di ponsel: Pengaturan > Perangkat tertaut > Tautkan perangkat"),
+                ("3", "Ketuk Tautkan dengan nomor telepon lalu masukkan kode 8 karakter"),
+            ] {
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    ui.painter().circle_stroke(
+                        r.center(),
+                        11.5_f32,
+                        egui::Stroke::new(1.0_f32, LOGIN_BORDER),
+                    );
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        num,
+                        font_medium(12.0),
+                        LOGIN_TEXT,
+                    );
+                    ui.add_space(12.0);
+                    ui.add(egui::Label::new(rich_regular(text, 15.0, LOGIN_TEXT)).wrap());
+                });
+                ui.add_space(12.0);
+            }
+            ui.add_space(6.0);
+            ui.label(rich_medium("Nomor telepon (format internasional)", 13.0, LOGIN_TEXT));
+            ui.add_space(6.0);
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut pairing.phone)
+                    .hint_text("+62 812-3456-7890")
+                    .desired_width(360.0)
+                    .font(font_regular(16.0)),
+            );
+            let submit = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(14.0);
+            let expired = pairing.expires_at.map(|t| now >= t).unwrap_or(false);
+            let btn_label = if pairing.loading {
+                "Meminta kode..."
+            } else if pairing.code.is_some() {
+                "Minta kode baru"
+            } else {
+                "Minta kode pairing"
+            };
+            let btn = ui.add_enabled(
+                !pairing.loading,
+                egui::Button::new(rich_semibold(btn_label, 14.0, egui::Color32::WHITE))
+                    .fill(BRAND_TEAL_DARK)
+                    .corner_radius(egui::CornerRadius::same(22))
+                    .min_size(egui::vec2(220.0, 44.0)),
+            );
+            if (btn.clicked() || submit) && !pairing.loading {
+                action = LoginAction::RequestPairingCode(pairing.phone.clone());
+            }
+            if pairing.loading {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(rich_regular(
+                        "Menghubungi WhatsApp untuk kode pairing...",
+                        13.0,
+                        LOGIN_SUBTEXT,
+                    ));
+                });
+            }
+            if let Some(code) = pairing.code.clone() {
+                ui.add_space(22.0);
+                ui.label(rich_medium("Kode pairing Anda", 13.0, LOGIN_TEXT));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(0xF0, 0xF2, 0xF5))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
+                        .inner_margin(egui::Margin::symmetric(24, 14))
+                        .show(ui, |ui| {
+                            ui.label(rich_bold(&code, 34.0, LOGIN_TEXT));
+                        });
+                    ui.add_space(12.0);
+                    if ui
+                        .add(
+                            egui::Button::new(rich_medium("Salin kode", 13.0, LOGIN_TEXT))
+                                .fill(LOGIN_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, LOGIN_BORDER))
+                                .corner_radius(egui::CornerRadius::same(18))
+                                .min_size(egui::vec2(120.0, 38.0)),
+                        )
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(code.replace('-', ""));
+                        pairing.notice = Some("Kode disalin.".into());
+                    }
+                });
+                ui.add_space(10.0);
+                if expired {
+                    ui.label(rich_medium(
+                        "Kode kemungkinan sudah kedaluwarsa. Minta kode baru di atas.",
+                        13.0,
+                        egui::Color32::from_rgb(0xB3, 0x26, 0x1E),
+                    ));
+                } else if let Some(exp) = pairing.expires_at {
+                    let sisa = (exp - now).ceil().max(0.0) as u64;
+                    ui.label(rich_regular(
+                        format!(
+                            "Segera masukkan di ponsel. Jendela login tersisa sekitar {}:{:02}.",
+                            sisa / 60,
+                            sisa % 60
+                        ),
+                        13.0,
+                        LOGIN_SUBTEXT,
+                    ));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(500));
+                } else {
+                    ui.label(rich_regular(
+                        "Segera masukkan di ponsel; kode pairing berumur pendek.",
+                        13.0,
+                        LOGIN_SUBTEXT,
+                    ));
+                }
+            }
+            if let Some(err) = &pairing.error {
+                ui.add_space(14.0);
+                ui.add(
+                    egui::Label::new(rich_medium(
+                        err.clone(),
+                        13.5,
+                        egui::Color32::from_rgb(0xB3, 0x26, 0x1E),
+                    ))
+                    .wrap(),
+                );
+            }
+            if let Some(notice) = &pairing.notice {
+                ui.add_space(10.0);
+                ui.label(rich_regular(notice.clone(), 13.0, BRAND_TEAL_DARK));
+            }
+            ui.add_space(16.0);
+            ui.add(
+                egui::Label::new(rich_regular(
+                    "Bila server WAHA Remote tidak mendukung kode pairing, galatnya ditampilkan apa adanya; gunakan tab Kode QR sebagai cadangan.",
+                    12.5,
+                    LOGIN_SUBTEXT,
+                ))
+                .wrap(),
+            );
+        });
     action
 }
 

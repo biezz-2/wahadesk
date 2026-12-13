@@ -17,7 +17,10 @@ pub enum RightDrawerAction {
     OpenCommunity(String),
     JumpToMessage(String),
     /// "Kirim pesan" ke kontak/anggota: buka (atau buat) DM orang ini.
-    OpenDirectChat { jid: String, name: String },
+    OpenDirectChat {
+        jid: String,
+        name: String,
+    },
     /// "Kirim pesan" pada info grup yang sedang terbuka: tutup drawer,
     /// fokus composer grup ini.
     FocusComposer,
@@ -286,9 +289,7 @@ fn render_group_info_drawer(
                             }
                         } else {
                             wahadesk_core::format_phone_from_jid(chat_id)
-                                .unwrap_or_else(|| {
-                                    wahadesk_core::display_label_for_jid(chat_id)
-                                })
+                                .unwrap_or_else(|| wahadesk_core::display_label_for_jid(chat_id))
                         };
                         ui.label(rich_regular(sub, 13.0, TEXT_SECONDARY));
                         ui.add_space(16.0);
@@ -779,11 +780,9 @@ fn render_group_info_drawer(
                                     ring,
                                 );
                                 ui.add_space(10.0);
-                                let can_dm = !is_me
-                                    && crate::worker::is_user_jid(&member.jid);
+                                let can_dm = !is_me && crate::worker::is_user_jid(&member.jid);
                                 ui.vertical(|ui| {
-                                    let w = ui.available_width()
-                                        - if can_dm { 104.0 } else { 0.0 };
+                                    let w = ui.available_width() - if can_dm { 104.0 } else { 0.0 };
                                     ui.set_width(w.max(80.0));
                                     ui.horizontal(|ui| {
                                         ui.label(rich_medium(
@@ -819,9 +818,7 @@ fn render_group_info_drawer(
                                     };
                                     ui.label(rich_regular(sub_txt, 12.0, TEXT_SECONDARY));
                                 });
-                                if !is_me
-                                    && crate::worker::is_user_jid(&member.jid)
-                                {
+                                if !is_me && crate::worker::is_user_jid(&member.jid) {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -1059,6 +1056,22 @@ fn render_search_messages_drawer(
             .collect();
         render_calendar_popover(ctx, calendar, cal_btn_pos, &dates_with_msgs);
     }
+
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.add(
+            egui::Label::new(rich_regular(
+                format!(
+                    "Cakupan: {} pesan yang sudah dimuat di obrolan ini. Gulir ke atas di percakapan untuk memuat riwayat lebih lama agar ikut dicari.",
+                    messages.len()
+                ),
+                11.5,
+                TEXT_SECONDARY,
+            ))
+            .wrap(),
+        );
+    });
+    ui.add_space(6.0);
 
     let q = query.trim().to_lowercase();
     let target_date = calendar

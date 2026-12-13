@@ -23,15 +23,13 @@ use crate::ui::helpers::{
     BG_CHAT_CANVAS, BG_HEADER, BG_SIDEBAR, TEXT_MUTED,
 };
 use crate::ui::icons::{icon_button, inline_icon, paint_icon, Icon};
+use crate::ui::media_viewer::{format_media_duration, media_caption, MediaKind, MediaPreviewState};
 use crate::ui::message_bubble::{
     bubble_content_width, bubble_corner_radius, compute_unread_banner_index, ellipsis_to_width,
     format_date_pill, is_dangerous_executable_ext, measure_text_width, measure_wrapped_text,
     meta_cluster_width, paint_meta_cluster, render_document_card, render_rich_message_text,
     should_group_messages, truncate_to_max_rows, MetaPlacement, BUBBLE_MAX_W, BUBBLE_PAD_X,
     META_ROW_H,
-};
-use crate::ui::media_viewer::{
-    format_media_duration, media_caption, MediaKind, MediaPreviewState,
 };
 use crate::ui::{MediaHubTab, RightDrawerMode};
 use crate::worker::{canonical_user_jid, AppCommand, ReplyTarget};
@@ -360,15 +358,23 @@ impl WahaDeskApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(rich_semibold(
-                                    format!(
-                                        "Hasil Pencarian Lokal ({} pesan)",
-                                        self.search_results.len()
-                                    ),
+                                    match self.search_total {
+                                        Some(total) => format!(
+                                            "Hasil Pencarian Lokal ({} dari {} pesan di riwayat tersimpan lokal, termasuk halaman lama yang sudah dimuat)",
+                                            self.search_results.len(),
+                                            total
+                                        ),
+                                        None => format!(
+                                            "Hasil Pencarian Lokal ({} pesan di riwayat tersimpan lokal)",
+                                            self.search_results.len()
+                                        ),
+                                    },
                                     13.0,
                                     TEXT_BRIGHT,
                                 ));
                                 if ui.small_button("Bersihkan").clicked() {
                                     self.search_results.clear();
+                                    self.search_total = None;
                                 }
                             });
                             // Hasil dari chat terkunci yang belum dibuka
@@ -1055,8 +1061,13 @@ impl WahaDeskApp {
                         win_need = win_need.max(total_msgs - banner_idx);
                     }
                 }
+                if self.pending_window_grow > 0 {
+                    win_shown += self.pending_window_grow;
+                    self.pending_window_grow = 0;
+                    ctx.data_mut(|d| d.insert_temp(win_id, win_shown));
+                }
                 if win_need != win_shown {
-                    win_shown = win_need;
+                    win_shown = win_need.max(win_shown);
                     ctx.data_mut(|d| d.insert_temp(win_id, win_shown));
                 }
                 let win_start =
@@ -1091,7 +1102,7 @@ impl WahaDeskApp {
 
                         // F4-07: E2EE system pill hanya di awal riwayat
                         // (muatan pesan < 50, termasuk demo), bukan selalu.
-                        if self.messages.len() < 50 {
+                        if self.messages.len() < 50 && !self.messages_has_more {
                             let pill_t = entrance_once(
                                 ctx,
                                 egui::Id::new(("e2ee_pill", &chat_id)),
@@ -1176,6 +1187,73 @@ impl WahaDeskApp {
                         let max_bubble_w = (ui.available_width() * 0.66).clamp(240.0, BUBBLE_MAX_W);
                         let is_multi_party = is_group || is_channel;
                         let mut last_date: Option<chrono::NaiveDate> = None;
+
+                        if win_start == 0
+                            && (self.older_loading
+                                || self.older_error.is_some()
+                                || self.messages_has_more)
+                            && !self.messages.is_empty()
+                        {
+                            ui.vertical_centered(|ui| {
+                                if self.older_loading {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(rich_regular(
+                                            "Memuat pesan lebih lama...",
+                                            12.5,
+                                            TEXT_SECONDARY,
+                                        ));
+                                    });
+                                } else if let Some(err) = self.older_error.clone() {
+                                    ui.label(rich_regular(
+                                        format!("Gagal memuat pesan lebih lama: {err}"),
+                                        12.5,
+                                        TEXT_SECONDARY,
+                                    ));
+                                    if ui.button("Coba lagi memuat pesan lebih lama").clicked() {
+                                        if let (Some(acc_id), Some(first)) = (
+                                            self.selected_account_id.clone(),
+                                            self.messages.first().cloned(),
+                                        ) {
+                                            self.older_loading = true;
+                                            self.older_error = None;
+                                            deferred_cmds.push(AppCommand::LoadOlderMessages {
+                                                account_id: acc_id,
+                                                chat_id: chat_id.clone(),
+                                                before_ts: first.timestamp,
+                                                before_id: first.message_id.clone(),
+                                                loaded_count: self.messages.len(),
+                                            });
+                                        }
+                                    }
+                                } else if self.messages_has_more {
+                                    let label = match self.messages_total {
+                                        Some(total) => format!(
+                                            "Muat pesan lebih lama ({} dari {} pesan termuat)",
+                                            self.messages.len(),
+                                            total
+                                        ),
+                                        None => "Muat pesan lebih lama".to_string(),
+                                    };
+                                    if ui.button(label).clicked() {
+                                        if let (Some(acc_id), Some(first)) = (
+                                            self.selected_account_id.clone(),
+                                            self.messages.first().cloned(),
+                                        ) {
+                                            self.older_loading = true;
+                                            deferred_cmds.push(AppCommand::LoadOlderMessages {
+                                                account_id: acc_id,
+                                                chat_id: chat_id.clone(),
+                                                before_ts: first.timestamp,
+                                                before_id: first.message_id.clone(),
+                                                loaded_count: self.messages.len(),
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
 
                         if win_start > 0 {
                             ui.vertical_centered(|ui| {
@@ -2902,6 +2980,31 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                     }
                     dist
                 };
+                // Paginasi riwayat: scroll ke atas saat semua pesan
+                // termuat sudah dirender -> muat halaman lebih lama.
+                // Jangkar posisi dijaga OlderMessagesLoaded.
+                if win_start == 0
+                    && self.messages_has_more
+                    && !self.older_loading
+                    && self.older_error.is_none()
+                    && !self.messages.is_empty()
+                    && scroll_out.state.offset.y < 240.0
+                    && ctx.input(|i| i.smooth_scroll_delta.y > 1.0)
+                {
+                    if let (Some(acc_id), Some(first)) = (
+                        self.selected_account_id.clone(),
+                        self.messages.first().cloned(),
+                    ) {
+                        self.older_loading = true;
+                        self.send_cmd(AppCommand::LoadOlderMessages {
+                            account_id: acc_id,
+                            chat_id: chat_id.clone(),
+                            before_ts: first.timestamp,
+                            before_id: first.message_id.clone(),
+                            loaded_count: self.messages.len(),
+                        });
+                    }
+                }
                 // FAB scroll-to-bottom: fade + geser 140 ms, badge unread,
                 // klik = scroll ke pesan terbaru (mekanisme scroll_to_cursor
                 // + stick_to_bottom yang sudah ada).
@@ -3758,7 +3861,6 @@ paint_emoji_centered(ui, er, emoji, 24.0);
             });
     }
 }
-
 
 /// Renders up to `visible` sticker entries (lazy rendering). Ready
 /// stickers are image buttons; pending/failed are honest placeholders.
