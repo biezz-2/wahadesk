@@ -103,6 +103,7 @@ func (e *Engine) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"remote_waha":             false,
 		"sticker_sync":            true,
 		"sticker_installed_packs": false,
+		"pairing_code":            true,
 	})
 }
 
