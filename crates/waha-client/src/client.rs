@@ -1,7 +1,8 @@
 use crate::dto::{
-    ChatOverviewDto, MessageDto, QrResponseDto, ReplyQuote, SendMediaRequest, SendTextRequest,
-    SendTextResponse, SendVoiceFile, SendVoiceRequest, SessionSummaryDto, StatusDto, StickerDto,
-    StickerPageDto, StickerRefreshDto,
+    parse_group_metadata, ChannelDto, ChatOverviewDto, ContactDto, MessageDto, QrResponseDto,
+    ReplyQuote, SendMediaRequest, SendTextRequest, SendTextResponse, SendVoiceFile,
+    SendVoiceRequest, SessionSummaryDto, StatusDto, StickerDto, StickerPageDto,
+    StickerRefreshDto,
 };
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -57,6 +58,21 @@ pub enum WahaClientError {
     Network(String),
     #[error("Gagal mengurai respons JSON WAHA: {0}")]
     Decode(String),
+    /// Fitur tidak didukung backend ini (mis. daftar status/komunitas/
+    /// library stiker di WAHA resmi). Pesan jujur per fitur untuk UI,
+    /// bukan 404 mentah dan bukan sukses palsu.
+    #[error("{0}")]
+    Unsupported(String),
+}
+
+/// Backend di balik `WahaClient`: engine Go tertanam WahaDesk dengan
+/// endpoint kustom, atau WAHA resmi (Remote HTTPS / Local eksternal)
+/// dengan API publik waha.devlike.pro. Pemetaan endpoint berbeda per
+/// backend; lihat docs/WAHA_REMOTE_MAPPING.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Embedded,
+    WahaOfficial,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +94,25 @@ pub struct DownloadedMedia {
 /// bukan JSON mentah, ke pengguna.
 fn extract_http_error_message(body: &str) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        // WAHA resmi (Nest): {"message":"...","statusCode":422} atau
+        // {"message":["..."],"error":"Bad Request"}. Engine tertanam:
+        // {"error":"..."}. `message` string menang, kecuali "Bad Request"
+        // generik yang kalah dari daftar message.
+        if let Some(msg) = value.get("message").and_then(|v| v.as_str()) {
+            if !msg.trim().is_empty() {
+                return msg.chars().take(300).collect();
+            }
+        }
+        if let Some(list) = value.get("message").and_then(|v| v.as_array()) {
+            let joined = list
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !joined.trim().is_empty() {
+                return joined.chars().take(300).collect();
+            }
+        }
         if let Some(msg) = value.get("error").and_then(|v| v.as_str()) {
             if !msg.trim().is_empty() {
                 return msg.chars().take(300).collect();
@@ -140,18 +175,24 @@ fn encode_path_segment(segment: &str) -> String {
     out
 }
 
+fn unsupported(feature: &str) -> WahaClientError {
+    WahaClientError::Unsupported(feature.to_string())
+}
+
 #[derive(Clone)]
 pub struct WahaClient {
     base_url: Url,
     http: Client,
     api_key: SecretString,
     limiter: Arc<Semaphore>,
+    backend: BackendKind,
 }
 
 impl std::fmt::Debug for WahaClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WahaClient")
             .field("base_url", &self.base_url.as_str())
+            .field("backend", &self.backend)
             .field("api_key", &self.api_key)
             .finish()
     }
@@ -184,16 +225,38 @@ impl WahaClient {
             .build()
             .map_err(|e| WahaClientError::Build(e.to_string()))?;
 
+        // Tebakan awal dari mode koneksi: Remote pasti WAHA resmi.
+        // Local bisa engine tertanam ATAU WAHA resmi di 127.0.0.1;
+        // pemanggil yang tahu instance-nya wajib menegaskan lewat
+        // `with_backend_kind` (worker melakukannya).
+        let backend = match mode {
+            ConnectionKind::Remote => BackendKind::WahaOfficial,
+            ConnectionKind::Local => BackendKind::Embedded,
+        };
         Ok(Self {
             base_url: validated_url,
             http,
             api_key: SecretString::new(api_key),
             limiter: Arc::new(Semaphore::new(MAX_PARALLEL_REQUESTS)),
+            backend,
         })
     }
 
     pub fn base_url(&self) -> &Url {
         &self.base_url
+    }
+
+    pub fn with_backend_kind(mut self, backend: BackendKind) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend
+    }
+
+    pub fn is_official_waha(&self) -> bool {
+        self.backend == BackendKind::WahaOfficial
     }
 
     fn auth_headers(&self) -> Result<HeaderMap, WahaClientError> {
@@ -361,6 +424,58 @@ impl WahaClient {
         Ok(())
     }
 
+    /// Mulai sesi yang sudah ada (WAHA resmi & embedded sama):
+    /// `POST /api/sessions/{session}/start`.
+    pub async fn start_session(&self, session: &str) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", "sessions", session, "start"],
+            Some(serde_json::json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Kode pairing nomor telepon (WAHA resmi saja):
+    /// `POST /api/{session}/auth/request-code {phoneNumber}`.
+    /// Engine tertanam belum mendukung -> Unsupported jujur.
+    pub async fn request_pairing_code(
+        &self,
+        session: &str,
+        phone_number: &str,
+    ) -> Result<String, WahaClientError> {
+        if !self.is_official_waha() {
+            return Err(unsupported(
+                "Kode pairing tidak didukung engine tertanam; gunakan QR.",
+            ));
+        }
+        let session = validate_session_name(session)?;
+        let digits: String = phone_number
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if digits.len() < 8 {
+            return Err(WahaClientError::Build(
+                "Nomor telepon untuk kode pairing tidak valid.".into(),
+            ));
+        }
+        let value = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "auth", "request-code"],
+                Some(serde_json::json!({ "phoneNumber": digits })),
+            )
+            .await?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&value).map_err(|e| WahaClientError::Decode(e.to_string()))?;
+        parsed
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| WahaClientError::Decode("Kode pairing kosong dari WAHA".into()))
+    }
+
     pub async fn logout_session(&self, session: &str) -> Result<(), WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
@@ -443,16 +558,58 @@ impl WahaClient {
         filter: Option<&str>,
     ) -> Result<Vec<Chat>, WahaClientError> {
         let session = validate_session_name(session)?;
+        let capped = limit.clamp(1, 200);
+        if self.is_official_waha() {
+            // WAHA resmi overview tidak mengenal parameter filter kustom
+            // engine tertanam. Saluran punya endpoint sendiri; arsip
+            // disaring dari field `_chat.archived` hasil overview.
+            match filter {
+                Some("channel") => {
+                    let channels = self.list_channels(account_id, session).await?;
+                    return Ok(channels.into_iter().skip(offset).take(capped).collect());
+                }
+                Some("archived") => {
+                    let mut archived = Vec::new();
+                    let mut scan_offset = 0usize;
+                    // Batas pindai 25x200 sama dengan paginasi worker.
+                    for _ in 0..25 {
+                        let page = self
+                            .overview_page(account_id, session, 200, scan_offset, None)
+                            .await?;
+                        let n = page.len();
+                        archived.extend(page.into_iter().filter(|c| c.is_archived));
+                        scan_offset += n;
+                        if n < 200 || archived.len() >= offset + capped {
+                            break;
+                        }
+                    }
+                    return Ok(archived.into_iter().skip(offset).take(capped).collect());
+                }
+                _ => {
+                    return self
+                        .overview_page(account_id, session, capped, offset, None)
+                        .await;
+                }
+            }
+        }
+        self.overview_page(account_id, session, capped, offset, filter)
+            .await
+    }
+
+    async fn overview_page(
+        &self,
+        account_id: &str,
+        session: &str,
+        limit: usize,
+        offset: usize,
+        filter: Option<&str>,
+    ) -> Result<Vec<Chat>, WahaClientError> {
         let _permit = self
             .limiter
             .acquire()
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let capped = limit.clamp(1, 200);
-        let mut query = vec![
-            ("limit", capped.to_string()),
-            ("offset", offset.to_string()),
-        ];
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
         if let Some(f) = filter {
             query.push(("filter", f.to_string()));
         }
@@ -465,6 +622,31 @@ impl WahaClient {
             .await
             .map_err(map_reqwest_error)?;
         let dtos: Vec<ChatOverviewDto> = self.read_bounded_json(resp).await?;
+        Ok(dtos
+            .into_iter()
+            .map(|d| d.into_domain(account_id))
+            .collect())
+    }
+
+    /// Saluran yang diikuti/dimiliki. WAHA resmi:
+    /// `GET /api/{session}/channels`. Embedded: overview filter channel
+    /// (engine tertanam tidak punya endpoint channels tersendiri).
+    pub async fn list_channels(
+        &self,
+        account_id: &str,
+        session: &str,
+    ) -> Result<Vec<Chat>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        if !self.is_official_waha() {
+            return self
+                .overview_page(account_id, session, 200, 0, Some("channel"))
+                .await;
+        }
+        let value = self
+            .get_json_value(&["api", session, "channels"], &[])
+            .await?;
+        let dtos: Vec<ChannelDto> = serde_json::from_value(value)
+            .map_err(|e| WahaClientError::Decode(format!("daftar saluran tidak valid: {e}")))?;
         Ok(dtos
             .into_iter()
             .map(|d| d.into_domain(account_id))
@@ -487,6 +669,11 @@ impl WahaClient {
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
         let capped = limit.clamp(1, 50);
         let mut query = vec![("limit", capped.to_string())];
+        if self.is_official_waha() {
+            // Agar media.url terisi untuk unduhan; tanpa ini WAHA bisa
+            // mengembalikan hasMedia=true dengan media.url null.
+            query.push(("downloadMedia", "true".to_string()));
+        }
         if let Some(ts) = since_ts {
             query.push(("filter.timestamp.gte", ts.to_string()));
         }
@@ -511,6 +698,22 @@ impl WahaClient {
         chat_id: &str,
     ) -> Result<Vec<u8>, WahaClientError> {
         let session = validate_session_name(session)?;
+        if self.is_official_waha() {
+            // Resmi: GET /api/{session}/chats/{chatId}/picture -> {url}
+            let value = self
+                .get_json_value(&["api", session, "chats", chat_id, "picture"], &[])
+                .await?;
+            let url = value
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| WahaClientError::HttpStatus {
+                    status: 404,
+                    message: "Foto profil tidak tersedia untuk chat ini.".into(),
+                })?;
+            let (bytes, _) = self.download_url_bytes(url, 2 * 1024 * 1024, 30).await?;
+            return Ok(bytes);
+        }
         let _permit = self
             .limiter
             .acquire()
@@ -535,6 +738,11 @@ impl WahaClient {
         thumb_only: bool,
     ) -> Result<DownloadedMedia, WahaClientError> {
         let session = validate_session_name(session)?;
+        if self.is_official_waha() {
+            return self
+                .download_media_official(session, message_id, thumb_only)
+                .await;
+        }
         let _permit = self
             .limiter
             .acquire()
@@ -579,6 +787,67 @@ impl WahaClient {
         })
     }
 
+    /// Unduh media WAHA resmi: tidak ada endpoint per-messageId seperti
+    /// engine tertanam. Ambil pesan via
+    /// `GET /api/{session}/chats/all/messages/{messageId}?downloadMedia=true`
+    /// lalu unduh `media.url` (`/api/files/...`) dengan X-Api-Key.
+    /// Thumbnail per pesan tidak disediakan WAHA resmi.
+    async fn download_media_official(
+        &self,
+        session: &str,
+        message_id: &str,
+        thumb_only: bool,
+    ) -> Result<DownloadedMedia, WahaClientError> {
+        if thumb_only {
+            return Err(unsupported(
+                "Thumbnail media tidak tersedia di WAHA Remote; unduh media penuh untuk melihatnya.",
+            ));
+        }
+        let value = self
+            .get_json_value(
+                &["api", session, "chats", "all", "messages", message_id],
+                &[("downloadMedia", "true".to_string())],
+            )
+            .await?;
+        let media = value.get("media").cloned().unwrap_or_default();
+        let url = media
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| {
+                unsupported(
+                    "WAHA Remote tidak mengembalikan URL media untuk pesan ini (media mungkin belum terunduh di server atau sudah kedaluwarsa).",
+                )
+            })?
+            .to_string();
+        let filename = media
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| f.to_string());
+        let declared_mime = media
+            .get("mimetype")
+            .and_then(|v| v.as_str())
+            .map(|m| m.to_string());
+        let (bytes, headers) = self
+            .download_url_bytes(&url, MAX_MEDIA_BODY_BYTES, 90)
+            .await?;
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .or(declared_mime)
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        Ok(DownloadedMedia {
+            bytes,
+            content_type,
+            // Path lokal server WAHA tidak pernah dipercaya/dipakai.
+            local_path: None,
+            filename,
+        })
+    }
+
     pub async fn list_statuses(&self, session: &str) -> Result<Vec<StatusDto>, WahaClientError> {
         self.list_statuses_page(session, 100, 0).await
     }
@@ -592,6 +861,11 @@ impl WahaClient {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StatusDto>, WahaClientError> {
+        if self.is_official_waha() {
+            return Err(unsupported(
+                "Daftar status tidak tersedia di WAHA Remote (tidak ada API daftar status resmi); status baru hanya muncul saat diterima. Posting status tetap bisa.",
+            ));
+        }
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
@@ -624,6 +898,11 @@ impl WahaClient {
         offset: usize,
         category: Option<&str>,
     ) -> Result<StickerPageDto, WahaClientError> {
+        if self.is_official_waha() {
+            return Err(unsupported(
+                "Perpustakaan stiker tersinkron tidak tersedia di WAHA Remote (tidak ada API stiker resmi); mengirim stiker dari berkas tetap bisa.",
+            ));
+        }
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
@@ -702,6 +981,11 @@ impl WahaClient {
         &self,
         session: &str,
     ) -> Result<StickerRefreshDto, WahaClientError> {
+        if self.is_official_waha() {
+            return Err(unsupported(
+                "Sinkronisasi stiker tidak tersedia di WAHA Remote (tidak ada API stiker resmi).",
+            ));
+        }
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
@@ -720,6 +1004,11 @@ impl WahaClient {
     }
 
     pub async fn download_sticker(&self, sha256: &str) -> Result<Vec<u8>, WahaClientError> {
+        if self.is_official_waha() {
+            return Err(unsupported(
+                "Unduh stiker dari perpustakaan tidak tersedia di WAHA Remote (tidak ada API stiker resmi).",
+            ));
+        }
         if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(WahaClientError::Build(
                 "Hash stiker tidak valid (harus SHA-256 hex).".into(),
@@ -766,6 +1055,37 @@ impl WahaClient {
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
         let url = self.build_url(&["api", "sendText"], &[])?;
+        if self.is_official_waha() {
+            // Resmi: reply hanya `reply_to` = id pesan penuh; field
+            // kutipan terstruktur kustom engine tertanam tidak dikirim.
+            let mut body = serde_json::json!({
+                "session": session,
+                "chatId": chat_id,
+                "text": text,
+            });
+            if let Some(reply) = reply {
+                body["reply_to"] = serde_json::Value::String(reply.message_id.to_string());
+            }
+            let resp = match self
+                .http
+                .post(url)
+                .headers(self.auth_headers()?)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.is_timeout() => return Ok(SendOutcome::AmbiguousTimeout),
+                Err(e) => return Err(map_reqwest_error(e)),
+            };
+            if resp.status() == StatusCode::FORBIDDEN {
+                return Ok(SendOutcome::ReadOnly403);
+            }
+            let parsed: SendTextResponse = self.read_bounded_json(resp).await?;
+            return Ok(SendOutcome::Sent {
+                message_id: parsed.id,
+            });
+        }
         let payload = SendTextRequest {
             session,
             chat_id,
@@ -843,6 +1163,55 @@ impl WahaClient {
         if raw_bytes.len() > MAX_MEDIA_BODY_BYTES {
             return Err(WahaClientError::ResponseTooLarge);
         }
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+        if self.is_official_waha() {
+            // Pemetaan kind -> endpoint resmi. WAHA tidak punya
+            // sendMedia generik; payload file:{mimetype,filename,data}.
+            let endpoint = match kind {
+                "image" => "sendImage",
+                "video" => "sendVideo",
+                "gif" if mimetype.starts_with("video/") => "sendVideo",
+                "gif" => "sendImage",
+                "sticker" => "sendSticker",
+                "voice" => "sendVoice",
+                "audio" if mimetype.contains("opus") => "sendVoice",
+                _ => "sendFile",
+            };
+            let mut body = serde_json::json!({
+                "session": session,
+                "chatId": chat_id,
+                "file": {
+                    "mimetype": mimetype,
+                    "filename": filename,
+                    "data": data_base64,
+                },
+            });
+            if !caption.trim().is_empty() && !matches!(endpoint, "sendSticker" | "sendVoice") {
+                body["caption"] = serde_json::Value::String(caption.to_string());
+            }
+            if endpoint == "sendVoice" && !mimetype.contains("opus") {
+                // Voice note WhatsApp wajib ogg/opus; minta WAHA konversi.
+                body["convert"] = serde_json::Value::Bool(true);
+            }
+            let buf = self
+                .send_json(reqwest::Method::POST, &["api", endpoint], Some(body))
+                .await?;
+            let value: serde_json::Value = if buf.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))?
+            };
+            let id = value
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let media_ref = value
+                .get("media")
+                .and_then(|m| m.get("url"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            return Ok((id, media_ref));
+        }
         let _permit = self
             .limiter
             .acquire()
@@ -878,7 +1247,7 @@ impl WahaClient {
             kind,
             filename,
             mimetype,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+            data_base64,
             caption,
             duration_s: voice_meta.map(|(d, _)| d),
             waveform: voice_meta
@@ -901,12 +1270,22 @@ impl WahaClient {
         segments: &[&str],
         body: Option<serde_json::Value>,
     ) -> Result<Vec<u8>, WahaClientError> {
+        self.send_json_query(method, segments, &[], body).await
+    }
+
+    async fn send_json_query(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<serde_json::Value>,
+    ) -> Result<Vec<u8>, WahaClientError> {
         let _permit = self
             .limiter
             .acquire()
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let url = self.build_url(segments, &[])?;
+        let url = self.build_url(segments, query)?;
         let mut req = self.http.request(method, url).headers(self.auth_headers()?);
         if let Some(body) = body {
             req = req.json(&body);
@@ -914,6 +1293,61 @@ impl WahaClient {
         let resp = req.send().await.map_err(map_reqwest_error)?;
         let (buf, _) = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
         Ok(buf)
+    }
+
+    async fn get_json_value(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<serde_json::Value, WahaClientError> {
+        let buf = self
+            .send_json_query(reqwest::Method::GET, segments, query, None)
+            .await?;
+        if buf.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    /// Unduh berkas dari URL yang dikembalikan WAHA resmi (media.url /
+    /// picture.url). API key hanya dikirim bila origin sama dengan base
+    /// URL WAHA; ke CDN WhatsApp tidak ada kredensial yang bocor.
+    /// Redirect tidak diikuti (kebijakan client), skema wajib http/https.
+    async fn download_url_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        timeout_secs: u64,
+    ) -> Result<(Vec<u8>, HeaderMap), WahaClientError> {
+        let url = Url::parse(raw_url.trim())
+            .map_err(|e| WahaClientError::Build(format!("URL unduhan tidak valid: {e}")))?;
+        if url.scheme() != "http" && url.scheme() != "https" {
+            return Err(WahaClientError::Build(
+                "URL unduhan bukan http/https; ditolak.".into(),
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(WahaClientError::Build(
+                "URL unduhan berisi kredensial; ditolak.".into(),
+            ));
+        }
+        let same_origin = url.scheme() == self.base_url.scheme()
+            && url.host_str() == self.base_url.host_str()
+            && url.port_or_known_default() == self.base_url.port_or_known_default();
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let mut req = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(timeout_secs));
+        if same_origin {
+            req = req.headers(self.auth_headers()?);
+        }
+        let resp = req.send().await.map_err(map_reqwest_error)?;
+        self.read_bounded_bytes(resp, max_bytes).await
     }
 
     /// Reaksi: WAHA Remote resmi `PUT /api/reaction`
@@ -930,7 +1364,7 @@ impl WahaClient {
         remote_waha: bool,
     ) -> Result<(), WahaClientError> {
         let session = validate_session_name(session)?;
-        if remote_waha {
+        if remote_waha || self.is_official_waha() {
             self.send_json(
                 reqwest::Method::PUT,
                 &["api", "reaction"],
@@ -1077,27 +1511,66 @@ impl WahaClient {
         Ok(())
     }
 
-    /// Probes `/api/capabilities` on the target engine. WAHA Remote memakai
-    /// fallback resmi; probe embedded yang gagal -> `limited_unknown()`
-    /// (terbatas), BUKAN klaim optimistis embedded_go.
+    /// Capability nyata per backend.
+    ///
+    /// WAHA resmi tidak punya endpoint capabilities: probe
+    /// `GET /api/sessions?all=true`, baca nama engine, lalu turunkan
+    /// capability dari tabel fitur docs per engine. Probe gagal
+    /// (server mati/API key salah/bukan WAHA) -> `limited_remote_unknown`,
+    /// bukan klaim optimistis. `is_remote` dipertahankan untuk
+    /// kompatibilitas pemanggil lama; BackendKind client menang.
+    ///
+    /// Embedded: probe `/api/capabilities` kustom; gagal ->
+    /// `limited_unknown`. Field baru yang belum dilaporkan engine lama
+    /// (status_list/channels/star_sync) diisi dari fakta embedded.
     pub async fn fetch_capabilities(&self, is_remote: bool) -> EngineCapabilities {
-        if is_remote {
-            return EngineCapabilities::remote_waha_fallback();
+        if self.is_official_waha() || is_remote {
+            return match self.list_sessions(true).await {
+                Ok(sessions) => {
+                    let engine = sessions.iter().find_map(|s| s.engine_name.as_deref());
+                    let mut caps = EngineCapabilities::remote_waha_for_engine(engine);
+                    // Versi server hanya bila endpoint-nya ada dan
+                    // menjawab; kegagalan diabaikan (None = tak diketahui).
+                    if let Ok(value) = self
+                        .get_json_value(&["api", "server", "version"], &[])
+                        .await
+                    {
+                        caps.server_version = value
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                    }
+                    caps
+                }
+                Err(_) => EngineCapabilities::limited_remote_unknown(),
+            };
         }
-        let Ok(_permit) = self.limiter.acquire().await else {
-            return EngineCapabilities::limited_unknown();
-        };
         let Ok(url) = self.build_url(&["api", "capabilities"], &[]) else {
             return EngineCapabilities::limited_unknown();
         };
         let Ok(headers) = self.auth_headers() else {
             return EngineCapabilities::limited_unknown();
         };
+        let Ok(_permit) = self.limiter.acquire().await else {
+            return EngineCapabilities::limited_unknown();
+        };
         match self.http.get(url).headers(headers).send().await {
-            Ok(resp) => self
-                .read_bounded_json::<EngineCapabilities>(resp)
-                .await
-                .unwrap_or_else(|_| EngineCapabilities::limited_unknown()),
+            Ok(resp) => match self.read_bounded_json::<EngineCapabilities>(resp).await {
+                Ok(mut caps) => {
+                    if !caps.remote_waha {
+                        // Engine lama belum melaporkan field ini padahal
+                        // endpoint-nya ada (statuses/overview channel/star).
+                        caps.status_list = true;
+                        caps.channels = true;
+                        caps.star_sync = true;
+                        if caps.engine_name.is_none() {
+                            caps.engine_name = Some("EMBEDDED-WHATSMEOW".into());
+                        }
+                    }
+                    caps
+                }
+                Err(_) => EngineCapabilities::limited_unknown(),
+            },
             Err(_) => EngineCapabilities::limited_unknown(),
         }
     }
@@ -1108,26 +1581,27 @@ impl WahaClient {
         group_jid: &str,
     ) -> Result<GroupMetadata, WahaClientError> {
         let session = validate_session_name(session)?;
-        let _permit = self
-            .limiter
-            .acquire()
-            .await
-            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
-        let url = self.build_url(&["api", session, "groups", group_jid, "info"], &[])?;
-        let resp = self
-            .http
-            .get(url)
-            .headers(self.auth_headers()?)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        self.read_bounded_json(resp).await
+        // Resmi: GET /api/{session}/groups/{groupId}
+        // Embedded kustom: GET /api/{session}/groups/{jid}/info
+        let value = if self.is_official_waha() {
+            self.get_json_value(&["api", session, "groups", group_jid], &[])
+                .await?
+        } else {
+            self.get_json_value(&["api", session, "groups", group_jid, "info"], &[])
+                .await?
+        };
+        Ok(parse_group_metadata(&value, group_jid))
     }
 
     pub async fn list_communities(
         &self,
         session: &str,
     ) -> Result<Vec<CommunitySummary>, WahaClientError> {
+        if self.is_official_waha() {
+            return Err(unsupported(
+                "Komunitas tidak tersedia di WAHA Remote (tidak ada API komunitas resmi); grup komunitas tetap muncul sebagai grup biasa di daftar chat.",
+            ));
+        }
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
@@ -1170,6 +1644,74 @@ impl WahaClient {
         payload: &StatusPostPayload,
     ) -> Result<String, WahaClientError> {
         let session = validate_session_name(session)?;
+        if self.is_official_waha() {
+            // Resmi: POST /api/{session}/status/text|image|video|voice
+            let (endpoint, body) = match payload {
+                StatusPostPayload::Text {
+                    text,
+                    background_hex,
+                } => {
+                    let color = if background_hex.starts_with('#') {
+                        background_hex.clone()
+                    } else {
+                        format!("#{background_hex}")
+                    };
+                    (
+                        "text",
+                        serde_json::json!({
+                            "text": text,
+                            "backgroundColor": color,
+                            "font": 1,
+                        }),
+                    )
+                }
+                StatusPostPayload::Media {
+                    media_kind,
+                    filename,
+                    mimetype,
+                    data_base64,
+                    caption,
+                } => {
+                    let endpoint = match media_kind.as_str() {
+                        "image" => "image",
+                        "video" => "video",
+                        "voice" | "audio" => "voice",
+                        other => {
+                            return Err(unsupported(&format!(
+                                "Status media jenis {other} tidak didukung WAHA Remote."
+                            )))
+                        }
+                    };
+                    let mut body = serde_json::json!({
+                        "file": {
+                            "mimetype": mimetype,
+                            "filename": filename,
+                            "data": data_base64,
+                        },
+                    });
+                    if !caption.trim().is_empty() && endpoint != "voice" {
+                        body["caption"] = serde_json::Value::String(caption.clone());
+                    }
+                    (endpoint, body)
+                }
+            };
+            let buf = self
+                .send_json(
+                    reqwest::Method::POST,
+                    &["api", session, "status", endpoint],
+                    Some(body),
+                )
+                .await?;
+            let parsed: SendTextResponse = if buf.is_empty() {
+                SendTextResponse {
+                    id: None,
+                    media_ref: None,
+                }
+            } else {
+                serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))?
+            };
+            return Ok(parsed.id.unwrap_or_default());
+        }
         let _permit = self
             .limiter
             .acquire()
@@ -1222,6 +1764,48 @@ impl WahaClient {
         mutation: &ChatAppStateMutation,
     ) -> Result<bool, WahaClientError> {
         let session = validate_session_name(session)?;
+        if self.is_official_waha() {
+            // Pemetaan appstate kustom -> endpoint resmi yang ada.
+            // Pin/mute/favorite/lock chat tidak ada di WAHA resmi:
+            // Ok(false) = hanya lokal, banner pemanggil harus jujur.
+            return match mutation {
+                ChatAppStateMutation::Archive { archived } => self
+                    .set_chat_archived_remote(session, chat_jid, *archived)
+                    .await
+                    .map(|()| true),
+                ChatAppStateMutation::StarMessage {
+                    message_id,
+                    starred,
+                } => self
+                    .send_json(
+                        reqwest::Method::PUT,
+                        &["api", "star"],
+                        Some(serde_json::json!({
+                            "session": session,
+                            "chatId": chat_jid,
+                            "messageId": message_id,
+                            "star": starred,
+                        })),
+                    )
+                    .await
+                    .map(|_| true),
+                ChatAppStateMutation::MarkRead { read: true } => {
+                    self.mark_chat_read(session, chat_jid).await.map(|()| true)
+                }
+                ChatAppStateMutation::MarkRead { read: false } => self
+                    .send_json(
+                        reqwest::Method::POST,
+                        &["api", session, "chats", chat_jid, "unread"],
+                        Some(serde_json::json!({})),
+                    )
+                    .await
+                    .map(|_| true),
+                ChatAppStateMutation::Mute { .. }
+                | ChatAppStateMutation::Pin { .. }
+                | ChatAppStateMutation::Favorite { .. }
+                | ChatAppStateMutation::Lock { .. } => Ok(false),
+            };
+        }
         let _permit = self
             .limiter
             .acquire()
@@ -1238,6 +1822,77 @@ impl WahaClient {
             .map_err(map_reqwest_error)?;
         let val: serde_json::Value = self.read_bounded_json(resp).await?;
         Ok(val.get("synced").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    /// Daftar kontak WAHA resmi: `GET /api/contacts/all?session=`.
+    /// Engine tertanam tidak punya API kontak -> Unsupported.
+    pub async fn list_contacts(&self, session: &str) -> Result<Vec<ContactDto>, WahaClientError> {
+        if !self.is_official_waha() {
+            return Err(unsupported("API kontak tidak tersedia di engine tertanam."));
+        }
+        let session = validate_session_name(session)?;
+        let value = self
+            .get_json_value(
+                &["api", "contacts", "all"],
+                &[("session", session.to_string())],
+            )
+            .await?;
+        serde_json::from_value(value)
+            .map_err(|e| WahaClientError::Decode(format!("daftar kontak tidak valid: {e}")))
+    }
+
+    /// Satu kontak WAHA resmi: `GET /api/contacts?contactId=&session=`.
+    pub async fn get_contact(
+        &self,
+        session: &str,
+        contact_id: &str,
+    ) -> Result<ContactDto, WahaClientError> {
+        if !self.is_official_waha() {
+            return Err(unsupported("API kontak tidak tersedia di engine tertanam."));
+        }
+        let session = validate_session_name(session)?;
+        let value = self
+            .get_json_value(
+                &["api", "contacts"],
+                &[
+                    ("contactId", contact_id.to_string()),
+                    ("session", session.to_string()),
+                ],
+            )
+            .await?;
+        let single = match value {
+            serde_json::Value::Array(mut arr) if !arr.is_empty() => arr.remove(0),
+            other => other,
+        };
+        serde_json::from_value(single)
+            .map_err(|e| WahaClientError::Decode(format!("kontak tidak valid: {e}")))
+    }
+
+    /// URL foto profil kontak WAHA resmi:
+    /// `GET /api/contacts/profile-picture?contactId=&session=`.
+    pub async fn contact_profile_picture(
+        &self,
+        session: &str,
+        contact_id: &str,
+    ) -> Result<Option<String>, WahaClientError> {
+        if !self.is_official_waha() {
+            return Err(unsupported("API kontak tidak tersedia di engine tertanam."));
+        }
+        let session = validate_session_name(session)?;
+        let value = self
+            .get_json_value(
+                &["api", "contacts", "profile-picture"],
+                &[
+                    ("contactId", contact_id.to_string()),
+                    ("session", session.to_string()),
+                ],
+            )
+            .await?;
+        Ok(value
+            .get("profilePictureURL")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.trim().is_empty())
+            .map(|u| u.to_string()))
     }
 }
 
@@ -1810,8 +2465,11 @@ mod tests {
         let caps = client.fetch_capabilities(false).await;
         assert_eq!(caps, EngineCapabilities::limited_unknown());
         assert!(!caps.appstate_sync && !caps.presence);
+        // Probe WAHA resmi ke port tertutup gagal: terbatas, bukan
+        // klaim optimistis archive/presence.
         let remote = client.fetch_capabilities(true).await;
-        assert!(remote.remote_waha && remote.archive_remote && remote.presence);
+        assert_eq!(remote, EngineCapabilities::limited_remote_unknown());
+        assert!(remote.remote_waha && !remote.archive_remote && !remote.presence);
     }
 }
 

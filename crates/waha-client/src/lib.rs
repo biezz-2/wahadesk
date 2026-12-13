@@ -6,13 +6,13 @@ pub mod ws;
 
 pub use backend::WahaEngineBackend;
 pub use client::{
-    DownloadedMedia, SendOutcome, WahaClient, WahaClientError, MAX_JSON_BODY_BYTES,
+    BackendKind, DownloadedMedia, SendOutcome, WahaClient, WahaClientError, MAX_JSON_BODY_BYTES,
     MAX_MEDIA_BODY_BYTES, MAX_PARALLEL_REQUESTS,
 };
 pub use dto::{
-    parse_presence_payload, parse_presence_response, parse_reaction_payload, ChatOverviewDto,
-    MessageDto, ReplyQuote, SessionSummaryDto, StatusDto, StickerCountsDto, StickerDto,
-    StickerPackDto, StickerPageDto, StickerRefreshDto, WsEnvelopeDto,
+    parse_group_metadata, parse_presence_payload, parse_presence_response, parse_reaction_payload,
+    ChannelDto, ChatOverviewDto, ContactDto, MessageDto, ReplyQuote, SessionSummaryDto, StatusDto,
+    StickerCountsDto, StickerDto, StickerPackDto, StickerPageDto, StickerRefreshDto, WsEnvelopeDto,
 };
 pub use keyring_store::{KeyringError, KeyringStore};
 pub use ws::{

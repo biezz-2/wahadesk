@@ -24,7 +24,7 @@ use wahadesk_storage::{ChatListFilter, Storage, DEFAULT_RETENTION_DAYS};
 use wahadesk_waha_client::{
     parse_presence_payload, parse_reaction_payload, spawn_ws_listener, DownloadedMedia,
     KeyringStore, MessageDto, ReplyQuote, SendOutcome, StatusDto, StickerCountsDto,
-    StickerDto, StickerPackDto, WahaClient, WsAuthMode, WsClientEvent, WsConfig,
+    BackendKind, StickerDto, StickerPackDto, WahaClient, WsAuthMode, WsClientEvent, WsConfig,
     WsEnvelopeDto, MAX_MEDIA_BODY_BYTES,
 };
 
@@ -1428,7 +1428,9 @@ pub fn spawn_worker(
                                     .as_deref()
                                     .filter(|s| !s.trim().is_empty())
                                     .map(PathBuf::from);
-                                match WahaClient::new(&base_url, kind, api_key, ca_path.as_deref()) {
+                                match WahaClient::new(&base_url, kind, api_key, ca_path.as_deref())
+                                    .map(|c| c.with_backend_kind(BackendKind::WahaOfficial))
+                                {
                                     Ok(client) => {
                                         let res = client.test_connection().await;
                                         if !matches!(res, ConnectionTestResult::Ok { .. }) {
@@ -4162,6 +4164,13 @@ async fn start_ws_for_instance(
             .map_err(|e| e.to_string())?
     };
 
+    // WAHA resmi hanya mendokumentasikan auth WS via query x-api-key;
+    // engine tertanam menerima header.
+    let auth_mode = if instance_id == EMBEDDED_INSTANCE_ID {
+        auth_mode
+    } else {
+        WsAuthMode::QueryParam
+    };
     let (mut rx, listener_handle) = spawn_ws_listener(WsConfig {
         base_url: inst.base_url,
         mode: inst.kind,
@@ -4791,7 +4800,15 @@ async fn build_client_for_instance(
             .map_err(|e| e.to_string())?
     };
     let ca_path = inst.custom_ca_pem_path.as_deref().map(PathBuf::from);
+    // BackendKind menentukan pemetaan endpoint: instance tertanam =
+    // engine Go kustom; instance lain (Remote/Local) = WAHA resmi.
+    let backend = if instance_id == EMBEDDED_INSTANCE_ID {
+        BackendKind::Embedded
+    } else {
+        BackendKind::WahaOfficial
+    };
     WahaClient::new(&inst.base_url, inst.kind, api_key, ca_path.as_deref())
+        .map(|c| c.with_backend_kind(backend))
         .map_err(|e| e.to_string())
 }
 
