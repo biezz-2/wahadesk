@@ -7,6 +7,16 @@ RADS. Metode: telusur handler tiap elemen interaktif sampai efek nyata
 screenshot demo. Backend nyata adalah engine Go tertanam berbasis whatsmeow
 (meniru sebagian path WAHA + endpoint kustom), bukan WAHA API murni.
 
+> **Catatan integrasi 2026-12-13** (branch `feat/integrate-remaining-backend`):
+> baris matriks di bawah yang menyatakan pairing code, paginasi riwayat,
+> edit/revoke/hapus-untuk-saya/teruskan/semat pesan, polling/lokasi/kontak/
+> GIF-MP4, blokir kontak, buat grup/komunitas/saluran, admin grup, provider
+> AI ringkasan, dan notifikasi desktop "belum ada / jujur nonaktif" sudah
+> **kedaluwarsa** — fitur-fitur itu terimplementasi dan ter-merge (mock/test
+> hijau; belum smoke-test akun asli). Pengecualian yang tetap jujur: lapor
+> (report) kontak tidak ada API-nya (501), panggilan VoIP nyata belum ada,
+> dan sebagian fitur WAHA Remote nonaktif beralasan sesuai capability.
+> Pembaruan matriks final menyusul oleh koordinator.
 Status: **Berfungsi** = terbukti handler sampai efek; **Sebagian** = jalan
 dengan batasan; **Jujur nonaktif** = butuh backend, UI menyatakan alasannya;
 **Belum ada** = tidak ada UI/backend.
