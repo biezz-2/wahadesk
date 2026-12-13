@@ -159,3 +159,76 @@ ke golden FigCraft terkoreksi dengan `scripts/visual_diff.py`:
 
 Selisih terbesar di sidebar: data demo (waktu/preview/avatar inisial) belum
 identik 1:1 dengan golden dan ada chip "Daftar" ekstra WahaDesk.
+
+## Bukti visual headless 2026-12-13 (branch feat/rem-screenshot)
+
+### Akar hang harness lama
+
+Harness lama bergantung pada `eframe::run_native` + viewport tersembunyi
+(`with_visible(false)`) + `ViewportCommand::Screenshot`, dan timeout-nya
+dihitung dalam frame (600 frame). Di sesi SSH non-interaktif Windows tidak
+ada desktop interaktif yang merender jendela itu, sehingga frame event-loop
+bisa berhenti total: settle 30 frame tidak tercapai dan timeout berbasis
+frame tidak pernah terpicu — proses menggantung tanpa batas waktu dinding.
+Workaround lama adalah scheduled task interaktif.
+
+### Solusi: screenshot demo headless (bawaan)
+
+`--screenshot` demo sekarang dirutekan ke jalur headless
+(`crates/app/src/headless_screenshot.rs`), tanpa membuat jendela/display:
+
+1. `egui::Context::run` 31 frame dengan waktu sintetis deterministik
+   (langkah 1/30 dtk sampai 1,0 dtk) pada ukuran `--window` (bawaan
+   1440x900), data demo sintetis saja.
+2. `Context::tessellate` frame terakhir menjadi mesh segitiga.
+3. Rasterisasi CPU perangkat lunak termasuk tekstur font/gambar dari
+   `textures_delta` (bilinear, wrap clamp/repeat/mirror, blending
+   premultiplied), supersampling 2x lalu box-downsample.
+4. Simpan PNG (kompresi terbaik + filter adaptif), verifikasi magic PNG,
+   lalu keluar. Ada deadline waktu dinding 60 dtk (dapat diubah lewat
+   `WAHADESK_SCREENSHOT_TIMEOUT_SECS`, 1-600); lewat deadline proses
+   error dan keluar dengan exit code 1, tidak menggantung.
+
+Jalur jendela/GPU lama tetap tersedia untuk desktop interaktif lewat
+`--screenshot-window` atau `WAHADESK_SCREENSHOT_WINDOW=1`.
+Layar demo baru: `--demo-screen=channels` (tab Saluran; belum ada golden).
+
+Perintah (binary debug di worktree; release sama saja):
+
+```powershell
+target\debug\wahadesk.exe --demo-screen=02_chat_filter_grup --window=1440x900 --screenshot=shots/02_chat_filter_grup.png
+target\debug\wahadesk.exe --demo-screen=03_chat_grup_demo    --window=1440x900 --screenshot=shots/03_chat_grup_demo.png
+target\debug\wahadesk.exe --demo-screen=12_menu_opsi_chat  --window=1440x900 --screenshot=shots/12_menu_opsi_chat.png
+target\debug\wahadesk.exe --demo-screen=08_status_daftar   --window=1440x900 --screenshot=shots/08_status_daftar.png
+target\debug\wahadesk.exe --demo-screen=channels           --window=1440x900 --screenshot=shots/channels.png
+python scripts/visual_diff.py docs/golden/03_chat_grup_demo.png shots/03_chat_grup_demo.png --json shots/03_chat_grup_demo.diff.json
+```
+
+Di sesi SSH RADS tiap layar selesai ±10,3 dtk (build debug; render ±8,6 dtk)
+dengan exit code 0 dan log `[wahadesk-screenshot] tersimpan (headless): ...`.
+
+### Hasil diff lawan golden (2026-12-13, headless CPU)
+
+PNG bukti di-commit di `shots/` (1440x900 semua; total 5 PNG ±886 KB)
+beserta `*.diff.json` per layar bergolden.
+
+| Layar | PNG (byte) | Keseluruhan | Rail | Sidebar | Header | Kanvas | Composer |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 02 filter grup | 204.329 | 96,33% | 96,76% | 94,15% | 96,14% | 97,18% | 98,78% |
+| 03 Grup Demo Komunitas | 224.936 | 96,21% | 96,76% | 93,75% | 96,13% | 97,18% | 98,78% |
+| 12 menu opsi | 247.146 | 94,49% | 96,76% | 93,75% | 95,55% | 94,37% | 96,93% |
+| 08 status | 66.739 | 98,45% | 97,16% | 97,19% | 99,54% | 98,96% | 100,00% |
+| channels | 142.502 | — (belum ada golden) | | | | | |
+
+Angka keseluruhan 02/03/12 sebanding pengukuran GPU 2026-12-12
+(96,25% / 96,13% / 94,47%), jadi rasterisasi CPU setia terhadap jalur GPU.
+Selisih terbesar tetap sidebar (data demo waktu/preview/avatar belum 1:1
+dengan golden) dan kanvas 12 (overlay menu opsi). Wilayah composer 08
+100% karena wilayah itu latar polos yang sama di kedua gambar, bukan
+bukti composer status.
+
+Batas jujur: blending headless di ruang sRGB (GPU egui_glow dapat blending
+di ruang linear), sampling tekstur bilinear tanpa mipmap (diredam
+supersampling 2x), dan primitif paint-callback GPU tidak dapat dirender
+headless — bila muncul, proses error jelas dan menyarankan
+`--screenshot-window`. Aplikasi saat ini tidak memakai paint callback.

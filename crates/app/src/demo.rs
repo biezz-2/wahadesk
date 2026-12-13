@@ -41,6 +41,7 @@ pub(crate) enum DemoScreen {
     StatusBanner,
     MediaPreview,
     Emoji,
+    Channels,
 }
 
 impl DemoScreen {
@@ -71,6 +72,7 @@ impl DemoScreen {
             "status_banner" | "l26" | "banner" => Some(Self::StatusBanner),
             "media_preview" | "preview_media" => Some(Self::MediaPreview),
             "emoji" => Some(Self::Emoji),
+            "channels" | "saluran" | "kanal" => Some(Self::Channels),
             _ => None,
         }
     }
@@ -283,7 +285,7 @@ impl ScreenshotHarness {
     }
 }
 
-fn save_screenshot_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String> {
+pub(crate) fn save_screenshot_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -297,13 +299,21 @@ fn save_screenshot_png(path: &std::path::Path, img: &egui::ColorImage) -> Result
     for pixel in &img.pixels {
         rgba.extend_from_slice(&pixel.to_array());
     }
-    image::save_buffer_with_format(
-        path,
+    // Kompresi terbaik + filter adaptif: PNG bukti UI (banyak bidang
+    // datar) menyusut jauh dibanding encoder bawaan, layak di-commit.
+    let file = std::fs::File::create(path)
+        .map_err(|e| format!("buat file {}: {e}", path.display()))?;
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        std::io::BufWriter::new(file),
+        image::codecs::png::CompressionType::Best,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    image::ImageEncoder::write_image(
+        encoder,
         &rgba,
         width as u32,
         height as u32,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
+        image::ExtendedColorType::Rgba8,
     )
     .map_err(|e| e.to_string())
 }
@@ -1210,6 +1220,9 @@ impl DemoScreenPreset {
             }
             DemoScreen::Emoji => {
                 p.show_emoji_picker = true;
+            }
+            DemoScreen::Channels => {
+                p.nav_tab = NavTab::Channels;
             }
         }
         p
