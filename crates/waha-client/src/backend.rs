@@ -1,7 +1,7 @@
 use crate::client::WahaClient;
 use wahadesk_core::{
-    BoxFuture, ChatAppStateMutation, CommunitySummary, EngineBackend, EngineCapabilities,
-    GroupMetadata, StatusPostPayload,
+    BlockedContact, BoxFuture, ChatAppStateMutation, CommunitySummary, CreatedChannel,
+    EngineBackend, EngineCapabilities, GroupMetadata, GroupSettingsUpdate, StatusPostPayload,
 };
 
 /// `EngineBackend` adapter over `WahaClient` supporting both embedded Go (`whatsmeow`)
@@ -89,6 +89,175 @@ impl EngineBackend for WahaEngineBackend {
             }
             self.client
                 .post_status(session, &payload)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn set_contact_blocked<'a>(
+        &'a self,
+        session: &'a str,
+        contact_jid: &'a str,
+        blocked: bool,
+    ) -> BoxFuture<'a, Result<Vec<BlockedContact>, String>> {
+        Box::pin(async move {
+            if !self.caps.block_contact {
+                return Err("Blokir kontak tidak didukung pada engine ini".into());
+            }
+            self.client
+                .set_contact_blocked(session, contact_jid, blocked)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn list_blocked_contacts<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<BlockedContact>, String>> {
+        Box::pin(async move {
+            if !self.caps.blocked_list {
+                return Err("Daftar terblokir tidak didukung pada engine ini".into());
+            }
+            self.client
+                .list_blocked_contacts(session)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn create_group<'a>(
+        &'a self,
+        session: &'a str,
+        name: &'a str,
+        participants: &'a [String],
+        description: &'a str,
+        community_jid: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>> {
+        Box::pin(async move {
+            if !self.caps.create_group {
+                return Err("Membuat grup tidak didukung pada engine ini".into());
+            }
+            self.client
+                .create_group(session, name, participants, description, community_jid)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn create_community<'a>(
+        &'a self,
+        session: &'a str,
+        name: &'a str,
+        description: &'a str,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>> {
+        Box::pin(async move {
+            if !self.caps.create_community {
+                return Err("Membuat komunitas tidak didukung pada engine ini".into());
+            }
+            self.client
+                .create_community(session, name, description)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn create_channel<'a>(
+        &'a self,
+        session: &'a str,
+        name: &'a str,
+        description: &'a str,
+    ) -> BoxFuture<'a, Result<CreatedChannel, String>> {
+        Box::pin(async move {
+            if !self.caps.create_channel {
+                return Err("Membuat saluran tidak didukung pada engine ini".into());
+            }
+            self.client
+                .create_channel(session, name, description)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn group_invite_info<'a>(
+        &'a self,
+        session: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>> {
+        Box::pin(async move {
+            if !self.caps.join_group_link {
+                return Err("Pratinjau undangan grup tidak didukung pada engine ini".into());
+            }
+            self.client
+                .group_invite_info(session, code)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn join_group_with_link<'a>(
+        &'a self,
+        session: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>> {
+        Box::pin(async move {
+            if !self.caps.join_group_link {
+                return Err("Gabung grup via tautan tidak didukung pada engine ini".into());
+            }
+            self.client
+                .join_group_with_link(session, code)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn update_group_participants<'a>(
+        &'a self,
+        session: &'a str,
+        group_jid: &'a str,
+        action: &'a str,
+        participants: &'a [String],
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if !self.caps.group_admin {
+                return Err("Admin grup tidak didukung pada engine ini".into());
+            }
+            self.client
+                .update_group_participants(session, group_jid, action, participants)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn update_group_settings<'a>(
+        &'a self,
+        session: &'a str,
+        group_jid: &'a str,
+        settings: &'a GroupSettingsUpdate,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>> {
+        Box::pin(async move {
+            if !self.caps.group_admin {
+                return Err("Admin grup tidak didukung pada engine ini".into());
+            }
+            self.client
+                .update_group_settings(session, group_jid, settings)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn group_invite_link<'a>(
+        &'a self,
+        session: &'a str,
+        group_jid: &'a str,
+        reset: bool,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            if !self.caps.group_admin {
+                return Err("Admin grup tidak didukung pada engine ini".into());
+            }
+            self.client
+                .group_invite_link(session, group_jid, reset)
                 .await
                 .map_err(|e| e.to_string())
         })

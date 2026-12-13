@@ -8,6 +8,7 @@ pub mod communities_view;
 pub mod composer;
 pub mod conversation;
 pub mod emoji;
+pub mod groups_admin;
 #[rustfmt::skip]
 pub mod emoji_data;
 pub mod helpers;

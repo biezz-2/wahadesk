@@ -268,6 +268,12 @@ pub(crate) struct WahaDeskApp {
     pub(crate) pin_dialog: crate::pin_lock::PinDialogState,
     pub(crate) confirm_clear_chat_id: Option<String>,
     pub(crate) confirm_leave_group_id: Option<String>,
+    pub(crate) blocked_contacts: Vec<wahadesk_core::BlockedContact>,
+    pub(crate) create_dialog: Option<crate::ui::groups_admin::CreateDialogState>,
+    pub(crate) group_admin_ui: crate::ui::groups_admin::GroupAdminUiState,
+    pub(crate) group_invite_link: Option<(String, String)>,
+    pub(crate) confirm_block_contact: Option<(String, String, bool)>,
+    pub(crate) confirm_participant_action: Option<(String, String, String, String)>,
     pub(crate) confirm_logout_account_id: Option<String>,
     /// Akun yang labelnya terakhir diminta, untuk deteksi ganti akun.
     pub(crate) labels_account_id: Option<String>,
@@ -563,6 +569,12 @@ impl WahaDeskApp {
             pin_dialog: crate::pin_lock::PinDialogState::default(),
             confirm_clear_chat_id: None,
             confirm_leave_group_id: None,
+            blocked_contacts: Vec::new(),
+            create_dialog: None,
+            group_admin_ui: Default::default(),
+            group_invite_link: None,
+            confirm_block_contact: None,
+            confirm_participant_action: None,
             confirm_logout_account_id: None,
             labels_account_id: None,
             chat_theme_idx: 0,
@@ -821,6 +833,12 @@ impl WahaDeskApp {
             pin_dialog: crate::pin_lock::PinDialogState::default(),
             confirm_clear_chat_id: None,
             confirm_leave_group_id: None,
+            blocked_contacts: Vec::new(),
+            create_dialog: None,
+            group_admin_ui: Default::default(),
+            group_invite_link: None,
+            confirm_block_contact: None,
+            confirm_participant_action: None,
             confirm_logout_account_id: None,
             labels_account_id: None,
             chat_theme_idx: 0,
@@ -1386,6 +1404,14 @@ impl WahaDeskApp {
             }
             self.labels_account_id = Some(account_id.clone());
             reload_labels_for = Some(account_id.clone());
+            // Daftar blokir akun ini agar status blokir di info kontak
+            // benar tanpa membuka dialog daftar terblokir dulu.
+            self.blocked_contacts.clear();
+            if let AppRuntime::Live(tx) = &self.runtime {
+                let _ = tx.cmd_tx.send(AppCommand::LoadBlockedContacts {
+                    account_id: account_id.clone(),
+                });
+            }
         }
         // Chat baru (live): tandai sebagai tujuan buka agar MessagesLoaded
         // untuk chat itu boleh diterapkan; event latar lain tidak boleh
@@ -3238,6 +3264,126 @@ impl WahaDeskApp {
                     }
                     self.notif_status = status;
                 }
+                AppEvent::BlockedContactsLoaded { contacts, .. } => {
+                    self.blocked_contacts = contacts;
+                    if let Some(dlg) = &mut self.create_dialog {
+                        dlg.busy = false;
+                    }
+                }
+                AppEvent::ContactBlockChanged { chat_id, blocked } => {
+                    if blocked {
+                        if !self.blocked_contacts.iter().any(|c| c.jid == chat_id) {
+                            self.blocked_contacts.push(wahadesk_core::BlockedContact {
+                                jid: chat_id,
+                                blocked: true,
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        self.blocked_contacts.retain(|c| c.jid != chat_id);
+                    }
+                }
+                AppEvent::GroupCreated { account_id, meta, kind } => {
+                    let warning = meta.warning.clone();
+                    let failed = meta.failed_participants.clone();
+                    let chat_id = meta.chat_id.clone();
+                    let name = meta.name.clone();
+                    if !self.chats.iter().any(|c| c.chat_id == chat_id) {
+                        self.chats.push(Chat {
+                            account_id: account_id.clone(),
+                            chat_id: chat_id.clone(),
+                            name: name.clone(),
+                            unread_count: 0,
+                            last_message_ts: None,
+                            last_message_preview: None,
+                            picture_ref: None,
+                            is_archived: false,
+                            is_pinned: false,
+                            is_channel: false,
+                            is_favorite: false,
+                            muted_until: None,
+                            is_locked: false,
+                            community_jid: meta.community_jid.clone(),
+                            community_name: meta.community_name.clone(),
+                            is_announcement: meta.is_announcement,
+                            description: Some(meta.description.clone()),
+                            participant_count: meta.participant_count as i64,
+                            phone: None,
+                            lid: None,
+                            last_message_from_me: None,
+                            last_message_ack: None,
+                        });
+                    }
+                    self.group_metadata.insert(chat_id.clone(), meta);
+                    self.create_dialog = None;
+                    self.selected_chat_id = Some(chat_id);
+                    self.banner_info = Some(match kind.as_str() {
+                        "community" => format!("Komunitas {name} dibuat."),
+                        "join" => format!("Anda bergabung ke grup {name}."),
+                        _ => format!("Grup {name} dibuat."),
+                    });
+                    if let Some(w) = warning {
+                        self.banner_info = Some(w);
+                    }
+                    if !failed.is_empty() {
+                        self.banner_info = Some(format!(
+                            "Sebagian anggota gagal ditambahkan: {}",
+                            failed.join(", ")
+                        ));
+                    }
+                    if kind == "community" {
+                        self.send_cmd(AppCommand::LoadCommunities { account_id });
+                    }
+                }
+                AppEvent::ChannelCreated { account_id, channel } => {
+                    if !self.chats.iter().any(|c| c.chat_id == channel.chat_id) {
+                        self.chats.push(Chat {
+                            account_id,
+                            chat_id: channel.chat_id.clone(),
+                            name: channel.name.clone(),
+                            unread_count: 0,
+                            last_message_ts: None,
+                            last_message_preview: None,
+                            picture_ref: None,
+                            is_archived: false,
+                            is_pinned: false,
+                            is_channel: true,
+                            is_favorite: false,
+                            muted_until: None,
+                            is_locked: false,
+                            community_jid: None,
+                            community_name: None,
+                            is_announcement: false,
+                            description: Some(channel.description.clone()),
+                            participant_count: channel.subscriber_count,
+                            phone: None,
+                            lid: None,
+                            last_message_from_me: None,
+                            last_message_ack: None,
+                        });
+                    }
+                    self.create_dialog = None;
+                    self.selected_chat_id = Some(channel.chat_id.clone());
+                    self.banner_info = Some(format!("Saluran {} dibuat.", channel.name));
+                }
+                AppEvent::GroupInvitePreview { meta } => {
+                    if let Some(dlg) = &mut self.create_dialog {
+                        dlg.busy = false;
+                        dlg.error = None;
+                        dlg.preview = Some(meta);
+                    }
+                }
+                AppEvent::CreateFailed { error } => {
+                    if let Some(dlg) = &mut self.create_dialog {
+                        dlg.busy = false;
+                        dlg.error = Some(error);
+                    } else {
+                        self.banner_error = Some(error);
+                    }
+                }
+                AppEvent::GroupInviteLinkLoaded { group_jid, link } => {
+                    self.group_invite_link = Some((group_jid, link));
+                }
                 AppEvent::StatusNotice(msg) => {
                     self.banner_info = Some(msg);
                 }
@@ -4746,6 +4892,15 @@ impl WahaDeskApp {
                 crate::ui::communities_view::CommunitiesAction::Refresh => {
                     self.begin_tab_load(NavTab::Communities);
                 }
+                crate::ui::communities_view::CommunitiesAction::CreateCommunity => {
+                    self.open_create_dialog(crate::ui::groups_admin::CreateKind::Community);
+                }
+                crate::ui::communities_view::CommunitiesAction::CreateGroupInCommunity(cjid) => {
+                    self.open_create_dialog(crate::ui::groups_admin::CreateKind::Group);
+                    if let Some(dialog) = self.create_dialog.as_mut() {
+                        dialog.community_jid = Some(cjid);
+                    }
+                }
                 crate::ui::communities_view::CommunitiesAction::None => {}
             }
         } else {
@@ -5429,6 +5584,18 @@ impl WahaDeskApp {
                 .and_then(|a| a.me_id.as_deref())
                 .map(|s| s.to_string());
             let layout = crate::ui::responsive::current_layout(ctx);
+            let drawer_contacts = self.contacts_for_picker();
+            let drawer_caps = self.engine_capabilities.clone();
+            let drawer_blocked = self
+                .selected_chat_id
+                .as_deref()
+                .map(|id| self.is_contact_blocked(id))
+                .unwrap_or(false);
+            let drawer_invite: Option<String> = self
+                .group_invite_link
+                .as_ref()
+                .filter(|(gid, _)| self.selected_chat_id.as_deref() == Some(gid.as_str()))
+                .map(|(_, link)| link.clone());
             match crate::ui::right_drawer::render_right_drawer(
                 ctx,
                 drawer_mode,
@@ -5442,6 +5609,11 @@ impl WahaDeskApp {
                 &self.media_textures,
                 &self.avatar_textures,
                 &mut self.group_info_ui,
+                &mut self.group_admin_ui,
+                &drawer_contacts,
+                drawer_invite.as_deref(),
+                drawer_blocked,
+                &drawer_caps,
                 &mut self.drawer_search_query,
                 &mut self.calendar,
                 &mut self.focus_drawer_search,
@@ -5483,6 +5655,16 @@ impl WahaDeskApp {
                     let now_secs = ctx.input(|i| i.time);
                     self.scroll_to_message_id = Some(mid.clone());
                     self.highlighted_message_id = Some((mid, now_secs));
+                }
+                crate::ui::right_drawer::RightDrawerAction::GroupAdmin(acts) => {
+                    self.handle_group_admin_actions(acts);
+                }
+                crate::ui::right_drawer::RightDrawerAction::BlockContact {
+                    jid,
+                    name,
+                    blocked,
+                } => {
+                    self.confirm_block_contact = Some((jid, name, blocked));
                 }
                 crate::ui::right_drawer::RightDrawerAction::None => {}
             }
@@ -5902,6 +6084,7 @@ impl WahaDeskApp {
         }
 
         // F6-07: Confirm Leave Group modal
+        self.render_groups_admin_overlays(ctx);
         if let Some(gid) = self.confirm_leave_group_id.clone() {
             egui::Window::new("Keluar dari Grup?")
                 .collapsible(false)
@@ -7526,6 +7709,247 @@ mod sticker_drawer_tests {
         for sha in &packs[0].sticker_sha256s {
             let entry = entries.iter().find(|e| &e.meta.sha256 == sha);
             assert!(entry.is_some_and(|e| e.texture.is_some() && e.meta.is_ready()));
+        }
+    }
+}
+
+// --- Grup/komunitas/saluran/admin/blokir ---
+impl WahaDeskApp {
+    pub(crate) fn contacts_for_picker(&self) -> Vec<(String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for chat in &self.chats {
+            let id = &chat.chat_id;
+            if !(id.ends_with("@s.whatsapp.net") || id.ends_with("@lid")) {
+                continue;
+            }
+            if seen.insert(id.clone()) {
+                out.push((id.clone(), chat.name.clone()));
+            }
+        }
+        out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        out
+    }
+
+    pub(crate) fn open_create_dialog(&mut self, kind: crate::ui::groups_admin::CreateKind) {
+        self.create_dialog = Some(crate::ui::groups_admin::CreateDialogState::new(kind));
+        self.show_new_chat = false;
+        if kind == crate::ui::groups_admin::CreateKind::BlockedList {
+            if let Some(acc_id) = self.selected_account_id.clone() {
+                self.send_cmd(AppCommand::LoadBlockedContacts { account_id: acc_id });
+            }
+        }
+    }
+
+    pub(crate) fn is_contact_blocked(&self, chat_id: &str) -> bool {
+        self.blocked_contacts.iter().any(|c| c.jid == chat_id)
+    }
+
+    pub(crate) fn handle_group_admin_actions(
+        &mut self,
+        acts: Vec<crate::ui::groups_admin::GroupAdminAction>,
+    ) {
+        use crate::ui::groups_admin::GroupAdminAction;
+        let Some(acc_id) = self.selected_account_id.clone() else {
+            self.banner_error = Some("Pilih akun dulu.".into());
+            return;
+        };
+        let Some(group_jid) = self.selected_chat_id.clone() else {
+            return;
+        };
+        for act in acts {
+            match act {
+                GroupAdminAction::Participant { action, jid, name } => {
+                    if action == "remove" {
+                        self.confirm_participant_action =
+                            Some((group_jid.clone(), action, jid, name));
+                    } else {
+                        self.send_cmd(AppCommand::UpdateGroupParticipants {
+                            account_id: acc_id.clone(),
+                            group_jid: group_jid.clone(),
+                            action,
+                            participants: vec![jid],
+                        });
+                    }
+                }
+                GroupAdminAction::AddMembers(participants) => {
+                    self.send_cmd(AppCommand::UpdateGroupParticipants {
+                        account_id: acc_id.clone(),
+                        group_jid: group_jid.clone(),
+                        action: "add".into(),
+                        participants,
+                    });
+                }
+                GroupAdminAction::Settings(settings) => {
+                    self.send_cmd(AppCommand::UpdateGroupSettings {
+                        account_id: acc_id.clone(),
+                        group_jid: group_jid.clone(),
+                        settings,
+                    });
+                }
+                GroupAdminAction::FetchInviteLink { reset } => {
+                    self.send_cmd(AppCommand::FetchGroupInviteLink {
+                        account_id: acc_id.clone(),
+                        group_jid: group_jid.clone(),
+                        reset,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn render_groups_admin_overlays(&mut self, ctx: &egui::Context) {
+        use crate::ui::groups_admin::{CreateDialogAction, CreateKind};
+        if let Some(mut dlg) = self.create_dialog.take() {
+            let contacts = self.contacts_for_picker();
+            let caps = self.engine_capabilities.clone();
+            let blocked = self.blocked_contacts.clone();
+            let action =
+                crate::ui::groups_admin::render_create_dialog(ctx, &mut dlg, &contacts, &blocked, &caps);
+            match action {
+                CreateDialogAction::Close => {}
+                CreateDialogAction::PreviewInvite => {
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        dlg.busy = true;
+                        dlg.error = None;
+                        let code = dlg.join_code.trim().to_string();
+                        self.create_dialog = Some(dlg);
+                        self.send_cmd(AppCommand::PreviewGroupInvite { account_id: acc_id, code });
+                    } else {
+                        dlg.error = Some("Pilih akun dulu.".into());
+                        self.create_dialog = Some(dlg);
+                    }
+                }
+                CreateDialogAction::Unblock(jid) => {
+                    if let Some(acc_id) = self.selected_account_id.clone() {
+                        dlg.busy = true;
+                        self.create_dialog = Some(dlg);
+                        self.send_cmd(AppCommand::SetContactBlocked {
+                            account_id: acc_id,
+                            chat_id: jid,
+                            blocked: false,
+                        });
+                    } else {
+                        self.create_dialog = Some(dlg);
+                    }
+                }
+                CreateDialogAction::Submit => {
+                    let Some(acc_id) = self.selected_account_id.clone() else {
+                        dlg.error = Some("Pilih akun dulu.".into());
+                        self.create_dialog = Some(dlg);
+                        return;
+                    };
+                    dlg.busy = true;
+                    dlg.error = None;
+                    let cmd = match dlg.kind {
+                        CreateKind::Group => AppCommand::CreateGroup {
+                            account_id: acc_id,
+                            name: dlg.name.trim().to_string(),
+                            participants: dlg.selected.iter().cloned().collect(),
+                            description: dlg.description.trim().to_string(),
+                            community_jid: dlg.community_jid.clone(),
+                        },
+                        CreateKind::Community => AppCommand::CreateCommunity {
+                            account_id: acc_id,
+                            name: dlg.name.trim().to_string(),
+                            description: dlg.description.trim().to_string(),
+                        },
+                        CreateKind::Channel => AppCommand::CreateChannel {
+                            account_id: acc_id,
+                            name: dlg.name.trim().to_string(),
+                            description: dlg.description.trim().to_string(),
+                        },
+                        CreateKind::JoinLink => AppCommand::JoinGroup {
+                            account_id: acc_id,
+                            code: dlg.join_code.trim().to_string(),
+                        },
+                        CreateKind::BlockedList => {
+                            self.create_dialog = Some(dlg);
+                            return;
+                        }
+                    };
+                    self.create_dialog = Some(dlg);
+                    self.send_cmd(cmd);
+                }
+                CreateDialogAction::None => {
+                    self.create_dialog = Some(dlg);
+                }
+            }
+        }
+        if let Some((jid, name, block)) = self.confirm_block_contact.clone() {
+            let mut open = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new(if block { "Blokir kontak?" } else { "Buka blokir kontak?" })
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.label(if block {
+                        format!("Blokir {name}? Kontak ini tidak dapat lagi mengirim pesan atau menelepon Anda.")
+                    } else {
+                        format!("Buka blokir {name}? Kontak ini dapat kembali mengirim pesan kepada Anda.")
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Batal").clicked() {
+                            cancelled = true;
+                        }
+                        if ui.button(if block { "Blokir" } else { "Buka blokir" }).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            if confirmed {
+                self.confirm_block_contact = None;
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::SetContactBlocked {
+                        account_id: acc_id,
+                        chat_id: jid,
+                        blocked: block,
+                    });
+                }
+            } else if cancelled || !open {
+                self.confirm_block_contact = None;
+            }
+        }
+        if let Some((group_jid, action, participant_jid, name)) =
+            self.confirm_participant_action.clone()
+        {
+            let mut open = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new("Keluarkan anggota?")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.label(format!("Keluarkan {name} dari grup ini?"));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Batal").clicked() {
+                            cancelled = true;
+                        }
+                        if ui.button("Keluarkan").clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            if confirmed {
+                self.confirm_participant_action = None;
+                if let Some(acc_id) = self.selected_account_id.clone() {
+                    self.send_cmd(AppCommand::UpdateGroupParticipants {
+                        account_id: acc_id,
+                        group_jid,
+                        action,
+                        participants: vec![participant_jid],
+                    });
+                }
+            } else if cancelled || !open {
+                self.confirm_participant_action = None;
+            }
         }
     }
 }

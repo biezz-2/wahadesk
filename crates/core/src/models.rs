@@ -208,6 +208,11 @@ pub struct GroupMember {
     pub name: String,
     pub phone: String,
     pub is_admin: bool,
+    #[serde(default)]
+    pub is_super_admin: bool,
+    /// Kode error server saat peserta gagal ditambah (0 = ok).
+    #[serde(default)]
+    pub error: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +226,81 @@ pub struct GroupMetadata {
     pub members: Vec<GroupMember>,
     pub is_announcement: bool,
     pub can_add_group: bool,
+    /// Parent komunitas (GroupInfo.IsParent whatsmeow).
+    #[serde(default)]
+    pub is_community: bool,
+    /// Peran sendiri: "superadmin" | "admin" | "member" | "" (tidak tahu).
+    /// Gerbang UI admin memakai ini; engine tetap memeriksa ulang.
+    #[serde(default)]
+    pub my_role: String,
+    /// Hanya admin yang dapat mengirim pesan (SetGroupAnnounce).
+    #[serde(default)]
+    pub announce_only: bool,
+    /// Hanya admin yang dapat mengubah info grup (SetGroupLocked).
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub join_approval: bool,
+    #[serde(default)]
+    pub member_add_admin_only: bool,
+    /// Peringatan parsial jujur (mis. grup jadi tapi deskripsi gagal).
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub failed_participants: Vec<String>,
+}
+
+impl GroupMetadata {
+    pub fn am_admin(&self) -> bool {
+        self.my_role == "admin" || self.my_role == "superadmin" || self.can_add_group
+    }
+}
+
+/// Kontak terblokir dari GetBlocklist whatsmeow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedContact {
+    pub jid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub blocked: bool,
+}
+
+/// Saluran hasil CreateNewsletter whatsmeow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedChannel {
+    pub chat_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub subscriber_count: i64,
+    #[serde(default)]
+    pub invite_code: String,
+}
+
+/// Perubahan pengaturan grup; None = tidak diubah.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSettingsUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_approval: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_add_admin_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_photo: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

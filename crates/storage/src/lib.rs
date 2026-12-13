@@ -48,7 +48,7 @@ pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Prospek", "#53BDEB"),
 ];
 
-const LATEST_MIGRATION_VERSION: i64 = 9;
+const LATEST_MIGRATION_VERSION: i64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRecord {
@@ -1087,6 +1087,56 @@ impl Storage {
             }
         }
         Ok(out)
+    }
+
+    /// Ganti cache daftar terblokir akun dengan hasil GetBlocklist
+    /// engine (sumber kebenaran tetap WhatsApp).
+    pub async fn replace_blocked_contacts(
+        &self,
+        account_id: &str,
+        contacts: &[wahadesk_core::BlockedContact],
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM blocked_contacts WHERE account_id = ?")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        let now = chrono::Utc::now().timestamp();
+        for c in contacts {
+            sqlx::query(
+                "INSERT OR REPLACE INTO blocked_contacts (account_id, contact_jid, name, phone, updated_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(account_id)
+            .bind(&c.jid)
+            .bind(&c.name)
+            .bind(&c.phone)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_blocked_contacts(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<wahadesk_core::BlockedContact>, StorageError> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT contact_jid, name, phone FROM blocked_contacts WHERE account_id = ? ORDER BY name, contact_jid",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(jid, name, phone)| wahadesk_core::BlockedContact {
+                jid,
+                name,
+                phone,
+                blocked: true,
+            })
+            .collect())
     }
 
     pub async fn clear_chat_messages(
@@ -2454,6 +2504,48 @@ mod tests {
             read_only: false,
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_contacts_cache_round_trip_and_replace() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        let kontak = vec![
+            wahadesk_core::BlockedContact {
+                jid: "6281200000001@s.whatsapp.net".into(),
+                name: "Contoh Satu".into(),
+                phone: "+62 812-0000-0001".into(),
+                blocked: true,
+            },
+            wahadesk_core::BlockedContact {
+                jid: "6281200000002@s.whatsapp.net".into(),
+                name: String::new(),
+                phone: "+62 812-0000-0002".into(),
+                blocked: true,
+            },
+        ];
+        storage
+            .replace_blocked_contacts("acc-1", &kontak)
+            .await
+            .unwrap();
+        let listed = storage.list_blocked_contacts("acc-1").await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|c| c.jid == "6281200000001@s.whatsapp.net"));
+        assert!(listed.iter().all(|c| c.blocked));
+        // Replace mengosongkan yang lama (buka blokir semua).
+        storage.replace_blocked_contacts("acc-1", &[]).await.unwrap();
+        assert!(storage
+            .list_blocked_contacts("acc-1")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

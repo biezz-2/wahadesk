@@ -220,6 +220,32 @@ impl WahaDeskApp {
                         });
                 }
 
+                // Buat grup/komunitas/saluran, gabung tautan, terblokir
+                if self.show_new_chat {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(16, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                use crate::ui::groups_admin::CreateKind;
+                                if ui.button("Grup baru").clicked() {
+                                    self.open_create_dialog(CreateKind::Group);
+                                }
+                                if ui.button("Komunitas baru").clicked() {
+                                    self.open_create_dialog(CreateKind::Community);
+                                }
+                                if ui.button("Saluran baru").clicked() {
+                                    self.open_create_dialog(CreateKind::Channel);
+                                }
+                                if ui.button("Gabung via tautan").clicked() {
+                                    self.open_create_dialog(CreateKind::JoinLink);
+                                }
+                                if ui.button("Kontak terblokir").clicked() {
+                                    self.open_create_dialog(CreateKind::BlockedList);
+                                }
+                            });
+                        });
+                }
+
                 // F4-02: Search pill 379x40 di kontainer 48 (margin 16/4),
                 // ikon 16, r=20. Fokus: latar+border memudar DUR_HOVER;
                 // tombol x memudar masuk/keluar tanpa menggeser teks
@@ -444,6 +470,11 @@ impl WahaDeskApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                if ui.button("Saluran baru").clicked() {
+                                                    self.open_create_dialog(
+                                                        crate::ui::groups_admin::CreateKind::Channel,
+                                                    );
+                                                }
                                                 if icon_button(
                                                     ui,
                                                     Icon::Refresh,

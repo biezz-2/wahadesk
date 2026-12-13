@@ -1914,6 +1914,209 @@ impl WahaClient {
         Ok(())
     }
 
+    // --- Grup/komunitas/saluran/admin/blokir (engine groups_admin.go;
+    // blokir & saluran setara endpoint WAHA resmi) ---
+
+    pub async fn set_contact_blocked(
+        &self,
+        session: &str,
+        contact_jid: &str,
+        blocked: bool,
+    ) -> Result<Vec<wahadesk_core::BlockedContact>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let action = if blocked { "block" } else { "unblock" };
+        let buf = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "contacts", contact_jid, action],
+                Some(serde_json::json!({})),
+            )
+            .await?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))?;
+        let list = body
+            .get("blocked_contacts")
+            .cloned()
+            .unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(list).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn list_blocked_contacts(
+        &self,
+        session: &str,
+    ) -> Result<Vec<wahadesk_core::BlockedContact>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = self
+            .send_json(
+                reqwest::Method::GET,
+                &["api", session, "contacts", "blocked"],
+                None,
+            )
+            .await?;
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn create_group(
+        &self,
+        session: &str,
+        name: &str,
+        participants: &[String],
+        description: &str,
+        community_jid: Option<&str>,
+    ) -> Result<GroupMetadata, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "groups"],
+                Some(serde_json::json!({
+                    "name": name,
+                    "participants": participants,
+                    "description": description,
+                    "community_jid": community_jid,
+                })),
+            )
+            .await?;
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn create_community(
+        &self,
+        session: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<GroupMetadata, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "communities"],
+                Some(serde_json::json!({ "name": name, "description": description })),
+            )
+            .await?;
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn create_channel(
+        &self,
+        session: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<wahadesk_core::CreatedChannel, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "channels"],
+                Some(serde_json::json!({ "name": name, "description": description })),
+            )
+            .await?;
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn group_invite_info(
+        &self,
+        session: &str,
+        code: &str,
+    ) -> Result<GroupMetadata, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "groups", "invite-info"],
+                Some(serde_json::json!({ "code": code })),
+            )
+            .await?;
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn join_group_with_link(
+        &self,
+        session: &str,
+        code: &str,
+    ) -> Result<GroupMetadata, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "groups", "join"],
+                Some(serde_json::json!({ "code": code })),
+            )
+            .await?;
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn update_group_participants(
+        &self,
+        session: &str,
+        group_jid: &str,
+        action: &str,
+        participants: &[String],
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", session, "groups", group_jid, "participants"],
+            Some(serde_json::json!({ "action": action, "participants": participants })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_group_settings(
+        &self,
+        session: &str,
+        group_jid: &str,
+        settings: &wahadesk_core::GroupSettingsUpdate,
+    ) -> Result<GroupMetadata, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let payload = serde_json::to_value(settings)
+            .map_err(|e| WahaClientError::Decode(e.to_string()))?;
+        let buf = self
+            .send_json(
+                reqwest::Method::POST,
+                &["api", session, "groups", group_jid, "settings"],
+                Some(payload),
+            )
+            .await?;
+        serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))
+    }
+
+    pub async fn group_invite_link(
+        &self,
+        session: &str,
+        group_jid: &str,
+        reset: bool,
+    ) -> Result<String, WahaClientError> {
+        let session = validate_session_name(session)?;
+        // Pola path existing; reset lewat query tidak dipakai send_json,
+        // jadi reset dikirim sebagai segmen tidak — gunakan GET biasa
+        // dan reset hanya bila engine mendukung ?reset=1 (build_url).
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let query: Vec<(&str, String)> = if reset { vec![("reset", "1".to_string())] } else { vec![] };
+        let url = self.build_url(
+            &["api", session, "groups", group_jid, "invite-link"],
+            &query,
+        )?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let body: serde_json::Value = self.read_bounded_json(resp).await?;
+        Ok(body
+            .get("invite_link")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string())
+    }
+
     pub async fn sync_chat_state(
         &self,
         session: &str,
@@ -2097,6 +2300,67 @@ mod tests {
             "thumbnail tidak tersedia"
         );
         assert_eq!(extract_http_error_message("plain failure"), "plain failure");
+    }
+
+
+    #[tokio::test]
+    async fn group_admin_endpoints_parse_mock_http() {
+        // Buat grup -> GroupMetadata dengan my_role/settings.
+        let body = r#"{"chat_id":"120363000000000001@g.us","name":"Grup Uji","description":"","participant_count":2,"members":[],"is_announcement":false,"can_add_group":true,"my_role":"admin","announce_only":true,"locked":false}"#;
+        let resp = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = spawn_mock_http(resp.into_bytes()).await;
+        let client =
+            WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let meta = client
+            .create_group(
+                "default",
+                "Grup Uji",
+                &["6281200000001@s.whatsapp.net".to_string()],
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.my_role, "admin");
+        assert!(meta.announce_only && meta.am_admin());
+    }
+
+    #[tokio::test]
+    async fn block_contact_parses_blocked_list_mock_http() {
+        let body = r#"{"jid":"6281200000001@s.whatsapp.net","blocked":true,"blocked_contacts":[{"jid":"6281200000001@s.whatsapp.net","name":"Kontak Uji","phone":"+62 812-0000-0001","blocked":true}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = spawn_mock_http(resp.into_bytes()).await;
+        let client =
+            WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let list = client
+            .set_contact_blocked("default", "6281200000001@s.whatsapp.net", true)
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].blocked);
+    }
+
+    #[tokio::test]
+    async fn create_channel_and_invite_preview_mock_http() {
+        let body = r#"{"chat_id":"120363000000000003@newsletter","name":"Saluran Uji","description":"Info","subscriber_count":1,"invite_code":"abc"}"#;
+        let resp = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = spawn_mock_http(resp.into_bytes()).await;
+        let client =
+            WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let channel = client.create_channel("default", "Saluran Uji", "Info").await.unwrap();
+        assert_eq!(channel.chat_id, "120363000000000003@newsletter");
     }
 
     #[tokio::test]

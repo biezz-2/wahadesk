@@ -32,6 +32,8 @@ pub enum CommunitiesAction {
     SelectCommunity(Option<String>),
     OpenChat(String),
     Refresh,
+    CreateCommunity,
+    CreateGroupInCommunity(String),
 }
 
 /// F5-05 (Layar 06 — Komunitas): Full Column 2 drawer (`412px`) with list view and detail view:
@@ -107,6 +109,9 @@ pub fn render_communities_sidebar(
                             }
                             ui.add_space(6.0);
                             ui.label(rich_semibold("Komunitas", 18.0, TEXT_BRIGHT));
+                            if ui.button("Komunitas baru").clicked() {
+                                action = CommunitiesAction::CreateCommunity;
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -480,10 +485,13 @@ fn render_community_detail(
             if is_admin {
                 let (add_r, add_resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 58.0),
-                    egui::Sense::hover(),
+                    egui::Sense::click(),
                 );
-                let _ = add_resp
-                    .on_hover_text("Tambah grup ke komunitas belum didukung engine");
+                let add_resp = add_resp
+                    .on_hover_text("Buat grup baru di dalam komunitas ini");
+                if add_resp.clicked() {
+                    action = CommunitiesAction::CreateGroupInCommunity(comm.jid.clone());
+                }
                 let inner = add_r.shrink2(egui::vec2(18.0, 9.0));
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.horizontal(|ui| {
@@ -498,7 +506,7 @@ fn render_community_detail(
                             egui::Rect::from_center_size(c_r.center(), egui::vec2(18.0, 18.0)),
                             ACCENT_GREEN,
                         );
-                        ui.label(rich_medium("Tambah grup (belum didukung engine)", 14.5, TEXT_SECONDARY));
+                        ui.label(rich_medium("Tambah grup", 14.5, TEXT_PRIMARY));
                     });
                 });
             }

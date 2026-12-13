@@ -111,6 +111,16 @@ func (e *Engine) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"sticker_sync":            true,
 		"sticker_installed_packs": false,
 		"pairing_code":            true,
+		// Grup/komunitas/saluran/admin/blokir via whatsmeow nyata
+		// (groups_admin.go); report tidak ada API-nya.
+		"block_contact":    true,
+		"blocked_list":     true,
+		"report_contact":   false,
+		"create_group":     true,
+		"create_community": true,
+		"create_channel":   true,
+		"join_group_link":  true,
+		"group_admin":      true,
 	})
 }
 
@@ -237,22 +247,10 @@ func (e *Engine) handleGroupInfo(w http.ResponseWriter, r *http.Request, sr *Ses
 		`, sr.name, info.JID.ToNonAD().String(), info.Name, cj, cn, isAnn)
 	}
 
-	pcount := info.ParticipantCount
-	if pcount == 0 {
-		pcount = len(members)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"chat_id":           info.JID.ToNonAD().String(),
-		"name":              info.Name,
-		"description":       info.Topic,
-		"community_jid":     communityJID,
-		"community_name":    communityName,
-		"participant_count": pcount,
-		"members":           members,
-		"is_announcement":   info.IsDefaultSubGroup,
-		"can_add_group":     amAdmin,
-	})
+	_ = amAdmin
+	payload := e.groupInfoPayload(sr, info)
+	payload["community_name"] = communityName
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // handleCommunities mengembalikan pohon komunitas persisten yang
