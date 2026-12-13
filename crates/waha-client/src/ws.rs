@@ -88,6 +88,12 @@ fn build_ws_url(cfg: &WsConfig) -> Result<Url, String> {
         pairs.append_pair("events", "presence.update");
         pairs.append_pair("events", "chat.archive");
         pairs.append_pair("events", "session.status");
+        // Event grup WAHA resmi (embedded tidak mengirimnya; handler
+        // worker mengabaikan event tak dikenal dengan aman).
+        pairs.append_pair("events", "group.v2.join");
+        pairs.append_pair("events", "group.v2.leave");
+        pairs.append_pair("events", "group.v2.update");
+        pairs.append_pair("events", "group.v2.participants");
         if cfg.auth_mode == WsAuthMode::QueryParam {
             pairs.append_pair("x-api-key", &cfg.api_key);
         }

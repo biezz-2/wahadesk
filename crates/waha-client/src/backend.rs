@@ -34,7 +34,7 @@ impl EngineBackend for WahaEngineBackend {
     ) -> BoxFuture<'a, Result<GroupMetadata, String>> {
         Box::pin(async move {
             if !self.caps.group_info {
-                return Err("Info grup detail tidak tersedia di mode WAHA Remote".into());
+                return Err("Info grup detail tidak tersedia di backend ini".into());
             }
             self.client
                 .get_group_info(session, group_jid)
@@ -49,7 +49,12 @@ impl EngineBackend for WahaEngineBackend {
     ) -> BoxFuture<'a, Result<Vec<CommunitySummary>, String>> {
         Box::pin(async move {
             if !self.caps.communities {
-                return Ok(Vec::new());
+                // Jujur, bukan daftar kosong palsu: WAHA resmi tidak
+                // punya API komunitas.
+                return Err(
+                    "Komunitas tidak tersedia di WAHA Remote (tidak ada API komunitas resmi)"
+                        .into(),
+                );
             }
             self.client
                 .list_communities(session)
@@ -64,9 +69,8 @@ impl EngineBackend for WahaEngineBackend {
         group_jid: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            if self.caps.remote_waha {
-                return Err("Keluar dari grup tidak didukung di mode WAHA Remote".into());
-            }
+            // Keluar grup didukung kedua backend:
+            // POST /api/{session}/groups/{groupId}/leave.
             self.client
                 .leave_group(session, group_jid)
                 .await
@@ -97,18 +101,25 @@ impl EngineBackend for WahaEngineBackend {
         mutation: ChatAppStateMutation,
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            // WAHA Remote: arsip punya endpoint resmi, pin/mute chat
-            // tidak ada -> Ok(false) = hanya lokal, banner harus jujur.
-            if self.caps.archive_remote {
-                if let ChatAppStateMutation::Archive { archived } = mutation {
-                    return self
-                        .client
-                        .set_chat_archived_remote(session, chat_jid, archived)
-                        .await
-                        .map(|()| true)
-                        .map_err(|e| e.to_string());
+            // WAHA resmi: client memetakan archive/star/mark-read ke
+            // endpoint resmi; pin/mute/favorite/lock -> Ok(false)
+            // lokal saja. Archive/star yang engine-nya tidak mendukung
+            // (GOWS) juga Ok(false), bukan tembakan 404/422.
+            if self.caps.remote_waha {
+                match &mutation {
+                    ChatAppStateMutation::Archive { .. } if !self.caps.archive_remote => {
+                        return Ok(false);
+                    }
+                    ChatAppStateMutation::StarMessage { .. } if !self.caps.star_sync => {
+                        return Ok(false);
+                    }
+                    _ => {}
                 }
-                return Ok(false);
+                return self
+                    .client
+                    .sync_chat_state(session, chat_jid, &mutation)
+                    .await
+                    .map_err(|e| e.to_string());
             }
             if !self.caps.appstate_sync {
                 return Ok(false);
@@ -140,7 +151,13 @@ mod tests {
         assert!(!backend.capabilities().appstate_sync);
         assert!(!backend.capabilities().supports_any_calls());
 
-        // Safe fallback: no network request issued, returns Ok(false) / empty Vec / friendly Err
+        // Capability remote hasil fallback semua-engine: grup/status
+        // didukung resmi, komunitas/appstate tidak.
+        assert!(backend.capabilities().group_info);
+        assert!(backend.capabilities().status_post);
+        assert!(!backend.capabilities().communities);
+        assert!(!backend.capabilities().status_list);
+        // Safe fallback: no network request issued, returns Ok(false) / friendly Err
         assert!(!backend
             .sync_chat_state(
                 "default",
@@ -149,14 +166,6 @@ mod tests {
             )
             .await
             .unwrap());
-        assert!(backend
-            .fetch_communities("default")
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(backend
-            .fetch_group_info("default", "120363000000000001@g.us")
-            .await
-            .is_err());
+        assert!(backend.fetch_communities("default").await.is_err());
     }
 }

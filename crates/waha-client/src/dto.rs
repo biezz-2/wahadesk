@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wahadesk_core::{
-    display_label_for_jid, format_phone_from_jid, is_lid_jid, is_phone_jid,
-    is_placeholder_name, jid_user, Chat, ChatPresence, Message, MessageDirection,
+    display_label_for_jid, format_phone_from_jid, is_lid_jid, is_phone_jid, is_placeholder_name,
+    jid_user, Chat, ChatPresence, GroupMember, GroupMetadata, Message, MessageDirection,
     PresenceKind, SessionInfo,
 };
 
@@ -86,6 +86,34 @@ pub struct ChatOverviewDto {
     pub lid: Option<String>,
     #[serde(rename = "pnJid", default)]
     pub pn_jid: Option<String>,
+    /// WAHA resmi: URL foto chat. Tidak disimpan sebagai picture_ref
+    /// (domain hanya menerima path lokal, FR-012); avatar dimuat lewat
+    /// endpoint picture resmi.
+    #[serde(default)]
+    pub picture: Option<String>,
+    /// WAHA resmi: struktur chat mentah per engine. unread/archived/
+    /// pinned/mute hanya ada di sini (bentuknya beda per engine),
+    /// bukan top-level seperti engine tertanam.
+    #[serde(rename = "_chat", default)]
+    pub raw_chat: Option<Value>,
+}
+
+/// Baca bool dari `_chat` WAHA resmi dengan beberapa nama field yang
+/// dipakai engine berbeda (WEBJS/NOWEB/GOWS). None = tidak dilaporkan.
+fn raw_chat_bool(raw: &Option<Value>, keys: &[&str]) -> Option<bool> {
+    let obj = raw.as_ref()?.as_object()?;
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_bool()))
+}
+
+fn raw_chat_i64(raw: &Option<Value>, keys: &[&str]) -> Option<i64> {
+    let obj = raw.as_ref()?.as_object()?;
+    keys.iter().find_map(|k| {
+        obj.get(*k).and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,22 +172,42 @@ impl ChatOverviewDto {
             .filter(|j| !j.trim().is_empty() && *j != chat_id);
         let community_name = self.community_name.filter(|n| !n.trim().is_empty());
         let is_announcement = self.is_announcement;
+        // WAHA resmi: bendera chat ada di `_chat`, bukan top-level.
+        // Top-level engine tertanam menang bila terisi; `_chat` mengisi
+        // yang absen. Tidak dilaporkan = false/0, bukan tebakan.
+        let raw_unread = raw_chat_i64(&self.raw_chat, &["unreadCount", "unread_count"]);
+        let raw_archived = raw_chat_bool(&self.raw_chat, &["archived", "isArchived"]);
+        let raw_pinned = raw_chat_bool(&self.raw_chat, &["pinned", "isPinned"]);
+        let raw_muted_until = raw_chat_i64(
+            &self.raw_chat,
+            &["mutedUntil", "muteExpiration", "muted_until"],
+        )
+        .map(|v| if v > 4_102_444_800 { v / 1000 } else { v })
+        .filter(|v| *v != 0)
+        .or_else(|| {
+            raw_chat_bool(&self.raw_chat, &["isMuted", "muted"])
+                .filter(|m| *m)
+                .map(|_| -1)
+        });
         let muted_until = match self.muted_until {
-            0 => None,
+            0 => raw_muted_until,
             v => Some(v),
         };
+        let unread_count = self.unread_count.or(raw_unread).unwrap_or(0);
+        let is_archived = self.archived || raw_archived.unwrap_or(false);
+        let is_pinned = self.pinned || raw_pinned.unwrap_or(false);
         Chat {
             account_id: account_id.to_string(),
             chat_id,
             name: display,
             phone,
             lid,
-            unread_count: self.unread_count.unwrap_or(0),
+            unread_count,
             last_message_ts: last_ts,
             last_message_preview: last_preview,
             picture_ref: None,
-            is_archived: self.archived,
-            is_pinned: self.pinned,
+            is_archived,
+            is_pinned,
             is_channel,
             community_jid,
             community_name,
@@ -217,6 +265,84 @@ pub struct MessageDto {
     pub is_view_once: bool,
     #[serde(rename = "expiresAt", default)]
     pub expires_at: Option<i64>,
+    /// WAHA resmi: pengirim sebenarnya di grup (from = grup).
+    #[serde(default)]
+    pub participant: Option<String>,
+    /// WAHA resmi: nama push pengirim (sebagian engine).
+    #[serde(rename = "pushName", default)]
+    pub push_name: Option<String>,
+    #[serde(rename = "hasMedia", default)]
+    pub has_media: bool,
+    /// WAHA resmi: media terunduh server {url, mimetype, filename}.
+    #[serde(default)]
+    pub media: Option<MessageMediaDto>,
+    /// WAHA resmi: kutipan balas {id, participant, body}.
+    #[serde(rename = "replyTo", default)]
+    pub reply_to: Option<ReplyToDto>,
+    /// Data mentah engine (notifyName/pushName/type); hanya dibaca
+    /// defensif, tidak pernah ditampilkan mentah.
+    #[serde(rename = "_data", default)]
+    pub raw_data: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageMediaDto {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub mimetype: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplyToDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub participant: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Petakan tipe pesan WAHA resmi (WEBJS: chat/ptt/...) dan mimetype
+/// media ke msg_type domain. Tanpa bukti media, tetap teks.
+fn official_msg_type(raw_type: Option<&str>, mime: Option<&str>, has_media: bool) -> String {
+    match raw_type.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        Some("image") => return "image".into(),
+        Some("video") => return "video".into(),
+        Some("ptt") | Some("voice") => return "voice".into(),
+        Some("audio") => return "audio".into(),
+        Some("sticker") => return "sticker".into(),
+        Some("document") => return "document".into(),
+        Some("location") => return "location".into(),
+        Some("vcard") | Some("contact") | Some("multi_vcard") => return "contact".into(),
+        Some("gif") => return "gif".into(),
+        _ => {}
+    }
+    if let Some(mime) = mime {
+        let mime = mime.to_ascii_lowercase();
+        if mime.starts_with("image/webp") {
+            return "sticker".into();
+        }
+        if mime.starts_with("image/") {
+            return "image".into();
+        }
+        if mime.starts_with("video/") {
+            return "video".into();
+        }
+        if mime.starts_with("audio/") {
+            return "audio".into();
+        }
+        if has_media {
+            return "document".into();
+        }
+    } else if has_media {
+        return "document".into();
+    }
+    "text".into()
 }
 
 impl MessageDto {
@@ -226,7 +352,97 @@ impl MessageDto {
         } else {
             self.from.unwrap_or_else(|| fallback_chat_id.to_string())
         };
-        let sender_jid = self.sender_jid.clone().filter(|s| !s.is_empty());
+        // WAHA resmi: participant = pengirim grup; senderJid kustom
+        // engine tertanam menang bila ada.
+        let sender_jid = self
+            .sender_jid
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.participant.clone().filter(|s| !s.is_empty()));
+        let raw_notify_name = self
+            .push_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.raw_data.as_ref().and_then(|d| {
+                    d.get("notifyName")
+                        .or_else(|| d.get("pushName"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+            });
+        let raw_type = self.msg_type.clone().or_else(|| {
+            self.raw_data
+                .as_ref()
+                .and_then(|d| d.get("type"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
+        let media_mime = self
+            .mime_type
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.media
+                    .as_ref()
+                    .and_then(|m| m.mimetype.clone())
+                    .filter(|s| !s.is_empty())
+            });
+        let media_file_name = self
+            .file_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.media
+                    .as_ref()
+                    .and_then(|m| m.filename.clone())
+                    .filter(|s| !s.is_empty())
+            });
+        let media_ref = self
+            .media_ref
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.media
+                    .as_ref()
+                    .and_then(|m| m.url.clone())
+                    .filter(|s| !s.is_empty())
+            });
+        let quoted_id = self
+            .quoted_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.reply_to
+                    .as_ref()
+                    .and_then(|r| r.id.clone())
+                    .filter(|s| !s.is_empty())
+            });
+        let quoted_sender_raw = self
+            .quoted_sender
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.reply_to
+                    .as_ref()
+                    .and_then(|r| r.participant.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let quoted_body = self
+            .quoted_body
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.reply_to
+                    .as_ref()
+                    .and_then(|r| r.body.clone())
+                    .filter(|s| !s.is_empty())
+            });
+        let sender_name_raw = self
+            .sender_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(raw_notify_name);
         Message {
             account_id: account_id.to_string(),
             message_id: self.id,
@@ -236,19 +452,22 @@ impl MessageDto {
             } else {
                 MessageDirection::Inbound
             },
-            msg_type: self.msg_type.unwrap_or_else(|| "text".to_string()),
+            msg_type: official_msg_type(
+                raw_type.as_deref(),
+                media_mime.as_deref(),
+                self.has_media || self.media.is_some(),
+            ),
             body: self.body.unwrap_or_default(),
-            media_ref: self.media_ref.filter(|s| !s.is_empty()),
+            media_ref,
             ack: self.ack.unwrap_or(0),
             timestamp: self.timestamp.unwrap_or(0),
             is_edited: false,
             is_revoked: false,
             sender_jid: sender_jid.clone(),
-            sender_name: self.sender_name.filter(|s| !s.trim().is_empty()).map(|s| {
+            sender_name: sender_name_raw.map(|s| {
                 let sender = sender_jid.as_deref().unwrap_or("");
                 if is_placeholder_name(&s, sender) {
-                    format_phone_from_jid(sender)
-                        .unwrap_or_else(|| display_label_for_jid(sender))
+                    format_phone_from_jid(sender).unwrap_or_else(|| display_label_for_jid(sender))
                 } else {
                     s
                 }
@@ -263,25 +482,22 @@ impl MessageDto {
                     }
                     _ => true,
                 }),
-            quoted_id: self.quoted_id.filter(|s| !s.is_empty()),
-            quoted_sender: self
-                .quoted_sender
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| {
-                    if is_lid_jid(&s) {
-                        display_label_for_jid(&s)
-                    } else if let Some(phone) = format_phone_from_jid(&s) {
-                        phone
-                    } else {
-                        s
-                    }
-                }),
-            quoted_body: self.quoted_body.filter(|s| !s.is_empty()),
+            quoted_id,
+            quoted_sender: quoted_sender_raw.map(|s| {
+                if is_lid_jid(&s) {
+                    display_label_for_jid(&s)
+                } else if let Some(phone) = format_phone_from_jid(&s) {
+                    phone
+                } else {
+                    s
+                }
+            }),
+            quoted_body,
             reaction: self.reaction.filter(|s| !s.is_empty()),
             is_starred: false,
-            file_name: self.file_name.filter(|s| !s.is_empty()),
+            file_name: media_file_name,
             file_size: self.file_size,
-            mime_type: self.mime_type.filter(|s| !s.is_empty()),
+            mime_type: media_mime,
             duration_s: self.duration_s,
             is_view_once: self.is_view_once,
             expires_at: self.expires_at.filter(|ts| *ts > 0),
@@ -466,9 +682,27 @@ pub struct SendMediaRequest<'a> {
     pub caption: &'a str,
 }
 
+/// Id pesan WAHA resmi adalah string `true_{chatId}_{id}`; sebagian
+/// engine lama mengembalikan objek `{_serialized}`. Terima keduanya.
+fn de_message_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(s)) if !s.is_empty() => Some(s),
+        Some(Value::Object(map)) => map
+            .get("_serialized")
+            .or_else(|| map.get("id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SendTextResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_message_id")]
     pub id: Option<String>,
     #[serde(rename = "mediaRef", default)]
     pub media_ref: Option<String>,
@@ -588,7 +822,10 @@ mod tests {
         let json2 = r#"{"id":"120363000000000002@newsletter","name":"Saluran 2","mutedUntil":0}"#;
         let dto2: ChatOverviewDto = serde_json::from_str(json2).unwrap();
         let chat2 = dto2.into_domain("acc-1");
-        assert!(chat2.is_channel, "tanpa field isChannel, suffix jadi fallback");
+        assert!(
+            chat2.is_channel,
+            "tanpa field isChannel, suffix jadi fallback"
+        );
         assert_eq!(chat2.muted_until, None);
     }
 
@@ -616,6 +853,161 @@ mod tests {
         assert_eq!(json["replyToType"], "image");
         assert_eq!(json["replyToCaption"], "liburan");
         assert!(json.get("replyToFileName").is_none());
+    }
+}
+
+/// Saluran WAHA resmi `GET /api/{session}/channels`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChannelDto {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(rename = "subscribersCount", default)]
+    pub subscribers_count: Option<i64>,
+}
+
+impl ChannelDto {
+    pub fn into_domain(self, account_id: &str) -> Chat {
+        Chat {
+            account_id: account_id.to_string(),
+            chat_id: self.id.clone(),
+            name: self
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| display_label_for_jid(&self.id)),
+            description: self.description.filter(|d| !d.trim().is_empty()),
+            participant_count: self.subscribers_count.unwrap_or(0),
+            is_channel: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Kontak WAHA resmi `GET /api/contacts/all|?contactId=`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ContactDto {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "pushName", default)]
+    pub push_name: Option<String>,
+    #[serde(rename = "shortName", default)]
+    pub short_name: Option<String>,
+    #[serde(rename = "isMyContact", default)]
+    pub is_my_contact: bool,
+    #[serde(rename = "isBlocked", default)]
+    pub is_blocked: bool,
+}
+
+impl ContactDto {
+    /// Nama tersimpan menang atas pushName; tanpa keduanya None
+    /// (UI menampilkan nomor/label jujur, bukan nama karangan).
+    pub fn display_name(&self) -> Option<String> {
+        self.name
+            .clone()
+            .filter(|n| !n.trim().is_empty() && !is_placeholder_name(n, &self.id))
+            .or_else(|| self.short_name.clone().filter(|n| !n.trim().is_empty()))
+            .or_else(|| self.push_name.clone().filter(|n| !n.trim().is_empty()))
+    }
+}
+
+/// Urai respons grup WAHA resmi `GET /api/{session}/groups/{groupId}`
+/// (dan varian snake_case engine tertanam) menjadi GroupMetadata.
+/// Bentuk peserta beda per engine: `admin: "admin"|"superadmin"|null`
+/// (NOWEB/GOWS), `isAdmin/isSuperAdmin` bool (WEBJS), atau `role`.
+/// Relasi komunitas tidak ada di WAHA resmi -> None, bukan karangan.
+pub fn parse_group_metadata(value: &Value, fallback_jid: &str) -> GroupMetadata {
+    let get_str = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| value.get(*k).and_then(|v| v.as_str()))
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+    };
+    let chat_id = get_str(&["chat_id", "id", "jid"]).unwrap_or_else(|| fallback_jid.to_string());
+    let mut members = Vec::new();
+    if let Some(list) = value.get("participants").or_else(|| value.get("members")) {
+        if let Some(arr) = list.as_array() {
+            for item in arr {
+                let jid = item
+                    .get("jid")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if jid.is_empty() {
+                    continue;
+                }
+                let admin_field = item.get("admin").and_then(|v| v.as_str());
+                let role_field = item.get("role").and_then(|v| v.as_str());
+                let is_admin = matches!(admin_field, Some("admin") | Some("superadmin"))
+                    || matches!(
+                        role_field,
+                        Some("ADMIN") | Some("SUPERADMIN") | Some("admin")
+                    )
+                    || item
+                        .get("is_admin")
+                        .or_else(|| item.get("isAdmin"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    || item
+                        .get("isSuperAdmin")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                let name = item
+                    .get("name")
+                    .or_else(|| item.get("pushName"))
+                    .or_else(|| item.get("notifyName"))
+                    .and_then(|v| v.as_str())
+                    .filter(|n| !n.trim().is_empty() && !is_placeholder_name(n, &jid))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        format_phone_from_jid(&jid).unwrap_or_else(|| display_label_for_jid(&jid))
+                    });
+                let phone = item
+                    .get("phone")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| format_phone_from_jid(&jid))
+                    .unwrap_or_default();
+                members.push(GroupMember {
+                    jid,
+                    name,
+                    phone,
+                    is_admin,
+                });
+            }
+        }
+    }
+    let participant_count = value
+        .get("participant_count")
+        .or_else(|| value.get("participantCount"))
+        .or_else(|| value.get("size"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| members.len());
+    GroupMetadata {
+        chat_id,
+        name: get_str(&["name", "subject"]).unwrap_or_default(),
+        description: get_str(&["description", "desc", "topic"]).unwrap_or_default(),
+        community_jid: get_str(&["community_jid", "communityJid", "linkedParentJid"]),
+        community_name: get_str(&["community_name", "communityName"]),
+        participant_count,
+        members,
+        is_announcement: value
+            .get("is_announcement")
+            .or_else(|| value.get("isAnnouncement"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        can_add_group: value
+            .get("can_add_group")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     }
 }
 
