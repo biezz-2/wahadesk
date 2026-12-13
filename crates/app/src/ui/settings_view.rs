@@ -652,23 +652,66 @@ impl WahaDeskApp {
                     SettingsSection::Notifications => {
                         ui.heading("Notifications");
                         ui.add_space(10.0);
-                        // Belum ada notifikasi desktop di WahaDesk,
-                        // jadi toggle ini dinonaktifkan secara jujur
-                        // alih-alih berpura-pura berpengaruh.
-                        ui.add_enabled(
-                            false,
-                            egui::Checkbox::new(
-                                &mut self.hide_notif_preview,
-                                "Samarkan preview isi pesan untuk privasi (FR-014)",
-                            ),
-                        )
-                        .on_disabled_hover_text(
-                            "Notifikasi desktop belum ada di WahaDesk, jadi pengaturan ini belum berpengaruh.",
+                        ui.label(
+                            "Toast Windows untuk pesan masuk saat jendela tidak fokus atau diminimize. Klik toast membuka chat terkait. Chat yang disenyapkan tidak memunculkan toast; chat terkunci PIN dan aplikasi terkunci hanya menampilkan pemberitahuan generik tanpa nama/isi.",
                         );
-                        ui.colored_label(
-                            TEXT_MUTED,
-                            "Notifikasi desktop belum tersedia; pengaturan ini belum berpengaruh.",
-                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .checkbox(
+                                &mut self.desktop_notifications,
+                                "Aktifkan notifikasi desktop",
+                            )
+                            .changed()
+                        {
+                            self.save_bool_setting(
+                                "desktop_notifications",
+                                self.desktop_notifications,
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                self.desktop_notifications,
+                                egui::Checkbox::new(
+                                    &mut self.hide_notif_preview,
+                                    "Samarkan preview isi pesan untuk privasi (FR-014)",
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.save_bool_setting(
+                                "hide_notif_preview",
+                                self.hide_notif_preview,
+                            );
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .add_enabled(
+                                self.desktop_notifications,
+                                egui::Button::new("Kirim notifikasi uji"),
+                            )
+                            .clicked()
+                        {
+                            if self.is_demo() {
+                                self.banner_info = Some(
+                                    "Mode demo: notifikasi uji tidak dikirim ke desktop.".into(),
+                                );
+                            } else {
+                                self.send_cmd(
+                                    AppCommand::SendTestNotification,
+                                );
+                            }
+                        }
+                        if let Some(err) = &self.notif_status {
+                            ui.add_space(8.0);
+                            ui.colored_label(
+                                crate::theme::ACCENT_DANGER,
+                                format!("Notifikasi desktop gagal: {err}"),
+                            );
+                            ui.colored_label(
+                                TEXT_MUTED,
+                                "Periksa izin notifikasi Windows untuk WahaDesk (Pengaturan Windows > Sistem > Pemberitahuan).",
+                            );
+                        }
                     }
                     SettingsSection::Shortcuts => {
                         ui.heading("Keyboard Shortcuts & Aksesibilitas (F11-02)");

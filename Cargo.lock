@@ -4839,6 +4839,7 @@ dependencies = [
  "wahadesk-core",
  "wahadesk-storage",
  "wahadesk-waha-client",
+ "windows",
 ]
 
 [[package]]
