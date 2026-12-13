@@ -87,6 +87,59 @@ fn extract_http_error_message(body: &str) -> String {
     body.chars().take(200).collect()
 }
 
+/// Percent-encode satu segmen path URL (RFC 3986): hanya karakter
+/// unreserved (`A-Z a-z 0-9 - . _ ~`) yang dibiarkan mentah; sisanya
+/// (termasuk `@`, spasi, `+`, `#`, `?`, `/`) menjadi `%XX` UTF-8.
+/// Ini yang membuat chatId seperti `628...@s.whatsapp.net`,
+/// `...@g.us`, `...@newsletter`, dan `...@lid` aman disisipkan ke
+/// path endpoint WAHA remote maupun embedded.
+///
+/// Anti double-encode: escape yang sudah valid (`%` + dua digit hex,
+/// mis. `%40`) dipertahankan apa adanya (digit hex dinormalkan ke
+/// huruf besar), jadi id yang sudah ter-encode tidak berubah menjadi
+/// `%2540`. Sebaliknya `%` yang bukan escape valid (`%zz`, `%4`,
+/// `%` di akhir) di-encode menjadi `%25` agar tidak ditafsirkan
+/// server sebagai escape.
+///
+/// Hanya untuk segmen path: body JSON dan query string TIDAK melewati
+/// fungsi ini (chatId di body tetap mentah, query di-encode
+/// `query_pairs_mut`).
+fn encode_path_segment(segment: &str) -> String {
+    // Segmen yang isinya hanya titik adalah segmen dot WHATWG
+    // ("." / "..") yang dinormalkan parser URL; encode titiknya agar
+    // bentuk ter-encode-nya eksplisit. `build_url` menolak segmen
+    // semacam ini karena serialisasi URL tidak bisa mewakilinya
+    // tanpa normalisasi.
+    let encode_dots = segment == "." || segment == "..";
+    let bytes = segment.as_bytes();
+    let mut out = String::with_capacity(segment.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push((bytes[i + 1] as char).to_ascii_uppercase());
+            out.push((bytes[i + 2] as char).to_ascii_uppercase());
+            i += 3;
+            continue;
+        }
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'~')
+            || (b == b'.' && !encode_dots);
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct WahaClient {
     base_url: Url,
@@ -159,15 +212,27 @@ impl WahaClient {
         query: &[(&str, String)],
     ) -> Result<Url, WahaClientError> {
         let mut url = self.base_url.clone();
-        {
-            let mut path = url.path_segments_mut().map_err(|_| {
-                WahaClientError::Build("Base URL tidak mendukung path segments".into())
-            })?;
-            path.pop_if_empty();
-            for seg in segments {
-                path.push(seg);
-            }
+        // JANGAN pakai `path_segments_mut().push()`: encoder `url`
+        // membiarkan `@` mentah (chatId lolos apa adanya ke path) dan
+        // meng-encode `%` menjadi `%25` (double-encode id yang sudah
+        // ter-encode). Encode tiap segmen sendiri lalu `set_path`,
+        // yang mempertahankan escape `%XX` yang sudah ada. Prefix
+        // path base URL (mis. reverse-proxy `/waha/`) dipertahankan.
+        if segments.iter().any(|seg| *seg == "." || *seg == "..") {
+            return Err(WahaClientError::Build(
+                "Segmen path '.'/'..' tidak valid sebagai id endpoint".into(),
+            ));
         }
+        let base_path = url.path().trim_end_matches('/');
+        let mut path = String::with_capacity(
+            base_path.len() + segments.iter().map(|seg| seg.len() + 1).sum::<usize>(),
+        );
+        path.push_str(base_path);
+        for seg in segments {
+            path.push('/');
+            path.push_str(&encode_path_segment(seg));
+        }
+        url.set_path(&path);
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (k, v) in query {
@@ -1244,11 +1309,8 @@ mod tests {
             .unwrap();
         let request_line = rx.await.unwrap();
         assert!(
-            request_line.starts_with("POST /api/default/chats/"),
-            "request line: {request_line}"
-        );
-        assert!(
-            request_line.contains("/messages/read"),
+            request_line
+                .starts_with("POST /api/default/chats/628123%40s.whatsapp.net/messages/read "),
             "request line: {request_line}"
         );
     }
@@ -1268,6 +1330,13 @@ mod tests {
     }
 
     async fn spawn_capture_mock() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        spawn_capture_mock_status("200 OK", "{}").await
+    }
+
+    async fn spawn_capture_mock_status(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<String>();
@@ -1302,9 +1371,8 @@ mod tests {
                     }
                 }
                 let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
-                let body = "{}";
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -1330,6 +1398,9 @@ mod tests {
             "req: {req}"
         );
         assert!(req.contains("\"reaction\":\"x\""), "req: {req}");
+        assert!(req.contains("\"session\":\"default\""), "req: {req}");
+        // Body JSON tetap mentah: tidak ada %40 di payload reaksi.
+        assert!(!req.contains("%40"), "req: {req}");
         assert!(!req.contains("senderJid"), "req: {req}");
 
         let (url, rx) = spawn_capture_mock().await;
@@ -1340,39 +1411,86 @@ mod tests {
             .unwrap();
         let req = rx.await.unwrap();
         assert!(req.starts_with("POST /api/react "), "req: {req}");
-        assert!(req.contains("senderJid"), "req: {req}");
+        assert!(req.contains("\"chatId\":\"628@c.us\""), "req: {req}");
+        assert!(req.contains("\"senderJid\":\"628@c.us\""), "req: {req}");
+        assert!(req.contains("\"emoji\":\"x\""), "req: {req}");
+        assert!(!req.contains("%40"), "req: {req}");
     }
 
     #[tokio::test]
     async fn presence_typing_archive_delete_endpoints() {
-        let cases: Vec<(String, String)> = Vec::new();
-        let _ = cases;
-        // subscribe presence
+        // subscribe presence: chatId di path ter-encode %40 persis.
         let (url, rx) = spawn_capture_mock().await;
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
         c.subscribe_presence("default", "628@c.us").await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(
+            req.starts_with("POST /api/default/presence/628%40c.us/subscribe "),
+            "req: {req}"
+        );
+        assert!(req.ends_with("{}"), "req: {req}");
+        // id yang sudah ter-encode tidak menjadi %2540.
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.subscribe_presence("default", "628%40c.us").await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(
+            req.starts_with("POST /api/default/presence/628%40c.us/subscribe "),
+            "req: {req}"
+        );
+        assert!(!req.contains("%2540"), "req: {req}");
+        // GET presence chat yang sama.
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.get_presence("default", "628@c.us").await.unwrap();
         assert!(rx
             .await
             .unwrap()
-            .starts_with("POST /api/default/presence/628@c.us/subscribe "));
-        // start typing
+            .starts_with("GET /api/default/presence/628%40c.us "));
+        // presence sendiri: tanpa chatId, payload presence mentah.
         let (url, rx) = spawn_capture_mock().await;
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
-        c.set_typing("default", "628@c.us", true).await.unwrap();
+        c.set_own_presence("default", "online").await.unwrap();
         let req = rx.await.unwrap();
-        assert!(req.starts_with("POST /api/startTyping "), "req: {req}");
-        assert!(req.contains("\"chatId\":\"628@c.us\""), "req: {req}");
-        // archive resmi
+        assert!(req.starts_with("POST /api/default/presence "), "req: {req}");
+        assert!(req.contains("\"presence\":\"online\""), "req: {req}");
+        // start/stop typing: chatId hanya di body JSON, tetap mentah.
+        for (typing, endpoint) in [(true, "startTyping"), (false, "stopTyping")] {
+            let (url, rx) = spawn_capture_mock().await;
+            let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+            c.set_typing("default", "628@c.us", typing).await.unwrap();
+            let req = rx.await.unwrap();
+            assert!(
+                req.starts_with(&format!("POST /api/{endpoint} ")),
+                "req: {req}"
+            );
+            assert!(req.contains("\"session\":\"default\""), "req: {req}");
+            assert!(req.contains("\"chatId\":\"628@c.us\""), "req: {req}");
+            assert!(!req.contains("%40"), "req: {req}");
+        }
+        // archive resmi (pribadi) + unarchive (saluran/newsletter).
         let (url, rx) = spawn_capture_mock().await;
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
         c.set_chat_archived_remote("default", "628@c.us", true)
             .await
             .unwrap();
+        let req = rx.await.unwrap();
+        assert!(
+            req.starts_with("POST /api/default/chats/628%40c.us/archive "),
+            "req: {req}"
+        );
+        assert!(req.ends_with("{}"), "req: {req}");
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.set_chat_archived_remote("default", "120363000000000002@newsletter", false)
+            .await
+            .unwrap();
         assert!(rx
             .await
             .unwrap()
-            .starts_with("POST /api/default/chats/628@c.us/archive "));
-        // delete untuk semua
+            .starts_with("POST /api/default/chats/120363000000000002%40newsletter/unarchive "));
+        // delete untuk semua: chatId DAN messageId (mengandung @)
+        // sama-sama ter-encode di path.
         let (url, rx) = spawn_capture_mock().await;
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
         c.delete_message_for_everyone("default", "628@c.us", "true_628@c.us_AAA")
@@ -1381,7 +1499,251 @@ mod tests {
         assert!(rx
             .await
             .unwrap()
-            .starts_with("DELETE /api/default/chats/628@c.us/messages/true_628@c.us_AAA "));
+            .starts_with("DELETE /api/default/chats/628%40c.us/messages/true_628%40c.us_AAA "));
+    }
+
+    #[test]
+    fn encode_path_segment_chat_id_variants() {
+        // Nomor/id fiktif mengikuti pola test repo yang sudah ada.
+        assert_eq!(
+            encode_path_segment("6280000000001@s.whatsapp.net"),
+            "6280000000001%40s.whatsapp.net"
+        );
+        assert_eq!(
+            encode_path_segment("120363000000000000@g.us"),
+            "120363000000000000%40g.us"
+        );
+        assert_eq!(
+            encode_path_segment("120363000000000002@newsletter"),
+            "120363000000000002%40newsletter"
+        );
+        assert_eq!(
+            encode_path_segment("123456789012345@lid"),
+            "123456789012345%40lid"
+        );
+        assert_eq!(
+            encode_path_segment("status@broadcast"),
+            "status%40broadcast"
+        );
+        assert_eq!(
+            encode_path_segment("true_628@c.us_AAA"),
+            "true_628%40c.us_AAA"
+        );
+    }
+
+    #[test]
+    fn encode_path_segment_no_double_encode_and_invalid_percent() {
+        // Sudah ter-encode: tetap persis, bukan %2540.
+        assert_eq!(
+            encode_path_segment("6280000000001%40s.whatsapp.net"),
+            "6280000000001%40s.whatsapp.net"
+        );
+        // Escape valid lain dipertahankan; hex dinormalkan uppercase.
+        assert_eq!(encode_path_segment("a%2fb%20c"), "a%2Fb%20c");
+        assert_eq!(encode_path_segment("100%25"), "100%25");
+        // % yang bukan escape valid di-encode menjadi %25.
+        assert_eq!(encode_path_segment("a%zz"), "a%25zz");
+        assert_eq!(encode_path_segment("a%4"), "a%254");
+        assert_eq!(encode_path_segment("a%"), "a%25");
+        assert_eq!(encode_path_segment("a%g1"), "a%25g1");
+        // Campuran mentah + ter-encode dalam satu id.
+        assert_eq!(encode_path_segment("628@c.us%40x"), "628%40c.us%40x");
+    }
+
+    #[test]
+    fn encode_path_segment_special_chars_and_unicode() {
+        assert_eq!(encode_path_segment("a b+c#d?e/f"), "a%20b%2Bc%23d%3Fe%2Ff");
+        assert_eq!(encode_path_segment("a:b;c=d&e"), "a%3Ab%3Bc%3Dd%26e");
+        // Unreserved RFC 3986 dibiarkan mentah.
+        assert_eq!(encode_path_segment("Az09-._~"), "Az09-._~");
+        // Non-ASCII di-encode per byte UTF-8.
+        assert_eq!(encode_path_segment("é@x"), "%C3%A9%40x");
+        // Segmen dot murni: titiknya ter-encode eksplisit.
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment(".hidden"), ".hidden");
+    }
+
+    #[test]
+    fn build_url_encodes_path_preserves_prefix_and_query() {
+        let client = WahaClient::new(
+            "http://127.0.0.1:3000/waha/",
+            ConnectionKind::Local,
+            "k".into(),
+            None,
+        )
+        .unwrap();
+        let url = client
+            .build_url(
+                &[
+                    "api",
+                    "default",
+                    "chats",
+                    "6280000000001@s.whatsapp.net",
+                    "messages",
+                ],
+                &[
+                    ("limit", "50".to_string()),
+                    ("filter", "a@b c+d".to_string()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            url.path(),
+            "/waha/api/default/chats/6280000000001%40s.whatsapp.net/messages"
+        );
+        // Query tidak dirusak encoding path: nilai terbaca kembali utuh.
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("limit".to_string(), "50".to_string()),
+                ("filter".to_string(), "a@b c+d".to_string()),
+            ]
+        );
+        // Base tanpa prefix/trailing slash berperilaku sama.
+        let client = WahaClient::new(
+            "http://127.0.0.1:3000",
+            ConnectionKind::Local,
+            "k".into(),
+            None,
+        )
+        .unwrap();
+        let url = client
+            .build_url(&["api", "default", "presence", "123456789012345@lid"], &[])
+            .unwrap();
+        assert_eq!(url.path(), "/api/default/presence/123456789012345%40lid");
+        assert!(url.query().is_none());
+    }
+
+    #[test]
+    fn build_url_rejects_dot_segment() {
+        let client = WahaClient::new(
+            "http://127.0.0.1:3000",
+            ConnectionKind::Local,
+            "k".into(),
+            None,
+        )
+        .unwrap();
+        for bad in [".", ".."] {
+            let err = client
+                .build_url(&["api", "default", "chats", bad, "messages"], &[])
+                .unwrap_err();
+            assert!(matches!(err, WahaClientError::Build(_)), "err: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_messages_group_path_encoded_query_intact() {
+        let (url, rx) = spawn_capture_mock_status("200 OK", "[]").await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        let msgs = c
+            .list_messages(
+                "acc",
+                "default",
+                "120363000000000000@g.us",
+                50,
+                Some(1_700_000_000),
+            )
+            .await
+            .unwrap();
+        assert!(msgs.is_empty());
+        let req = rx.await.unwrap();
+        assert!(
+            req.starts_with(
+                "GET /api/default/chats/120363000000000000%40g.us/messages?limit=50&filter.timestamp.gte=1700000000 "
+            ),
+            "req: {req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_text_body_chat_id_stays_raw() {
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.send_text("default", "6280000000001@s.whatsapp.net", "halo")
+            .await
+            .unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /api/sendText "), "req: {req}");
+        assert!(
+            req.contains("\"chatId\":\"6280000000001@s.whatsapp.net\""),
+            "req: {req}"
+        );
+        assert!(!req.contains("%40"), "req: {req}");
+    }
+
+    #[tokio::test]
+    async fn new_endpoints_http_errors_are_honest_errors() {
+        async fn call_case(c: &WahaClient, idx: usize) -> Result<(), WahaClientError> {
+            match idx {
+                0 => c.subscribe_presence("default", "628@c.us").await,
+                1 => c.get_presence("default", "628@c.us").await.map(|_| ()),
+                2 => c.set_typing("default", "628@c.us", true).await,
+                3 => {
+                    c.send_reaction("default", "628@c.us", "true_628@c.us_AAA", None, "x", true)
+                        .await
+                }
+                4 => {
+                    c.send_reaction("default", "628@c.us", "m1", Some("628@c.us"), "x", false)
+                        .await
+                }
+                5 => {
+                    c.set_chat_archived_remote("default", "628@c.us", true)
+                        .await
+                }
+                6 => c.mark_chat_read("default", "628@c.us").await,
+                _ => unreachable!(),
+            }
+        }
+        // 4xx/5xx tidak pernah menjadi sukses palsu; status + pesan
+        // error server diteruskan apa adanya.
+        for idx in 0..7 {
+            for (status_line, code) in [
+                ("404 Not Found", 404u16),
+                ("500 Internal Server Error", 500),
+            ] {
+                let (url, rx) =
+                    spawn_capture_mock_status(status_line, "{\"error\":\"gagal uji\"}").await;
+                let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+                let err = call_case(&c, idx).await.unwrap_err();
+                match err {
+                    WahaClientError::HttpStatus { status, message } => {
+                        assert_eq!(status, code, "case {idx}");
+                        assert_eq!(message, "gagal uji", "case {idx}");
+                    }
+                    other => panic!("case {idx} status {code}: error tak terduga {other:?}"),
+                }
+                let req = rx.await.unwrap();
+                if [0, 1, 5, 6].contains(&idx) {
+                    // Endpoint ber-chatId di path: tetap ter-encode
+                    // juga pada jalur error.
+                    assert!(req.contains("628%40c.us"), "case {idx} req: {req}");
+                } else {
+                    // Typing/reaksi: chatId/messageId mentah di body.
+                    assert!(req.contains("628@c.us"), "case {idx} req: {req}");
+                    assert!(!req.contains("%40"), "case {idx} req: {req}");
+                }
+            }
+        }
+        // 401/403 dipetakan ke varian khususnya, bukan sukses.
+        let (url, _rx) = spawn_capture_mock_status("403 Forbidden", "{}").await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        let err = c
+            .set_chat_archived_remote("default", "628@c.us", true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WahaClientError::Forbidden), "err: {err:?}");
+        let (url, _rx) = spawn_capture_mock_status("401 Unauthorized", "{}").await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        let err = c
+            .subscribe_presence("default", "628@c.us")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WahaClientError::Unauthorized), "err: {err:?}");
     }
 
     #[tokio::test]
@@ -1401,7 +1763,6 @@ mod tests {
         assert!(remote.remote_waha && remote.archive_remote && remote.presence);
     }
 }
-
 
 fn parse_sticker_page(value: serde_json::Value) -> Result<StickerPageDto, WahaClientError> {
     if value.is_array() {
