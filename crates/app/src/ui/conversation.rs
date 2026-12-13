@@ -31,6 +31,9 @@ use crate::ui::message_bubble::{
     should_group_messages, truncate_to_max_rows, MetaPlacement, BUBBLE_MAX_W, BUBBLE_PAD_X,
     META_ROW_H,
 };
+use crate::ui::message_ops::{
+    msg_ops_dialog_open, open_msg_ops_dialog, render_msg_ops_dialog, MsgOpsDialog,
+};
 use crate::ui::{MediaHubTab, RightDrawerMode};
 use crate::worker::{canonical_user_jid, AppCommand, ReplyTarget};
 
@@ -972,7 +975,7 @@ impl WahaDeskApp {
                 );
                 let drawer_h = (284.0 * sticker_t)
                     .max(EMOJI_PICKER_H * emoji_t)
-                    .max(186.0 * attach_t);
+                    .max(374.0 * attach_t);
                 // Composer grows upward with multiline text (max ~5 rows).
                 let composer_rows = (self.composer_text.matches('\n').count() + 1).clamp(1, 5);
                 let composer_h = if self.selection_mode {
@@ -994,7 +997,7 @@ impl WahaDeskApp {
                     .and_then(canonical_user_jid);
                 let mut deferred_reply: Option<ReplyTarget> = None;
                 let mut deferred_open_dm: Option<(String, String)> = None;
-                let mut deferred_forward: Option<String> = None;
+                let mut deferred_dialog: Option<MsgOpsDialog> = None;
                 let mut deferred_banner: Option<String> = None;
                 let mut deferred_danger_file: Option<String> = None;
                 let mut deferred_jump_id: Option<String> = None;
@@ -1428,11 +1431,29 @@ impl WahaDeskApp {
 
                             let is_out = msg.direction == MessageDirection::Outbound;
                             let mut text = if msg.is_revoked {
-                                "[Pesan ditarik]".to_string()
+                                "Pesan ini dihapus".to_string()
+                            } else if msg.msg_type == "contact" {
+                                // Sembunyikan blok vCard mentah dari bubble.
+                                msg.body
+                                    .split("\nBEGIN:VCARD")
+                                    .next()
+                                    .unwrap_or(&msg.body)
+                                    .to_string()
                             } else {
                                 msg.body.clone()
                             };
-                            if msg.is_edited {
+                            if !msg.is_revoked && msg.is_forwarded {
+                                text = format!("Diteruskan\n{text}");
+                            }
+                            if !msg.is_revoked
+                                && msg
+                                    .pinned_until
+                                    .map(|t| t > chrono::Utc::now().timestamp())
+                                    .unwrap_or(false)
+                            {
+                                text = format!("[Tersemat]\n{text}");
+                            }
+                            if msg.is_edited && !msg.is_revoked {
                                 text.push_str(" (diedit)");
                             }
                             let time_str = format_short_time_with_today(msg.timestamp, today);
@@ -2650,11 +2671,38 @@ impl WahaDeskApp {
                                                                     | "voice"
                                                                     | "sticker"
                                                             );
+                                                            let now_unix =
+                                                                chrono::Utc::now().timestamp();
+                                                            let real_msg_id = !msg
+                                                                .message_id
+                                                                .starts_with("local-");
+                                                            let can_edit_msg =
+                                                                crate::message_ops::can_edit(
+                                                                    msg, now_unix,
+                                                                )
+                                                                .is_ok();
+                                                            let can_revoke_msg =
+                                                                crate::message_ops::can_revoke(
+                                                                    msg,
+                                                                    chat_id.ends_with("@g.us"),
+                                                                )
+                                                                .is_ok();
+                                                            let forwardable =
+                                                                !msg.is_revoked && real_msg_id;
+                                                            let pinned_active = msg
+                                                                .pinned_until
+                                                                .map(|t| t > now_unix)
+                                                                .unwrap_or(false);
                                                             let row_count = (reply_rt.is_some() as u8
                                                                 + dm_target.is_some() as u8
-                                                                + copyable.is_some() as u8 * 2
+                                                                + forwardable as u8
+                                                                + can_edit_msg as u8
+                                                                + forwardable as u8
                                                                 + 3
-                                                                + is_media_msg as u8)
+                                                                + copyable.is_some() as u8
+                                                                + is_media_msg as u8
+                                                                + real_msg_id as u8
+                                                                + can_revoke_msg as u8)
                                                                 as f32;
                                                             let menu_size = egui::vec2(
                                                                 240.0,
@@ -2831,11 +2879,62 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                                                                 close_now = true;
                                                                             }
                                                                         }
-                                                                        if let Some(fwd) = copyable.clone() {
-                                                                            if menu_row(ui, "Teruskan", alpha) {
-                                                                                deferred_forward = Some(fwd);
-                                                                                close_now = true;
+                                                                        if forwardable
+                                                                            && menu_row(ui, "Teruskan", alpha)
+                                                                        {
+                                                                            deferred_dialog = Some(
+                                                                                MsgOpsDialog::Forward {
+                                                                                    source_chat_id: chat_id.clone(),
+                                                                                    message_id: msg.message_id.clone(),
+                                                                                    search: String::new(),
+                                                                                },
+                                                                            );
+                                                                            close_now = true;
+                                                                        }
+                                                                        if can_edit_msg
+                                                                            && menu_row(ui, "Edit", alpha)
+                                                                        {
+                                                                            deferred_dialog = Some(
+                                                                                MsgOpsDialog::Edit {
+                                                                                    chat_id: chat_id.clone(),
+                                                                                    message_id: msg.message_id.clone(),
+                                                                                    text: msg.body.clone(),
+                                                                                    error: None,
+                                                                                },
+                                                                            );
+                                                                            close_now = true;
+                                                                        }
+                                                                        if forwardable
+                                                                            && menu_row(
+                                                                                ui,
+                                                                                if pinned_active {
+                                                                                    "Lepas semat"
+                                                                                } else {
+                                                                                    "Sematkan"
+                                                                                },
+                                                                                alpha,
+                                                                            )
+                                                                        {
+                                                                            if pinned_active {
+                                                                                if let Some(ref acc_id) = active_acc {
+                                                                                    deferred_cmds.push(
+                                                                                        AppCommand::PinMessage {
+                                                                                            account_id: acc_id.clone(),
+                                                                                            chat_id: chat_id.clone(),
+                                                                                            message_id: msg.message_id.clone(),
+                                                                                            duration_secs: None,
+                                                                                        },
+                                                                                    );
+                                                                                }
+                                                                            } else {
+                                                                                deferred_dialog = Some(
+                                                                                    MsgOpsDialog::Pin {
+                                                                                        chat_id: chat_id.clone(),
+                                                                                        message_id: msg.message_id.clone(),
+                                                                                    },
+                                                                                );
                                                                             }
+                                                                            close_now = true;
                                                                         }
                                                                         if menu_row(
                                                                             ui,
@@ -2912,6 +3011,30 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                                                                     },
                                                                                 );
                                                                             }
+                                                                            close_now = true;
+                                                                        }
+                                                                        if real_msg_id
+                                                                            && menu_row(ui, "Hapus untuk saya", alpha)
+                                                                        {
+                                                                            deferred_dialog = Some(
+                                                                                MsgOpsDialog::ConfirmDelete {
+                                                                                    chat_id: chat_id.clone(),
+                                                                                    message_ids: vec![msg.message_id.clone()],
+                                                                                    for_everyone: false,
+                                                                                },
+                                                                            );
+                                                                            close_now = true;
+                                                                        }
+                                                                        if can_revoke_msg
+                                                                            && menu_row(ui, "Hapus untuk semua", alpha)
+                                                                        {
+                                                                            deferred_dialog = Some(
+                                                                                MsgOpsDialog::ConfirmDelete {
+                                                                                    chat_id: chat_id.clone(),
+                                                                                    message_ids: vec![msg.message_id.clone()],
+                                                                                    for_everyone: true,
+                                                                                },
+                                                                            );
                                                                             close_now = true;
                                                                         }
                                                                         if menu_row(
@@ -3207,16 +3330,19 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                 if let Some((jid, name)) = deferred_open_dm {
                     self.open_or_start_dm(&jid, &name);
                 }
-                if let Some(fwd) = deferred_forward {
-                    if self.composer_text.trim().is_empty() {
-                        self.composer_text = fwd;
-                    } else {
-                        self.composer_text.push('\n');
-                        self.composer_text.push_str(&fwd);
+                if let Some(dlg) = deferred_dialog {
+                    open_msg_ops_dialog(ctx, dlg);
+                }
+                if msg_ops_dialog_open(ctx) {
+                    let chats_snap = self.chats.clone();
+                    let (dlg_cmd, dlg_err) =
+                        render_msg_ops_dialog(ctx, active_acc.as_deref(), &chats_snap);
+                    if let Some(cmd) = dlg_cmd {
+                        self.send_cmd(cmd);
                     }
-                    self.focus_composer = true;
-                    self.banner_info =
-                        Some("Pesan disiapkan di kolom ketik untuk diteruskan.".into());
+                    if let Some(e) = dlg_err {
+                        self.banner_error = Some(e);
+                    }
                 }
                 if let Some(bi) = deferred_banner {
                     self.banner_info = Some(bi);
@@ -3532,6 +3658,33 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                         if ui
                                             .add_enabled(
                                                 count > 0,
+                                                egui::Button::new("Hapus untuk saya"),
+                                            )
+                                            .on_hover_text(
+                                                "Hapus untuk Anda; sinkron perangkat lain tidak terjamin seketika",
+                                            )
+                                            .clicked()
+                                        {
+                                            let del: Vec<String> = self
+                                                .selected_message_ids
+                                                .iter()
+                                                .cloned()
+                                                .collect();
+                                            if let Some(ref acc_id) = active_acc {
+                                                self.send_cmd(
+                                                    AppCommand::DeleteMessagesForMe {
+                                                        account_id: acc_id.clone(),
+                                                        chat_id: chat_id.clone(),
+                                                        message_ids: del,
+                                                    },
+                                                );
+                                            }
+                                            self.selection_mode = false;
+                                            self.selected_message_ids.clear();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                count > 0,
                                                 egui::Button::new("Sembunyikan di sini"),
                                             )
                                             .on_hover_text(
@@ -3752,7 +3905,7 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter(
                                     "Foto & Video",
-                                    &["png", "jpg", "jpeg", "webp", "mp4", "gif"],
+                                    &["png", "jpg", "jpeg", "webp", "mp4"],
                                 )
                                 .pick_file()
                             {
@@ -3802,6 +3955,76 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                     });
                                 }
                             }
+                        }
+                    }
+                    ComposerAction::AttachGif => {
+                        if !is_read_only {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("GIF dari MP4", &["mp4", "gif"])
+                                .pick_file()
+                            {
+                                let is_gif = path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("gif"))
+                                    .unwrap_or(false);
+                                if is_gif {
+                                    self.banner_error = Some(
+                                        "Berkas .gif mentah belum bisa dikirim sebagai GIF (konversi belum tersedia). Pilih berkas MP4.".into(),
+                                    );
+                                } else if let Some(ref acc_id) = active_acc {
+                                    let caption = take_caption(self);
+                                    self.send_cmd(AppCommand::SendMediaFile {
+                                        account_id: acc_id.clone(),
+                                        chat_id: chat_id.clone(),
+                                        path,
+                                        kind_override: Some("gif".into()),
+                                        caption,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ComposerAction::AttachPoll => {
+                        if !is_read_only {
+                            open_msg_ops_dialog(
+                                ctx,
+                                MsgOpsDialog::Poll {
+                                    chat_id: chat_id.clone(),
+                                    name: String::new(),
+                                    options: vec![String::new(), String::new()],
+                                    multiple: false,
+                                    error: None,
+                                },
+                            );
+                        }
+                    }
+                    ComposerAction::AttachLocation => {
+                        if !is_read_only {
+                            open_msg_ops_dialog(
+                                ctx,
+                                MsgOpsDialog::Location {
+                                    chat_id: chat_id.clone(),
+                                    lat: String::new(),
+                                    lng: String::new(),
+                                    name: String::new(),
+                                    address: String::new(),
+                                    error: None,
+                                },
+                            );
+                        }
+                    }
+                    ComposerAction::AttachContact => {
+                        if !is_read_only {
+                            open_msg_ops_dialog(
+                                ctx,
+                                MsgOpsDialog::Contact {
+                                    chat_id: chat_id.clone(),
+                                    name: String::new(),
+                                    phone: String::new(),
+                                    error: None,
+                                },
+                            );
                         }
                     }
                     ComposerAction::ToggleStickerDrawer => {

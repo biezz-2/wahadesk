@@ -113,14 +113,24 @@ func (e *Engine) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"pairing_code":            true,
 		// Grup/komunitas/saluran/admin/blokir via whatsmeow nyata
 		// (groups_admin.go); report tidak ada API-nya.
-		"block_contact":    true,
-		"blocked_list":     true,
-		"report_contact":   false,
-		"create_group":     true,
-		"create_community": true,
-		"create_channel":   true,
-		"join_group_link":  true,
-		"group_admin":      true,
+		"block_contact":         true,
+		"blocked_list":          true,
+		"report_contact":        false,
+		"create_group":          true,
+		"create_community":      true,
+		"create_channel":        true,
+		"join_group_link":       true,
+		"group_admin":           true,
+		"message_edit":          true,
+		"message_revoke":        true,
+		"message_delete_for_me": true,
+		"message_forward":       true,
+		"message_pin":           true,
+		"send_poll":             true,
+		"send_location":         true,
+		"send_contact":          true,
+		"send_gif_mp4":          true,
+		"send_gif_raw":          false,
 	})
 }
 

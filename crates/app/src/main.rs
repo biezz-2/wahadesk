@@ -4,6 +4,7 @@ mod demo;
 mod embedded_engine;
 mod headless_screenshot;
 mod notify;
+mod message_ops;
 mod pin_lock;
 mod theme;
 mod ui;

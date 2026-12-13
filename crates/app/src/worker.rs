@@ -458,6 +458,54 @@ pub enum AppCommand {
         chat_id: String,
         message_ids: Vec<String>,
     },
+    /// Edit teks pesan sendiri (<=15 menit).
+    EditMessage {
+        account_id: String,
+        chat_id: String,
+        message_id: String,
+        text: String,
+    },
+    /// Hapus untuk saya (app-state embedded; bukan sembunyi lokal).
+    DeleteMessagesForMe {
+        account_id: String,
+        chat_id: String,
+        message_ids: Vec<String>,
+    },
+    /// Teruskan asli ke chat tujuan.
+    ForwardMessage {
+        account_id: String,
+        source_chat_id: String,
+        dest_chat_id: String,
+        message_id: String,
+    },
+    /// Semat (Some durasi detik) / lepas semat (None) pesan di chat.
+    PinMessage {
+        account_id: String,
+        chat_id: String,
+        message_id: String,
+        duration_secs: Option<i64>,
+    },
+    SendPoll {
+        account_id: String,
+        chat_id: String,
+        name: String,
+        options: Vec<String>,
+        multiple: bool,
+    },
+    SendLocation {
+        account_id: String,
+        chat_id: String,
+        latitude: f64,
+        longitude: f64,
+        name: String,
+        address: String,
+    },
+    SendContact {
+        account_id: String,
+        chat_id: String,
+        name: String,
+        phone: String,
+    },
     LeaveGroup {
         account_id: String,
         group_jid: String,
@@ -987,7 +1035,7 @@ pub(crate) fn classify_media(
                 _ => "video/mp4",
             },
         ),
-        Some("gif") => ("gif", "image/gif"),
+        Some("gif") => ("gif", if ext == "mp4" || ext == "m4v" { "video/mp4" } else { "image/gif" }),
         Some("sticker") => ("sticker", "image/webp"),
         Some("voice") => (
             "voice",
@@ -2414,6 +2462,23 @@ pub fn spawn_worker(
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("")
                                     .to_ascii_lowercase();
+                                if ext == "gif"
+                                    && kind_override.as_deref() != Some("document")
+                                {
+                                    emit(AppEvent::Error(
+                                        "Berkas .gif mentah belum bisa dikirim sebagai GIF (konversi belum tersedia). Kirim MP4 sebagai GIF, atau .gif sebagai dokumen.".into(),
+                                    ));
+                                    continue;
+                                }
+                                if kind_override.as_deref() == Some("gif")
+                                    && ext != "mp4"
+                                    && ext != "m4v"
+                                {
+                                    emit(AppEvent::Error(
+                                        "GIF hanya bisa dari berkas MP4 (GifPlayback).".into(),
+                                    ));
+                                    continue;
+                                }
                                 let (kind, mime) =
                                     classify_media(&ext, kind_override.as_deref());
                                 // Lampiran OGG/Opus yang terklasifikasi voice:
@@ -3722,6 +3787,14 @@ pub fn spawn_worker(
                                 let mut done = 0usize;
                                 let mut last_err: Option<String> = None;
                                 for mid in &message_ids {
+                                    if let Ok(Some(msg)) =
+                                        storage.get_message(&account_id, mid).await
+                                    {
+                                        if let Err(e) = crate::message_ops::can_revoke(&msg, chat_id.ends_with("@g.us")) {
+                                            last_err = Some(e);
+                                            continue;
+                                        }
+                                    }
                                     match client
                                         .delete_message_for_everyone(
                                             &acc.session_name,
@@ -3731,8 +3804,9 @@ pub fn spawn_worker(
                                         .await
                                     {
                                         Ok(()) => {
+                                            // Pertahankan bubble "Pesan ini dihapus".
                                             let _ = storage
-                                                .delete_message_local(&account_id, mid)
+                                                .apply_message_revoke(&account_id, mid)
                                                 .await;
                                             done += 1;
                                         }
@@ -3758,6 +3832,338 @@ pub fn spawn_worker(
                                     emit(AppEvent::Error(format!(
                                         "Sebagian pesan gagal dihapus untuk semua: {e}"
                                     )));
+                                }
+                            }
+                            AppCommand::EditMessage {
+                                account_id,
+                                chat_id,
+                                message_id,
+                                text,
+                            } => {
+                                let text = match crate::message_ops::validate_edit_text(&text) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(e));
+                                        continue;
+                                    }
+                                };
+                                match storage.get_message(&account_id, &message_id).await {
+                                    Ok(Some(msg)) => {
+                                        if let Err(e) = crate::message_ops::can_edit(
+                                            &msg,
+                                            Utc::now().timestamp(),
+                                        ) {
+                                            emit(AppEvent::Error(e));
+                                            continue;
+                                        }
+                                    }
+                                    _ => {
+                                        emit(AppEvent::Error(
+                                            "Pesan tidak ditemukan di penyimpanan lokal; edit dibatalkan.".into(),
+                                        ));
+                                        continue;
+                                    }
+                                }
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error("Gagal edit: akun tidak ditemukan.".into()));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage, &keyring, embedded_api_key.as_deref(), &acc.instance_id,
+                                ).await {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!("Gagal edit: client tidak tersedia ({e}).")));
+                                        continue;
+                                    }
+                                };
+                                match client.edit_message(&acc.session_name, &chat_id, &message_id, &text).await {
+                                    Ok(()) => {
+                                        let _ = storage.apply_message_edit(&account_id, &message_id, &text).await;
+                                        if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await {
+                                            emit(AppEvent::MessagesLoaded { account_id, chat_id, messages: fresh, from_cache: false });
+                                        }
+                                        emit(AppEvent::StatusNotice("Pesan diedit.".into()));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!("Gagal mengedit pesan: {e}"))),
+                                }
+                            }
+                            AppCommand::DeleteMessagesForMe {
+                                account_id,
+                                chat_id,
+                                message_ids,
+                            } => {
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error("Gagal hapus untuk saya: akun tidak ditemukan.".into()));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage, &keyring, embedded_api_key.as_deref(), &acc.instance_id,
+                                ).await {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!("Gagal hapus untuk saya: client tidak tersedia ({e}).")));
+                                        continue;
+                                    }
+                                };
+                                let remote = acc.instance_id != EMBEDDED_INSTANCE_ID;
+                                let mut done = 0usize;
+                                let mut last_err: Option<String> = None;
+                                for mid in &message_ids {
+                                    match client.delete_message_for_me(&acc.session_name, &chat_id, mid, remote).await {
+                                        Ok(()) => {
+                                            let _ = storage.hide_messages_local(&account_id, std::slice::from_ref(mid)).await;
+                                            done += 1;
+                                        }
+                                        Err(e) => last_err = Some(e.to_string()),
+                                    }
+                                }
+                                if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await {
+                                    emit(AppEvent::MessagesLoaded { account_id, chat_id, messages: fresh, from_cache: false });
+                                }
+                                if done > 0 {
+                                    emit(AppEvent::StatusNotice(format!(
+                                        "{done} pesan dihapus untuk Anda di sini; permintaan hapus untuk saya terkirim, sinkron ke perangkat lain tidak terjamin seketika."
+                                    )));
+                                }
+                                if let Some(e) = last_err {
+                                    emit(AppEvent::Error(format!("Hapus untuk saya gagal: {e}")));
+                                }
+                            }
+                            AppCommand::ForwardMessage {
+                                account_id,
+                                source_chat_id,
+                                dest_chat_id,
+                                message_id,
+                            } => {
+                                let from_me = match storage.get_message(&account_id, &message_id).await {
+                                    Ok(Some(msg)) => {
+                                        if msg.is_revoked {
+                                            emit(AppEvent::Error("Pesan yang sudah dihapus tidak bisa diteruskan.".into()));
+                                            continue;
+                                        }
+                                        msg.direction == MessageDirection::Outbound
+                                    }
+                                    _ => {
+                                        emit(AppEvent::Error("Pesan asal tidak ditemukan; teruskan dibatalkan.".into()));
+                                        continue;
+                                    }
+                                };
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error("Gagal meneruskan: akun tidak ditemukan.".into()));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage, &keyring, embedded_api_key.as_deref(), &acc.instance_id,
+                                ).await {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!("Gagal meneruskan: client tidak tersedia ({e}).")));
+                                        continue;
+                                    }
+                                };
+                                let remote = acc.instance_id != EMBEDDED_INSTANCE_ID;
+                                match client.forward_message(&acc.session_name, &dest_chat_id, &source_chat_id, &message_id, from_me, remote).await {
+                                    Ok(_) => emit(AppEvent::StatusNotice("Pesan diteruskan.".into())),
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Gagal meneruskan pesan secara asli: {e}"
+                                    ))),
+                                }
+                            }
+                            AppCommand::PinMessage {
+                                account_id,
+                                chat_id,
+                                message_id,
+                                duration_secs,
+                            } => {
+                                if let Some(d) = duration_secs {
+                                    if let Err(e) = crate::message_ops::validate_pin_duration(d) {
+                                        emit(AppEvent::Error(e));
+                                        continue;
+                                    }
+                                    let now = Utc::now().timestamp();
+                                    let already = storage.get_message(&account_id, &message_id).await
+                                        .ok().flatten()
+                                        .and_then(|m| m.pinned_until)
+                                        .map(|t| t > now).unwrap_or(false);
+                                    if !already {
+                                        if let Ok(n) = storage.count_pinned_messages(&account_id, &chat_id, now).await {
+                                            if n >= crate::message_ops::MAX_PINNED_PER_CHAT {
+                                                emit(AppEvent::Error("Maksimal 3 pesan tersemat per chat. Lepas semat salah satu dulu.".into()));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error("Gagal menyematkan: akun tidak ditemukan.".into()));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage, &keyring, embedded_api_key.as_deref(), &acc.instance_id,
+                                ).await {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::Error(format!("Gagal menyematkan: client tidak tersedia ({e}).")));
+                                        continue;
+                                    }
+                                };
+                                match client.pin_message(&acc.session_name, &chat_id, &message_id, duration_secs).await {
+                                    Ok(()) => {
+                                        let until = duration_secs.map(|d| Utc::now().timestamp() + d);
+                                        let _ = storage.set_message_pinned(&account_id, &message_id, until).await;
+                                        if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await {
+                                            emit(AppEvent::MessagesLoaded { account_id, chat_id, messages: fresh, from_cache: false });
+                                        }
+                                        emit(AppEvent::StatusNotice(if until.is_some() {
+                                            "Pesan disematkan di chat.".into()
+                                        } else {
+                                            "Semat pesan dilepas.".into()
+                                        }));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!("Gagal menyematkan pesan: {e}"))),
+                                }
+                            }
+                            AppCommand::SendPoll {
+                                account_id,
+                                chat_id,
+                                name,
+                                options,
+                                multiple,
+                            } => {
+                                let (name, options, selectable) = match crate::message_ops::validate_poll(&name, &options, multiple) {
+                                    Ok(v) => v,
+                                    Err(e) => { emit(AppEvent::Error(e)); continue; }
+                                };
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error("Gagal kirim polling: akun tidak ditemukan.".into()));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage, &keyring, embedded_api_key.as_deref(), &acc.instance_id,
+                                ).await {
+                                    Ok(c) => c,
+                                    Err(e) => { emit(AppEvent::Error(format!("Gagal kirim polling: {e}"))); continue; }
+                                };
+                                let remote = acc.instance_id != EMBEDDED_INSTANCE_ID;
+                                match client.send_poll(&acc.session_name, &chat_id, &name, &options, multiple, remote).await {
+                                    Ok(sent_id) => {
+                                        let kind = if selectable == 0 { "Pilih beberapa" } else { "Pilih satu" };
+                                        let mut body = format!("[Polling] {name}\n{kind}");
+                                        for o in &options { body.push_str(&format!("\n• {o}")); }
+                                        let msg = Message {
+                                            account_id: account_id.clone(),
+                                            message_id: sent_id.unwrap_or_else(|| format!("local-{}", Uuid::new_v4())),
+                                            chat_id: chat_id.clone(),
+                                            direction: MessageDirection::Outbound,
+                                            msg_type: "poll".into(),
+                                            body,
+                                            ack: 1,
+                                            timestamp: Utc::now().timestamp(),
+                                            ..Default::default()
+                                        };
+                                        let _ = storage.upsert_message(&msg).await;
+                                        if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await {
+                                            emit(AppEvent::MessagesLoaded { account_id, chat_id, messages: fresh, from_cache: false });
+                                        }
+                                        emit(AppEvent::StatusNotice("Polling terkirim.".into()));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!("Gagal mengirim polling: {e}"))),
+                                }
+                            }
+                            AppCommand::SendLocation {
+                                account_id,
+                                chat_id,
+                                latitude,
+                                longitude,
+                                name,
+                                address,
+                            } => {
+                                if let Err(e) = crate::message_ops::validate_location(latitude, longitude) {
+                                    emit(AppEvent::Error(e));
+                                    continue;
+                                }
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error("Gagal kirim lokasi: akun tidak ditemukan.".into()));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage, &keyring, embedded_api_key.as_deref(), &acc.instance_id,
+                                ).await {
+                                    Ok(c) => c,
+                                    Err(e) => { emit(AppEvent::Error(format!("Gagal kirim lokasi: {e}"))); continue; }
+                                };
+                                let remote = acc.instance_id != EMBEDDED_INSTANCE_ID;
+                                match client.send_location(&acc.session_name, &chat_id, latitude, longitude, &name, &address, remote).await {
+                                    Ok(sent_id) => {
+                                        let coords = format!("{latitude:.6}, {longitude:.6}");
+                                        let body = if name.trim().is_empty() {
+                                            format!("[Lokasi] {coords}")
+                                        } else {
+                                            format!("[Lokasi] {}\n{coords}", name.trim())
+                                        };
+                                        let msg = Message {
+                                            account_id: account_id.clone(),
+                                            message_id: sent_id.unwrap_or_else(|| format!("local-{}", Uuid::new_v4())),
+                                            chat_id: chat_id.clone(),
+                                            direction: MessageDirection::Outbound,
+                                            msg_type: "location".into(),
+                                            body,
+                                            ack: 1,
+                                            timestamp: Utc::now().timestamp(),
+                                            ..Default::default()
+                                        };
+                                        let _ = storage.upsert_message(&msg).await;
+                                        if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await {
+                                            emit(AppEvent::MessagesLoaded { account_id, chat_id, messages: fresh, from_cache: false });
+                                        }
+                                        emit(AppEvent::StatusNotice("Lokasi terkirim.".into()));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!("Gagal mengirim lokasi: {e}"))),
+                                }
+                            }
+                            AppCommand::SendContact {
+                                account_id,
+                                chat_id,
+                                name,
+                                phone,
+                            } => {
+                                let (name, digits) = match crate::message_ops::validate_contact(&name, &phone) {
+                                    Ok(v) => v,
+                                    Err(e) => { emit(AppEvent::Error(e)); continue; }
+                                };
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::Error("Gagal kirim kontak: akun tidak ditemukan.".into()));
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage, &keyring, embedded_api_key.as_deref(), &acc.instance_id,
+                                ).await {
+                                    Ok(c) => c,
+                                    Err(e) => { emit(AppEvent::Error(format!("Gagal kirim kontak: {e}"))); continue; }
+                                };
+                                let remote = acc.instance_id != EMBEDDED_INSTANCE_ID;
+                                match client.send_contact_vcard(&acc.session_name, &chat_id, &name, &digits, remote).await {
+                                    Ok(sent_id) => {
+                                        let vcard = format!("BEGIN:VCARD\nVERSION:3.0\nFN:{name}\nTEL;type=CELL;waid={digits}:+{digits}\nEND:VCARD");
+                                        let msg = Message {
+                                            account_id: account_id.clone(),
+                                            message_id: sent_id.unwrap_or_else(|| format!("local-{}", Uuid::new_v4())),
+                                            chat_id: chat_id.clone(),
+                                            direction: MessageDirection::Outbound,
+                                            msg_type: "contact".into(),
+                                            body: format!("[Kontak] {name}\n+{digits}\n{vcard}"),
+                                            ack: 1,
+                                            timestamp: Utc::now().timestamp(),
+                                            ..Default::default()
+                                        };
+                                        let _ = storage.upsert_message(&msg).await;
+                                        if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await {
+                                            emit(AppEvent::MessagesLoaded { account_id, chat_id, messages: fresh, from_cache: false });
+                                        }
+                                        emit(AppEvent::StatusNotice("Kontak terkirim.".into()));
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!("Gagal mengirim kontak: {e}"))),
                                 }
                             }
                             AppCommand::ClearChatMessages {
@@ -4810,38 +5216,107 @@ async fn handle_waha_ws_event<F>(
             }
         }
         "message.edited" => {
-            if let Ok(dto) = serde_json::from_value::<MessageDto>(env.payload) {
-                let mut msg = dto.into_domain(&account_id, "unknown");
-                msg.is_edited = true;
-                if matches!(
-                    storage
-                        .process_message_mutation_tx(&account_id, &event_id, now_ts, &msg)
-                        .await,
-                    Ok(true)
-                ) {
-                    emit(AppEvent::IncomingMessage {
-                        account_id,
-                        chat_id: msg.chat_id.clone(),
-                        message: msg,
-                    });
+            // payload.id = id AKSI, editedMessageId = id asli (jangan
+            // parse sebagai MessageDto: itu membuat bubble hantu).
+            if let Some(ev) = crate::message_ops::parse_edited_payload(&env.payload) {
+                let dedupe = format!("message.edited:{}", ev.action_id);
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                    && matches!(
+                        storage
+                            .apply_message_edit(&account_id, &ev.edited_message_id, &ev.body)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    if let Ok(Some(msg)) =
+                        storage.get_message(&account_id, &ev.edited_message_id).await
+                    {
+                        emit(AppEvent::IncomingMessage {
+                            account_id,
+                            chat_id: msg.chat_id.clone(),
+                            message: msg,
+                        });
+                    }
                 }
             }
         }
         "message.revoked" => {
-            if let Ok(dto) = serde_json::from_value::<MessageDto>(env.payload) {
-                let mut msg = dto.into_domain(&account_id, "unknown");
-                msg.is_revoked = true;
-                if matches!(
-                    storage
-                        .process_message_mutation_tx(&account_id, &event_id, now_ts, &msg)
-                        .await,
-                    Ok(true)
-                ) {
-                    emit(AppEvent::IncomingMessage {
-                        account_id,
-                        chat_id: msg.chat_id.clone(),
-                        message: msg,
-                    });
+            // revokedMessageId = id asli, after.id = id aksi.
+            if let Some(ev) = crate::message_ops::parse_revoked_payload(&env.payload) {
+                let dedupe = format!("message.revoked:{}", ev.action_id);
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                    && matches!(
+                        storage
+                            .apply_message_revoke(&account_id, &ev.revoked_message_id)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    if let Ok(Some(msg)) =
+                        storage.get_message(&account_id, &ev.revoked_message_id).await
+                    {
+                        emit(AppEvent::IncomingMessage {
+                            account_id,
+                            chat_id: msg.chat_id.clone(),
+                            message: msg,
+                        });
+                    }
+                }
+            }
+        }
+        "message.pinned" => {
+            if let Some(ev) = crate::message_ops::parse_pinned_payload(&env.payload) {
+                let dedupe = format!("message.pinned:{}:{:?}", ev.action_id, ev.pinned_until);
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                    && matches!(
+                        storage
+                            .set_message_pinned(&account_id, &ev.message_id, ev.pinned_until)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    if let Ok(Some(msg)) = storage.get_message(&account_id, &ev.message_id).await
+                    {
+                        emit(AppEvent::IncomingMessage {
+                            account_id,
+                            chat_id: msg.chat_id.clone(),
+                            message: msg,
+                        });
+                    }
+                }
+            }
+        }
+        "message.delete_for_me" => {
+            // Hapus-untuk-saya dari perangkat lain (app-state embedded):
+            // sembunyikan lokal persisten, bukan revoke.
+            let mid = env
+                .payload
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let chat_id = env
+                .payload
+                .get("chatId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if !mid.is_empty() {
+                let dedupe = format!("message.delete_for_me:{mid}");
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                {
+                    let _ = storage.hide_messages_local(&account_id, &[mid]).await;
+                    if !chat_id.is_empty() {
+                        if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await
+                        {
+                            emit(AppEvent::MessagesLoaded {
+                                account_id,
+                                chat_id,
+                                messages: fresh,
+                                from_cache: false,
+                            });
+                        }
+                    }
                 }
             }
         }

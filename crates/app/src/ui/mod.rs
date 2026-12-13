@@ -1,4 +1,4 @@
-﻿pub mod anim;
+pub mod anim;
 pub mod archived_view;
 pub mod assistant;
 pub mod avatar;
@@ -17,6 +17,7 @@ pub mod login_loading;
 pub mod media_hub;
 pub mod media_viewer;
 pub mod message_bubble;
+pub mod message_ops;
 pub mod nav_rail;
 pub mod overlays;
 pub mod responsive;

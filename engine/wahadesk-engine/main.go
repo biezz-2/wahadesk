@@ -26,6 +26,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -73,6 +74,10 @@ type Engine struct {
 	// inject fakes agar tidak ada aksi live ke akun asli.
 	groupAdminOverride func(sr *SessionRunner) groupAdminClient
 	ownJIDsOverride    func(sr *SessionRunner) []string
+
+	// Jahitan uji operasi pesan. Nil di produksi.
+	msgOpsSend     func(ctx context.Context, r *SessionRunner, chat types.JID, msg *waE2E.Message) (string, int64, error)
+	msgOpsAppState func(ctx context.Context, r *SessionRunner, patch appstate.PatchInfo) error
 }
 
 type wsEnvelope struct {
@@ -352,6 +357,12 @@ func initCacheSchema(db *sql.DB) error {
 		`ALTER TABLE messages ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN duration_s INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN is_revoked INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN is_forwarded INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN forwarding_score INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN pinned_until INTEGER`,
+		`ALTER TABLE messages ADD COLUMN deleted_for_me INTEGER NOT NULL DEFAULT 0`,
 	} {
 		_, _ = db.Exec(alter)
 	}
@@ -523,6 +534,8 @@ type extractedMedia struct {
 	quotedBody      string
 	isViewOnce      bool
 	ephemeralSecs   int64
+	isForwarded     bool
+	forwardingScore int64
 	sticker         *stickerMeta
 	stickerPackID   string
 	stickerPackName string
@@ -601,6 +614,8 @@ func quotedPreview(qm *waE2E.Message) string {
 		return strings.TrimSpace("[Lokasi] " + name)
 	case qm.GetContactMessage() != nil:
 		return strings.TrimSpace("[Kontak] " + qm.GetContactMessage().GetDisplayName())
+	case pollOf(qm) != nil:
+		return strings.TrimSpace("[Polling] " + pollOf(qm).GetName())
 	default:
 		return ""
 	}
@@ -618,7 +633,7 @@ func extractContextQuote(ci *waE2E.ContextInfo) (string, string, string) {
 		quotedPreview(ci.GetQuotedMessage())
 }
 
-func extractMessageAndMedia(m *waE2E.Message) extractedMedia {
+func extractMessageAndMediaInner(m *waE2E.Message) extractedMedia {
 	if m == nil {
 		return extractedMedia{}
 	}
@@ -1057,7 +1072,20 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 		})
 	case *events.AppState:
 		e.handleStickerAppState(r, evt)
+	case *events.DeleteForMe:
+		chatID := e.canonicalChatID(r, evt.ChatJID.ToNonAD().String())
+		_, _ = e.cacheDB.Exec(`UPDATE messages SET deleted_for_me = 1 WHERE session_name = ? AND message_id = ?`, r.name, evt.MessageID)
+		e.broadcast(wsEnvelope{
+			ID:      "delete-for-me-" + evt.MessageID,
+			Event:   "message.delete_for_me",
+			Session: r.name,
+			Payload: map[string]any{"messageId": evt.MessageID, "chatId": chatID},
+		})
 	case *events.Message:
+		// Edit/revoke/pin masuk adalah aksi atas pesan lama, bukan bubble baru.
+		if e.protocolAction(r, e.canonicalChatID(r, evt.Info.Chat.ToNonAD().String()), evt.Info.ID, evt.Message, evt.Info.Timestamp.Unix()) {
+			return
+		}
 		em := extractMessageAndMedia(evt.Message)
 		if em.isViewOnce || em.body == "" {
 			return
@@ -1127,17 +1155,21 @@ func (e *Engine) onWAEvent(r *SessionRunner, rawEvt any) {
 				Event:   "message",
 				Session: r.name,
 				Payload: map[string]any{
-					"id":          msgID,
-					"from":        chatID,
-					"to":          chatID,
-					"fromMe":      evt.Info.IsFromMe,
-					"body":        em.body,
-					"timestamp":   ts,
-					"ack":         1,
-					"type":        em.msgType,
-					"senderJid":   fromJID,
-					"senderName":  senderName,
-					"senderPhone": senderPhone,
+					"id":              msgID,
+					"from":            chatID,
+					"to":              chatID,
+					"fromMe":          evt.Info.IsFromMe,
+					"body":            em.body,
+					"timestamp":       ts,
+					"ack":             1,
+					"type":            em.msgType,
+					"senderJid":       fromJID,
+					"senderName":      senderName,
+					"senderPhone":     senderPhone,
+					"quotedId":        em.quotedID,
+					"quotedBody":      em.quotedBody,
+					"isForwarded":     em.isForwarded,
+					"forwardingScore": em.forwardingScore,
 				},
 			})
 		}
@@ -1405,11 +1437,13 @@ func (e *Engine) saveMessage(
 	}
 	quotedSender := e.quotedSenderDisplay(sessionName, em.quotedSender)
 	_, _ = e.cacheDB.Exec(`
-		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, media_thumb_b64, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, file_size, duration_s, expires_at, timestamp)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (session_name, message_id, chat_id, from_jid, to_jid, from_me, body, msg_type, media_mime, media_filename, media_proto_b64, media_thumb_b64, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, file_size, duration_s, expires_at, timestamp, is_forwarded, forwarding_score)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_name, message_id) DO UPDATE SET
-			body = excluded.body,
-			msg_type = excluded.msg_type,
+			body = CASE WHEN COALESCE(messages.is_revoked,0) = 1 THEN messages.body ELSE excluded.body END,
+			msg_type = CASE WHEN COALESCE(messages.is_revoked,0) = 1 THEN messages.msg_type ELSE excluded.msg_type END,
+			is_forwarded = MAX(COALESCE(messages.is_forwarded,0), excluded.is_forwarded),
+			forwarding_score = MAX(COALESCE(messages.forwarding_score,0), excluded.forwarding_score),
 			media_proto_b64 = CASE WHEN excluded.media_proto_b64 != '' THEN excluded.media_proto_b64 ELSE messages.media_proto_b64 END,
 			media_thumb_b64 = CASE WHEN excluded.media_thumb_b64 != '' THEN excluded.media_thumb_b64 ELSE messages.media_thumb_b64 END,
 			sender_name = CASE
@@ -1423,7 +1457,7 @@ func (e *Engine) saveMessage(
 			file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE messages.file_size END,
 			duration_s = CASE WHEN excluded.duration_s > 0 THEN excluded.duration_s ELSE messages.duration_s END,
 			expires_at = CASE WHEN excluded.expires_at > 0 THEN excluded.expires_at ELSE messages.expires_at END
-	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, senderName, senderPhone, em.quotedID, quotedSender, em.quotedBody, em.fileSize, em.durationS, expiresAt, ts)
+	`, sessionName, msgID, chatID, fromJID, toJID, fromMeInt, em.body, em.msgType, em.mime, em.filename, em.protoB64, em.thumbB64, senderName, senderPhone, em.quotedID, quotedSender, em.quotedBody, em.fileSize, em.durationS, expiresAt, ts, boolToInt64(em.isForwarded), em.forwardingScore)
 
 	if chatID == "status@broadcast" {
 		return
@@ -2070,6 +2104,21 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 
+	case strings.HasPrefix(sub, "chats/") && strings.Contains(sub, "/messages/"):
+		e.handleMessageOpsRoute(w, r, sr, sub)
+
+	case sub == "forwardMessage" && r.Method == http.MethodPost:
+		e.handleForwardMessage(w, r, sr)
+
+	case sub == "sendPoll" && r.Method == http.MethodPost:
+		e.handleSendPoll(w, r, sr)
+
+	case sub == "sendLocation" && r.Method == http.MethodPost:
+		e.handleSendLocation(w, r, sr)
+
+	case sub == "sendContactVcard" && r.Method == http.MethodPost:
+		e.handleSendContact(w, r, sr)
+
 	case sub == "chats/overview":
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 150, 1, 200)
 		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 100000)
@@ -2257,7 +2306,7 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		}
 		queryArgs = append(queryArgs, sinceTS)
 		var totalMsgs int64
-		_ = e.cacheDB.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ?`, queryArgs...).Scan(&totalMsgs)
+		_ = e.cacheDB.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ? AND COALESCE(deleted_for_me,0) = 0`, queryArgs...).Scan(&totalMsgs)
 		cursorClause := ""
 		if beforeTS > 0 {
 			cursorClause = ` AND (timestamp < ? OR (timestamp = ? AND message_id < ?))`
@@ -2265,9 +2314,9 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		}
 		queryArgs = append(queryArgs, limit+1, offset)
 		rows, err := e.cacheDB.Query(`
-			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, media_local_path, media_filename, media_mime, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, COALESCE(ack, 1), COALESCE(file_size, 0), COALESCE(duration_s, 0), COALESCE(expires_at, 0), timestamp
+			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, media_local_path, media_filename, media_mime, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, COALESCE(ack, 1), COALESCE(file_size, 0), COALESCE(duration_s, 0), COALESCE(expires_at, 0), timestamp, COALESCE(is_edited,0), COALESCE(is_revoked,0), COALESCE(is_forwarded,0), COALESCE(forwarding_score,0), pinned_until
 			FROM messages
-			WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ?`+cursorClause+`
+			WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ? AND COALESCE(deleted_for_me,0) = 0`+cursorClause+`
 			ORDER BY timestamp DESC, message_id DESC LIMIT ? OFFSET ?
 		`, queryArgs...)
 		if err != nil {
@@ -2279,8 +2328,9 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		for rows.Next() {
 			var id, from, to, body, mtype, localPath, fname, mime, sName, sPhone, qID, qSender, qBody, react string
 			var fromMe int
-			var ack, fsize, durS, expAt, ts int64
-			if err := rows.Scan(&id, &from, &to, &fromMe, &body, &mtype, &localPath, &fname, &mime, &sName, &sPhone, &qID, &qSender, &qBody, &react, &ack, &fsize, &durS, &expAt, &ts); err == nil {
+			var ack, fsize, durS, expAt, ts, editedI, revokedI, forwardedI, fwdScore int64
+			var pinnedUntil sql.NullInt64
+			if err := rows.Scan(&id, &from, &to, &fromMe, &body, &mtype, &localPath, &fname, &mime, &sName, &sPhone, &qID, &qSender, &qBody, &react, &ack, &fsize, &durS, &expAt, &ts, &editedI, &revokedI, &forwardedI, &fwdScore, &pinnedUntil); err == nil {
 				// Re-resolve frozen sender identity at read time (issue 1+2).
 				if fromMe == 0 && from != "" {
 					canonFrom, resolvedName, resolvedPhone := e.resolveSenderDisplay(sr, from, sName)
@@ -2290,27 +2340,32 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 					qSender = e.resolveQuotedSender(sr, qSender)
 				}
 				out = append(out, map[string]any{
-					"id":           id,
-					"from":         chatID,
-					"to":           chatID,
-					"senderJid":    from,
-					"senderName":   sName,
-					"senderPhone":  sPhone,
-					"quotedId":     qID,
-					"quotedSender": qSender,
-					"quotedBody":   qBody,
-					"reaction":     react,
-					"fromMe":       fromMe != 0,
-					"body":         body,
-					"timestamp":    ts,
-					"ack":          ack,
-					"type":         mtype,
-					"mediaRef":     localPath,
-					"fileName":     fname,
-					"fileSize":     fsize,
-					"mimeType":     mime,
-					"durationS":    durS,
-					"expiresAt":    expAt,
+					"id":              id,
+					"from":            chatID,
+					"to":              chatID,
+					"senderJid":       from,
+					"senderName":      sName,
+					"senderPhone":     sPhone,
+					"quotedId":        qID,
+					"quotedSender":    qSender,
+					"quotedBody":      qBody,
+					"reaction":        react,
+					"fromMe":          fromMe != 0,
+					"body":            body,
+					"timestamp":       ts,
+					"ack":             ack,
+					"type":            mtype,
+					"mediaRef":        localPath,
+					"fileName":        fname,
+					"fileSize":        fsize,
+					"mimeType":        mime,
+					"durationS":       durS,
+					"expiresAt":       expAt,
+					"isEdited":        editedI != 0,
+					"isRevoked":       revokedI != 0,
+					"isForwarded":     forwardedI != 0,
+					"forwardingScore": fwdScore,
+					"pinnedUntil":     pinnedUntil.Int64,
 				})
 			}
 		}
@@ -2439,6 +2494,12 @@ func quotedMessageFromProto(msgType, protoB64 string) *waE2E.Message {
 		if proto.Unmarshal(raw, m) == nil {
 			m.ContextInfo = nil
 			return &waE2E.Message{ContactMessage: m}
+		}
+	case "poll":
+		m := &waE2E.PollCreationMessage{}
+		if proto.Unmarshal(raw, m) == nil {
+			m.ContextInfo = nil
+			return &waE2E.Message{PollCreationMessage: m}
 		}
 	}
 	return nil
@@ -2754,6 +2815,13 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 		return
 	}
+	// GIF: hanya MP4 dengan GifPlayback. .gif mentah ditolak jujur
+	// (belum ada transcoding teruji), bukan dikirim sebagai video rusak.
+	if req.Kind == "gif" && (strings.HasSuffix(strings.ToLower(req.Filename), ".gif") ||
+		strings.Contains(strings.ToLower(req.Mimetype), "image/gif")) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "berkas .gif mentah belum bisa dikirim sebagai GIF (konversi belum tersedia); kirim MP4 sebagai GIF atau .gif sebagai dokumen"})
+		return
+	}
 	rawBytes, err := base64.StdEncoding.DecodeString(req.DataBase64)
 	if err != nil || len(rawBytes) == 0 || len(rawBytes) > maxMediaBytes {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid or oversized media (>25MB)"})
@@ -2928,6 +2996,12 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		mime:      mime,
 		filename:  req.Filename,
 		durationS: int64(voiceSeconds),
+		msgType:   msgType,
+		body:      body,
+		mime:      mime,
+		filename:  req.Filename,
+		// Proto kiriman baru wajib tersimpan agar bisa diteruskan asli.
+		protoB64: subMessageProtoB64(waMsg),
 	}, resp.Timestamp.Unix(), -1, -1, -1, 0)
 	_, _ = e.cacheDB.Exec(`UPDATE messages SET media_local_path = ? WHERE session_name = ? AND message_id = ?`, localPath, sr.name, resp.ID)
 

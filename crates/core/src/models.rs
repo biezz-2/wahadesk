@@ -190,6 +190,14 @@ pub struct Message {
     pub is_view_once: bool,
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// Diteruskan dari chat lain (ContextInfo.IsForwarded).
+    #[serde(default)]
+    pub is_forwarded: bool,
+    #[serde(default)]
+    pub forwarding_score: i64,
+    /// Unix detik sampai kapan pesan disematkan di chat; None = tidak.
+    #[serde(default)]
+    pub pinned_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
