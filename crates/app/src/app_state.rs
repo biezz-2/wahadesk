@@ -129,6 +129,11 @@ pub(crate) struct WahaDeskApp {
     pub(crate) auto_download_media: bool,
     pub(crate) stay_logged_in: bool,
     pub(crate) hide_notif_preview: bool,
+    pub(crate) desktop_notifications: bool,
+    /// Kegagalan toast terakhir (ditampilkan di Pengaturan), None = sehat.
+    pub(crate) notif_status: Option<String>,
+    /// Keadaan bersama UI->worker untuk keputusan notifikasi desktop.
+    pub(crate) notify_shared: crate::notify::SharedNotifyState,
     /// Preferensi gerak tri-state + zoom UI (persisten via app_settings).
     pub(crate) motion_preference: crate::ui::responsive::MotionPreference,
     pub(crate) ui_zoom: f32,
@@ -373,10 +378,11 @@ impl WahaDeskApp {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let worker = spawn_worker(ctx, db_path);
+        let notify_shared = crate::notify::new_shared_notify_state();
+        let worker = spawn_worker(ctx, db_path, notify_shared.clone());
         let _ = worker.cmd_tx.send(AppCommand::Bootstrap);
 
-        Self {
+        let mut app = Self {
             runtime: AppRuntime::Live(worker),
             data_dir,
             nav_tab: NavTab::Chats,
@@ -415,6 +421,9 @@ impl WahaDeskApp {
             auto_download_media: true,
             stay_logged_in: true,
             hide_notif_preview: false,
+            desktop_notifications: true,
+            notif_status: None,
+            notify_shared: crate::notify::new_shared_notify_state(),
             motion_preference: crate::ui::responsive::MotionPreference::System,
             ui_zoom: 1.0,
             compact_show_conversation: false,
@@ -545,7 +554,10 @@ impl WahaDeskApp {
             chats_account_id: None,
             last_nav_tab: None,
             last_channel_reload_ts: 0,
-        }
+        };
+        // Worker dan UI harus berbagi keadaan notifikasi yang sama.
+        app.notify_shared = notify_shared;
+        app
     }
 
     pub(crate) fn new_demo(ctx: egui::Context, config: DemoConfig) -> Self {
@@ -631,6 +643,9 @@ impl WahaDeskApp {
             auto_download_media: true,
             stay_logged_in: true,
             hide_notif_preview: false,
+            desktop_notifications: true,
+            notif_status: None,
+            notify_shared: crate::notify::new_shared_notify_state(),
             motion_preference: crate::ui::responsive::MotionPreference::System,
             ui_zoom: 1.0,
             compact_show_conversation: false,
@@ -1278,6 +1293,8 @@ impl WahaDeskApp {
             "show_assistant_rail_icon" => self.show_assistant_rail_icon = on,
             "auto_download_media" => self.auto_download_media = on,
             "stay_logged_in" => self.stay_logged_in = on,
+            "desktop_notifications" => self.desktop_notifications = on,
+            "hide_notif_preview" => self.hide_notif_preview = on,
             "calls_audio" => self.feature_flags.calls_audio = on,
             "calls_video" => self.feature_flags.calls_video = on,
             "calls_group" => self.feature_flags.calls_group = on,
@@ -1877,6 +1894,8 @@ impl WahaDeskApp {
                         "show_assistant_rail_icon",
                         "auto_download_media",
                         "stay_logged_in",
+                        "desktop_notifications",
+                        "hide_notif_preview",
                         "ws_auth_mode",
                         "calls_audio",
                         "calls_video",
@@ -2498,6 +2517,18 @@ impl WahaDeskApp {
                         );
                     } else if crate::ui::message_bubble::is_dangerous_executable_ext(&local_path) {
                         self.dangerous_file_warning = Some(local_path);
+                    } else if matches!(
+                        path_buf
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("ogg" | "opus" | "wav" | "mp3")
+                    ) && crate::voice::play_voice_note_file(&path_buf).is_ok()
+                    {
+                        // Voice note OGG/Opus didecode + diputar di
+                        // aplikasi (MCI), bukan aplikasi eksternal.
+                        self.banner_info = Some("Memutar voice note…".into());
                     } else if let Err(e) = open::that(&local_path) {
                         self.banner_error = Some(format!(
                             "Gagal membuka file eksternal: {e}. Berkas tersimpan di {local_path}"
@@ -2914,6 +2945,8 @@ impl WahaDeskApp {
                         "show_assistant_rail_icon"
                             | "auto_download_media"
                             | "stay_logged_in"
+                            | "desktop_notifications"
+                            | "hide_notif_preview"
                             | "calls_audio"
                             | "calls_video"
                             | "calls_group"
@@ -3019,6 +3052,14 @@ impl WahaDeskApp {
                 }
                 AppEvent::CapabilitiesLoaded { capabilities, .. } => {
                     self.engine_capabilities = capabilities;
+                }
+                AppEvent::NotificationStatus(status) => {
+                    if let Some(err) = &status {
+                        self.banner_error = Some(format!(
+                            "Notifikasi desktop gagal: {err} Periksa Pengaturan > Notifications."
+                        ));
+                    }
+                    self.notif_status = status;
                 }
                 AppEvent::StatusNotice(msg) => {
                     self.banner_info = Some(msg);
@@ -4722,7 +4763,71 @@ impl WahaDeskApp {
         }
     }
 
+    /// Salin keadaan UI yang relevan ke keadaan bersama notifikasi
+    /// agar worker bisa memutuskan toast saat jendela tidak fokus /
+    /// diminimize (frame egui berhenti, worker tetap jalan).
+    pub(crate) fn sync_notify_shared(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        let mut shared = self
+            .notify_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shared.enabled = self.desktop_notifications;
+        shared.hide_preview = self.hide_notif_preview;
+        shared.window_focused = focused;
+        shared.app_locked = self.app_locked && self.local_pin_hash.is_some();
+        shared.selected_account_id = self.selected_account_id.clone();
+        shared.selected_chat_id = self.selected_chat_id.clone();
+        if shared.muted_chats != self.muted_chats {
+            shared.muted_chats = self.muted_chats.clone();
+        }
+        if shared.unlocked_chats != self.unlocked_chats {
+            shared.unlocked_chats = self.unlocked_chats.clone();
+        }
+    }
+
+    /// Klik toast: fokuskan jendela dan buka chat terkait.
+    pub(crate) fn drain_notify_clicks(&mut self, ctx: &egui::Context) {
+        let clicks: Vec<crate::notify::NotifyClick> = match &self.runtime {
+            AppRuntime::Live(worker) => {
+                let mut out = Vec::new();
+                while let Ok(click) = worker.notify_click_rx.try_recv() {
+                    out.push(click);
+                }
+                out
+            }
+            AppRuntime::Demo(_) => Vec::new(),
+        };
+        for click in clicks {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let crate::notify::NotifyClick::OpenChat {
+                account_id,
+                chat_id,
+            } = click
+            {
+                self.nav_tab = NavTab::Chats;
+                if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                    self.open_chat(chat_id, true);
+                } else {
+                    // Ganti akun lalu buka chat saat pesannya termuat.
+                    self.pending_open_chat_id = Some(chat_id.clone());
+                    self.send_cmd(AppCommand::SelectAccount {
+                        account_id: account_id.clone(),
+                    });
+                    self.send_cmd(AppCommand::SelectChat {
+                        account_id,
+                        chat_id,
+                        send_read_receipt: true,
+                    });
+                }
+            }
+        }
+    }
+
     pub(crate) fn render_ui(&mut self, ctx: &egui::Context) {
+        self.sync_notify_shared(ctx);
+        self.drain_notify_clicks(ctx);
         // Zoom UI persisten (Ctrl +/-/0 atau Setelan); no-op bila sama.
         if (ctx.zoom_factor() - self.ui_zoom).abs() > f32::EPSILON {
             ctx.set_zoom_factor(self.ui_zoom);

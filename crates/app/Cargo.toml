@@ -21,6 +21,8 @@ directories = "6"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 open = "5"
+# Encoder/decoder Opus murni Rust (tanpa libopus C/ffmpeg) untuk voice note OGG/Opus.
+opus-pure = "0.2"
 qrcode = { version = "0.14", default-features = false }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 serde_json.workspace = true
@@ -34,3 +36,16 @@ wahadesk-calls = { path = "../calls" }
 wahadesk-core = { path = "../core" }
 wahadesk-storage = { path = "../storage" }
 wahadesk-waha-client = { path = "../waha-client" }
+
+[target.'cfg(windows)'.dependencies]
+# Toast notifikasi desktop (WinRT) + registrasi AUMID; versi sama
+# dengan yang sudah ada di Cargo.lock lewat eframe/accesskit.
+windows = { version = "0.58", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }

@@ -1,7 +1,7 @@
 use crate::dto::{
     ChatOverviewDto, MessageDto, QrResponseDto, ReplyQuote, SendMediaRequest, SendTextRequest,
-    SendTextResponse, SessionSummaryDto, StatusDto, StickerDto, StickerPageDto,
-    StickerRefreshDto,
+    SendTextResponse, SendVoiceFile, SendVoiceRequest, SessionSummaryDto, StatusDto, StickerDto,
+    StickerPageDto, StickerRefreshDto,
 };
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -814,6 +814,31 @@ impl WahaClient {
         raw_bytes: &[u8],
         caption: &str,
     ) -> Result<(Option<String>, Option<String>), WahaClientError> {
+        self.send_media_with_voice_meta(
+            session, chat_id, kind, filename, mimetype, raw_bytes, caption, None, false,
+        )
+        .await
+    }
+
+    /// Kirim media; untuk `kind="voice"` sertakan durasi+waveform.
+    /// Engine tertanam: `POST /api/sendMedia` kind=voice ->
+    /// AudioMessage PTT=true + seconds + waveform. WAHA Remote resmi
+    /// tidak punya sendMedia: voice lewat `POST /api/sendVoice`
+    /// (PTT melekat endpoint, convert=false karena sudah OGG/Opus;
+    /// durasi/waveform tidak diterima API WAHA, dihitung server).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media_with_voice_meta(
+        &self,
+        session: &str,
+        chat_id: &str,
+        kind: &str,
+        filename: &str,
+        mimetype: &str,
+        raw_bytes: &[u8],
+        caption: &str,
+        voice_meta: Option<(i64, &[u8])>,
+        remote_waha: bool,
+    ) -> Result<(Option<String>, Option<String>), WahaClientError> {
         let session = validate_session_name(session)?;
         if raw_bytes.len() > MAX_MEDIA_BODY_BYTES {
             return Err(WahaClientError::ResponseTooLarge);
@@ -823,6 +848,29 @@ impl WahaClient {
             .acquire()
             .await
             .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        if remote_waha && kind == "voice" {
+            let url = self.build_url(&["api", "sendVoice"], &[])?;
+            let payload = SendVoiceRequest {
+                session,
+                chat_id,
+                file: SendVoiceFile {
+                    mimetype,
+                    filename,
+                    data: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+                },
+                convert: false,
+            };
+            let resp = self
+                .http
+                .post(url)
+                .headers(self.auth_headers()?)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(map_reqwest_error)?;
+            let parsed: SendTextResponse = self.read_bounded_json(resp).await?;
+            return Ok((parsed.id, parsed.media_ref));
+        }
         let url = self.build_url(&["api", "sendMedia"], &[])?;
         let payload = SendMediaRequest {
             session,
@@ -832,6 +880,9 @@ impl WahaClient {
             mimetype,
             data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
             caption,
+            duration_s: voice_meta.map(|(d, _)| d),
+            waveform: voice_meta
+                .map(|(_, w)| base64::engine::general_purpose::STANDARD.encode(w)),
         };
         let resp = self
             .http

@@ -3,6 +3,7 @@ mod assistant_summary;
 mod demo;
 mod embedded_engine;
 mod headless_screenshot;
+mod notify;
 mod pin_lock;
 mod theme;
 mod ui;
@@ -43,6 +44,8 @@ impl eframe::App for HarnessApp {
 }
 
 fn main() -> eframe::Result<()> {
+    // AUMID sendiri agar toast Windows tampil sebagai WahaDesk.
+    notify::set_process_aumid();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

@@ -1,5 +1,10 @@
 use crate::assistant_summary::{load_saved_assistant_provider, summarize_chat_via_provider};
 use crate::embedded_engine::{EmbeddedEngine, EMBEDDED_ACCOUNT_ID, EMBEDDED_INSTANCE_ID};
+use crate::notify::{
+    decide, DesktopNotifier, IncomingNotifyInput, NotifyClick, NotifyDecision,
+    SharedNotifyState, ToastContent,
+};
+use crate::voice::{analyze_ogg_opus, is_ogg_opus, VOICE_MIME};
 use chrono::Utc;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -330,7 +335,11 @@ pub enum AppCommand {
         account_id: String,
         chat_id: String,
         filename: String,
+        /// Byte OGG/Opus (bukan WAV); worker menolak format lain.
         bytes: Vec<u8>,
+        duration_s: i64,
+        /// Peaks amplitudo 0..=100 untuk field waveform AudioMessage.
+        waveform: Vec<u8>,
     },
     FetchMedia {
         account_id: String,
@@ -370,6 +379,8 @@ pub enum AppCommand {
     UpdateRetentionDays(i64),
     UpdateMediaDir(String),
     LoadSecurityEvents,
+    /// Kirim satu toast uji berlabel jelas dari Pengaturan.
+    SendTestNotification,
     // F5–F7 commands
     FetchGroupInfo {
         account_id: String,
@@ -772,6 +783,9 @@ pub enum AppEvent {
     CallsLoaded(Vec<wahadesk_storage::CallRecord>),
     StatusNotice(String),
     Error(String),
+    /// Status notifikasi desktop: Some = gagal (tampilkan di
+    /// Pengaturan/banner), None = pulih/berhasil.
+    NotificationStatus(Option<String>),
     PresenceUpdated {
         account_id: String,
         chat_id: String,
@@ -792,6 +806,8 @@ pub enum AppEvent {
 pub struct WorkerHandle {
     pub cmd_tx: tokio_mpsc::UnboundedSender<AppCommand>,
     pub evt_rx: std_mpsc::Receiver<AppEvent>,
+    /// Klik toast notifikasi desktop untuk dibuka UI.
+    pub notify_click_rx: std_mpsc::Receiver<NotifyClick>,
 }
 
 struct ActiveWs {
@@ -914,9 +930,14 @@ pub(crate) fn parse_ack_payload(payload: &serde_json::Value) -> Option<(String, 
     Some((chat_id, message_id, ack))
 }
 
-pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
+pub fn spawn_worker(
+    ctx: egui::Context,
+    db_path: PathBuf,
+    notify_shared: SharedNotifyState,
+) -> WorkerHandle {
     let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<AppCommand>();
     let (evt_tx, evt_rx) = std_mpsc::channel::<AppEvent>();
+    let (notify_click_tx, notify_click_rx) = std_mpsc::channel::<NotifyClick>();
 
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -959,6 +980,13 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
             // membatalkannya agar tidak menahan perintah berikutnya.
             let mut backfill_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut managed_media_dir: PathBuf = data_dir.join("media");
+            // Notifikasi desktop diputuskan+dikirim worker agar tetap
+            // jalan saat jendela diminimize (frame egui berhenti).
+            let mut notifier = DesktopNotifier::new(notify_click_tx);
+            let notify_wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+                let ctx = ctx.clone();
+                std::sync::Arc::new(move || ctx.request_repaint())
+            };
 
             loop {
                 tokio::select! {
@@ -1051,8 +1079,17 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 let active_pair = active_account_id
                                     .as_deref()
                                     .zip(active_chat_id.as_deref());
-                                handle_waha_ws_event(&storage, &inst_id, env, active_pair, &emit)
-                                    .await;
+                                handle_waha_ws_event(
+                                    &storage,
+                                    &inst_id,
+                                    env,
+                                    active_pair,
+                                    &emit,
+                                    &notify_shared,
+                                    &mut notifier,
+                                    &notify_wake,
+                                )
+                                .await;
 
                                 if ev_kind == "stickers.updated" {
                                     let acc_id = format!("{inst_id}:{session_name}");
@@ -2038,6 +2075,14 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     .to_ascii_lowercase();
                                 let (kind, mime) =
                                     classify_media(&ext, kind_override.as_deref());
+                                // Lampiran OGG/Opus yang terklasifikasi voice:
+                                // hitung durasi+waveform agar AudioMessage
+                                // PTT lengkap seperti voice note rekaman.
+                                let voice_meta = if kind == "voice" && is_ogg_opus(&bytes) {
+                                    analyze_ogg_opus(&bytes).ok()
+                                } else {
+                                    None
+                                };
 
                                 let Some(acc) = find_account(&storage, &account_id).await else {
                                     emit(AppEvent::Error(
@@ -2064,7 +2109,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 {
                                     {
                                         match client
-                                            .send_media(
+                                            .send_media_with_voice_meta(
                                                 &acc.session_name,
                                                 &chat_id,
                                                 kind,
@@ -2072,6 +2117,10 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                 mime,
                                                 &bytes,
                                                 &caption,
+                                                voice_meta.as_ref().map(|m| {
+                                                    (m.duration_s, m.waveform.as_slice())
+                                                }),
+                                                acc.instance_id != EMBEDDED_INSTANCE_ID,
                                             )
                                             .await
                                         {
@@ -2103,6 +2152,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     chat_id: chat_id.clone(),
                                                     direction: MessageDirection::Outbound,
                                                     msg_type: if kind == "voice" { "audio" } else { kind }.into(),
+                                                    duration_s: voice_meta.as_ref().map(|m| m.duration_s),
+                                                    mime_type: Some(mime.to_string()),
+                                                    file_name: Some(filename.clone()),
                                                     body,
                                                     media_ref,
                                                     ack: 1,
@@ -2254,7 +2306,17 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 filename,
                                 bytes,
+                                duration_s,
+                                waveform,
                             } => {
+                                // Voice note wajib OGG/Opus; WAV tidak
+                                // pernah dikirim menyamar sebagai voice.
+                                if !is_ogg_opus(&bytes) {
+                                    emit(AppEvent::Error(
+                                        "Voice note bukan OGG/Opus; pengiriman dibatalkan.".into(),
+                                    ));
+                                    continue;
+                                }
                                 if let Err(e) = rate_limiter.check_and_record(&account_id) {
                                     emit(AppEvent::Error(e.to_string()));
                                     continue;
@@ -2284,14 +2346,16 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 {
                                     {
                                         match client
-                                            .send_media(
+                                            .send_media_with_voice_meta(
                                                 &acc.session_name,
                                                 &chat_id,
                                                 "voice",
                                                 &filename,
-                                                "audio/wav",
+                                                VOICE_MIME,
                                                 &bytes,
                                                 "",
+                                                Some((duration_s, waveform.as_slice())),
+                                                acc.instance_id != EMBEDDED_INSTANCE_ID,
                                             )
                                             .await
                                         {
@@ -2305,6 +2369,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     direction: MessageDirection::Outbound,
                                                     msg_type: "audio".into(),
                                                     body: "[Voice Note]".into(),
+                                                    duration_s: Some(duration_s),
+                                                    mime_type: Some(VOICE_MIME.to_string()),
+                                                    file_name: Some(filename.clone()),
                                                     media_ref,
                                                     ack: 1,
                                                     timestamp: Utc::now().timestamp(),
@@ -2922,6 +2989,30 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 emit(AppEvent::StatusNotice(format!(
                                     "Folder media disimpan ({trimmed}). Mulai ulang WahaDesk agar engine memakai folder baru."
                                 )));
+                            }
+                            AppCommand::SendTestNotification => {
+                                let enabled = notify_shared
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .enabled;
+                                if !enabled {
+                                    emit(AppEvent::NotificationStatus(Some(
+                                        "Notifikasi desktop nonaktif; aktifkan dulu untuk mengirim uji.".into(),
+                                    )));
+                                } else {
+                                    let content = ToastContent {
+                                        title: "WahaDesk — notifikasi uji".into(),
+                                        body: "Ini notifikasi uji dari Pengaturan. Klik untuk membuka WahaDesk.".into(),
+                                        account_id: String::new(),
+                                        chat_id: String::new(),
+                                    };
+                                    match notifier.show(&content, &notify_wake) {
+                                        Ok(()) => emit(AppEvent::NotificationStatus(None)),
+                                        Err(e) => {
+                                            emit(AppEvent::NotificationStatus(Some(e)))
+                                        }
+                                    }
+                                }
                             }
                             AppCommand::LoadSecurityEvents => {
                                 match storage.list_security_events(50).await {
@@ -3844,7 +3935,11 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
         });
     });
 
-    WorkerHandle { cmd_tx, evt_rx }
+    WorkerHandle {
+        cmd_tx,
+        evt_rx,
+        notify_click_rx,
+    }
 }
 
 /// Loads the whole sticker library progressively: every engine page,
@@ -4091,12 +4186,73 @@ async fn start_ws_for_instance(
     })
 }
 
+/// Toast desktop untuk pesan live baru (bukan edit/revoke/riwayat):
+/// keputusan murni di `notify::decide`; kegagalan toast dilaporkan ke
+/// UI sekali saja sampai berhasil lagi, tidak senyap dan tidak spam.
+#[allow(clippy::too_many_arguments)]
+async fn maybe_notify_incoming<F>(
+    storage: &Storage,
+    account_id: &str,
+    msg: &Message,
+    now_ts: i64,
+    emit: &F,
+    notify_shared: &SharedNotifyState,
+    notifier: &mut DesktopNotifier,
+    notify_wake: &std::sync::Arc<dyn Fn() + Send + Sync>,
+) where
+    F: Fn(AppEvent),
+{
+    if msg.direction != MessageDirection::Inbound
+        || !notifier.mark_seen(account_id, &msg.message_id)
+    {
+        return;
+    }
+    let chat = storage
+        .get_chat(account_id, &msg.chat_id)
+        .await
+        .ok()
+        .flatten();
+    let decision = {
+        let shared = notify_shared.lock().unwrap_or_else(|e| e.into_inner());
+        decide(
+            &shared,
+            &IncomingNotifyInput {
+                account_id,
+                chat_id: &msg.chat_id,
+                chat_name: chat.as_ref().map(|c| c.name.as_str()),
+                sender_name: msg.sender_name.as_deref(),
+                body: &msg.body,
+                msg_type: &msg.msg_type,
+                is_inbound: true,
+                muted_until: chat.as_ref().and_then(|c| c.muted_until),
+                chat_is_locked: chat.as_ref().map(|c| c.is_locked).unwrap_or(false),
+                message_ts: msg.timestamp,
+                now_ts,
+            },
+        )
+    };
+    if let NotifyDecision::Show(content) = decision {
+        match notifier.show(&content, notify_wake) {
+            Ok(()) => emit(AppEvent::NotificationStatus(None)),
+            Err(e) => {
+                if notifier.take_failure_report() {
+                    emit(AppEvent::NotificationStatus(Some(e)));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_waha_ws_event<F>(
     storage: &Storage,
     instance_id: &str,
     env: WsEnvelopeDto,
     active_chat: Option<(&str, &str)>,
     emit: &F,
+    notify_shared: &SharedNotifyState,
+    notifier: &mut DesktopNotifier,
+    notify_wake: &std::sync::Arc<dyn Fn() + Send + Sync>,
 ) where
     F: Fn(AppEvent),
 {
@@ -4145,6 +4301,17 @@ async fn handle_waha_ws_event<F>(
                     .await
                 {
                     Ok(true) => {
+                        maybe_notify_incoming(
+                            storage,
+                            &account_id,
+                            &msg,
+                            now_ts,
+                            emit,
+                            notify_shared,
+                            notifier,
+                            notify_wake,
+                        )
+                        .await;
                         emit(AppEvent::IncomingMessage {
                             account_id,
                             chat_id: msg.chat_id.clone(),
