@@ -2123,7 +2123,15 @@ impl WahaDeskApp {
                                                                 ui.add_space(4.0);
                                                             } else if msg.msg_type == "audio"
                                                                 && ui
-                                                                    .button("Putar Voice Note / Audio")
+                                                                    .button(match format_media_duration(
+                                                                        msg.duration_s,
+                                                                    ) {
+                                                                        Some(d) => format!(
+                                                                            "Putar Voice Note ({d})"
+                                                                        ),
+                                                                        None => "Putar Voice Note / Audio"
+                                                                            .to_string(),
+                                                                    })
                                                                     .clicked()
                                                             {
                                                                 if let Some(ref acc_id) =
@@ -3727,14 +3735,16 @@ paint_emoji_centered(ui, er, emoji, 24.0);
                                 "Obrolan ini baca-saja; pesan suara tidak dikirim.".into(),
                             );
                         } else {
-                        match self.voice_recorder.stop_and_read() {
-                            Ok((filename, bytes)) => {
+                        match self.voice_recorder.stop_and_encode() {
+                            Ok(vn) => {
                                 if let Some(ref acc_id) = active_acc {
                                     self.send_cmd(AppCommand::SendVoiceBytes {
                                         account_id: acc_id.clone(),
                                         chat_id: chat_id.clone(),
-                                        filename,
-                                        bytes,
+                                        filename: vn.filename,
+                                        bytes: vn.bytes,
+                                        duration_s: vn.duration_s,
+                                        waveform: vn.waveform,
                                     });
                                 }
                             }

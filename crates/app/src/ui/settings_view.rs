@@ -589,7 +589,7 @@ impl WahaDeskApp {
                     SettingsSection::VoiceAndAudio => {
                         ui.heading("Panggilan, Suara & Perangkat (F10)");
                         ui.add_space(10.0);
-                        ui.label("Rekam Voice Note menggunakan mikrofon default Windows (MCI waveaudio).");
+                        ui.label("Rekam Voice Note memakai mikrofon default Windows; rekaman diencode ke OGG/Opus (format voice note WhatsApp) dengan durasi dan waveform sebelum dikirim.");
                         ui.add_space(10.0);
 
                         let is_remote = self.engine_capabilities.remote_waha;

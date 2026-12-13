@@ -464,6 +464,31 @@ pub struct SendMediaRequest<'a> {
     #[serde(rename = "dataBase64")]
     pub data_base64: String,
     pub caption: &'a str,
+    /// Voice note: durasi detik (AudioMessage.seconds di engine).
+    #[serde(rename = "durationS", skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<i64>,
+    /// Voice note: waveform peaks 0..=100, base64
+    /// (AudioMessage.waveform di engine).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<String>,
+}
+
+/// WAHA Remote resmi: `POST /api/sendVoice` — PTT melekat pada
+/// endpoint; `convert=false` karena berkas sudah OGG/Opus.
+#[derive(Debug, Clone, Serialize)]
+pub struct SendVoiceRequest<'a> {
+    pub session: &'a str,
+    #[serde(rename = "chatId")]
+    pub chat_id: &'a str,
+    pub file: SendVoiceFile<'a>,
+    pub convert: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendVoiceFile<'a> {
+    pub mimetype: &'a str,
+    pub filename: &'a str,
+    pub data: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

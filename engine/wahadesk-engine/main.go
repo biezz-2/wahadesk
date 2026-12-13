@@ -2609,6 +2609,34 @@ func (e *Engine) handleSendText(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"id": resp.ID})
 }
 
+// validateVoiceMeta memeriksa metadata voice note dari klien:
+// durasi 0..16 menit, waveform base64 maks 512 byte bernilai 0..100.
+// Kind selain voice/audio mengabaikan metadata (0, nil).
+func validateVoiceMeta(kind string, durationS int64, waveformB64 string) (uint32, []byte, error) {
+	if kind != "voice" && kind != "audio" {
+		return 0, nil, nil
+	}
+	if durationS < 0 || durationS > 16*60 {
+		return 0, nil, fmt.Errorf("durationS voice note di luar rentang 0..960")
+	}
+	if waveformB64 == "" {
+		return uint32(durationS), nil, nil
+	}
+	waveform, err := base64.StdEncoding.DecodeString(waveformB64)
+	if err != nil {
+		return 0, nil, fmt.Errorf("waveform voice note bukan base64 valid")
+	}
+	if len(waveform) > 512 {
+		return 0, nil, fmt.Errorf("waveform voice note terlalu panjang")
+	}
+	for _, v := range waveform {
+		if v > 100 {
+			return 0, nil, fmt.Errorf("nilai waveform voice note melebihi 100")
+		}
+	}
+	return uint32(durationS), waveform, nil
+}
+
 func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -2622,6 +2650,10 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		Mimetype   string `json:"mimetype"`
 		DataBase64 string `json:"dataBase64"`
 		Caption    string `json:"caption"`
+		// Voice note: durasi detik + waveform peaks 0..100 (base64),
+		// diteruskan ke AudioMessage.seconds / .waveform.
+		DurationS int64  `json:"durationS"`
+		Waveform  string `json:"waveform"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 36*1024*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid media payload"})
@@ -2641,6 +2673,11 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jid, err := parseTargetJID(req.ChatID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	voiceSeconds, voiceWaveform, err := validateVoiceMeta(req.Kind, req.DurationS, req.Waveform)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -2750,6 +2787,8 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 				MediaKey:      uploaded.MediaKey,
 				Mimetype:      proto.String(mime),
 				PTT:           proto.Bool(req.Kind == "voice"),
+				Seconds:       proto.Uint32(voiceSeconds),
+				Waveform:      voiceWaveform,
 				FileEncSHA256: uploaded.FileEncSHA256,
 				FileSHA256:    uploaded.FileSHA256,
 				FileLength:    proto.Uint64(uint64(len(rawBytes))),
@@ -2797,10 +2836,11 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	chatStr := e.canonicalChatID(sr, jid.ToNonAD().String())
 	name := e.resolveChatName(sr, chatStr, "")
 	e.saveMessage(sr.name, resp.ID, chatStr, name, chatStr, chatStr, true, extractedMedia{
-		msgType:  msgType,
-		body:     body,
-		mime:     mime,
-		filename: req.Filename,
+		msgType:   msgType,
+		body:      body,
+		mime:      mime,
+		filename:  req.Filename,
+		durationS: int64(voiceSeconds),
 	}, resp.Timestamp.Unix(), -1, -1, -1, 0)
 	_, _ = e.cacheDB.Exec(`UPDATE messages SET media_local_path = ? WHERE session_name = ? AND message_id = ?`, localPath, sr.name, resp.ID)
 

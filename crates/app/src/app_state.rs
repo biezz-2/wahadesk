@@ -2488,6 +2488,18 @@ impl WahaDeskApp {
                         );
                     } else if crate::ui::message_bubble::is_dangerous_executable_ext(&local_path) {
                         self.dangerous_file_warning = Some(local_path);
+                    } else if matches!(
+                        path_buf
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("ogg" | "opus" | "wav" | "mp3")
+                    ) && crate::voice::play_voice_note_file(&path_buf).is_ok()
+                    {
+                        // Voice note OGG/Opus didecode + diputar di
+                        // aplikasi (MCI), bukan aplikasi eksternal.
+                        self.banner_info = Some("Memutar voice note…".into());
                     } else if let Err(e) = open::that(&local_path) {
                         self.banner_error = Some(format!(
                             "Gagal membuka file eksternal: {e}. Berkas tersimpan di {local_path}"

@@ -448,3 +448,28 @@ func TestWriteThumbJPEGAndCacheFile(t *testing.T) {
 		t.Fatalf("truncated cache not replaced: %q %v", data, err)
 	}
 }
+
+func TestValidateVoiceMeta(t *testing.T) {
+	wf := base64.StdEncoding.EncodeToString([]byte{0, 50, 100})
+	secs, wave, err := validateVoiceMeta("voice", 7, wf)
+	if err != nil || secs != 7 || len(wave) != 3 || wave[2] != 100 {
+		t.Fatalf("voice meta valid ditolak: secs=%d wave=%v err=%v", secs, wave, err)
+	}
+	if secs, wave, err := validateVoiceMeta("image", 7, wf); err != nil || secs != 0 || wave != nil {
+		t.Fatalf("kind non-voice harus mengabaikan metadata: %d %v %v", secs, wave, err)
+	}
+	for _, tc := range []struct {
+		dur int64
+		wf  string
+	}{
+		{-1, wf},
+		{961, wf},
+		{7, "bukan-base64!"},
+		{7, base64.StdEncoding.EncodeToString([]byte{101})},
+		{7, base64.StdEncoding.EncodeToString(make([]byte, 513))},
+	} {
+		if _, _, err := validateVoiceMeta("voice", tc.dur, tc.wf); err == nil {
+			t.Fatalf("voice meta tidak valid diterima: dur=%d wf=%q", tc.dur, tc.wf)
+		}
+	}
+}

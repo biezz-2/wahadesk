@@ -1,4 +1,5 @@
 use crate::embedded_engine::{EmbeddedEngine, EMBEDDED_ACCOUNT_ID, EMBEDDED_INSTANCE_ID};
+use crate::voice::{analyze_ogg_opus, is_ogg_opus, VOICE_MIME};
 use chrono::Utc;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -329,7 +330,11 @@ pub enum AppCommand {
         account_id: String,
         chat_id: String,
         filename: String,
+        /// Byte OGG/Opus (bukan WAV); worker menolak format lain.
         bytes: Vec<u8>,
+        duration_s: i64,
+        /// Peaks amplitudo 0..=100 untuk field waveform AudioMessage.
+        waveform: Vec<u8>,
     },
     FetchMedia {
         account_id: String,
@@ -1998,6 +2003,14 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     .to_ascii_lowercase();
                                 let (kind, mime) =
                                     classify_media(&ext, kind_override.as_deref());
+                                // Lampiran OGG/Opus yang terklasifikasi voice:
+                                // hitung durasi+waveform agar AudioMessage
+                                // PTT lengkap seperti voice note rekaman.
+                                let voice_meta = if kind == "voice" && is_ogg_opus(&bytes) {
+                                    analyze_ogg_opus(&bytes).ok()
+                                } else {
+                                    None
+                                };
 
                                 let Some(acc) = find_account(&storage, &account_id).await else {
                                     emit(AppEvent::Error(
@@ -2024,7 +2037,7 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 {
                                     {
                                         match client
-                                            .send_media(
+                                            .send_media_with_voice_meta(
                                                 &acc.session_name,
                                                 &chat_id,
                                                 kind,
@@ -2032,6 +2045,10 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                 mime,
                                                 &bytes,
                                                 &caption,
+                                                voice_meta.as_ref().map(|m| {
+                                                    (m.duration_s, m.waveform.as_slice())
+                                                }),
+                                                acc.instance_id != EMBEDDED_INSTANCE_ID,
                                             )
                                             .await
                                         {
@@ -2063,6 +2080,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     chat_id: chat_id.clone(),
                                                     direction: MessageDirection::Outbound,
                                                     msg_type: if kind == "voice" { "audio" } else { kind }.into(),
+                                                    duration_s: voice_meta.as_ref().map(|m| m.duration_s),
+                                                    mime_type: Some(mime.to_string()),
+                                                    file_name: Some(filename.clone()),
                                                     body,
                                                     media_ref,
                                                     ack: 1,
@@ -2214,7 +2234,17 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 chat_id,
                                 filename,
                                 bytes,
+                                duration_s,
+                                waveform,
                             } => {
+                                // Voice note wajib OGG/Opus; WAV tidak
+                                // pernah dikirim menyamar sebagai voice.
+                                if !is_ogg_opus(&bytes) {
+                                    emit(AppEvent::Error(
+                                        "Voice note bukan OGG/Opus; pengiriman dibatalkan.".into(),
+                                    ));
+                                    continue;
+                                }
                                 if let Err(e) = rate_limiter.check_and_record(&account_id) {
                                     emit(AppEvent::Error(e.to_string()));
                                     continue;
@@ -2244,14 +2274,16 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 {
                                     {
                                         match client
-                                            .send_media(
+                                            .send_media_with_voice_meta(
                                                 &acc.session_name,
                                                 &chat_id,
                                                 "voice",
                                                 &filename,
-                                                "audio/wav",
+                                                VOICE_MIME,
                                                 &bytes,
                                                 "",
+                                                Some((duration_s, waveform.as_slice())),
+                                                acc.instance_id != EMBEDDED_INSTANCE_ID,
                                             )
                                             .await
                                         {
@@ -2265,6 +2297,9 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                                     direction: MessageDirection::Outbound,
                                                     msg_type: "audio".into(),
                                                     body: "[Voice Note]".into(),
+                                                    duration_s: Some(duration_s),
+                                                    mime_type: Some(VOICE_MIME.to_string()),
+                                                    file_name: Some(filename.clone()),
                                                     media_ref,
                                                     ack: 1,
                                                     timestamp: Utc::now().timestamp(),
