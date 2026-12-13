@@ -13,6 +13,8 @@ use wahadesk_core::{
     WahaInstance,
 };
 
+mod message_ops;
+
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
 pub const MAX_PAGE_SIZE: i64 = 200;
 
@@ -48,7 +50,7 @@ pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Prospek", "#53BDEB"),
 ];
 
-const LATEST_MIGRATION_VERSION: i64 = 8;
+const LATEST_MIGRATION_VERSION: i64 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRecord {
@@ -440,6 +442,10 @@ impl Storage {
             duration_s: row.try_get("duration_s")?,
             is_view_once: row.try_get::<i64, _>("is_view_once")? != 0,
             expires_at: row.try_get("expires_at")?,
+            // Kolom 0009; query lama tanpa kolom ini -> default, bukan galat.
+            is_forwarded: row.try_get::<i64, _>("is_forwarded").map(|v| v != 0).unwrap_or(false),
+            forwarding_score: row.try_get::<i64, _>("forwarding_score").unwrap_or(0),
+            pinned_until: row.try_get::<Option<i64>, _>("pinned_until").ok().flatten(),
         })
     }
 
@@ -1507,11 +1513,11 @@ impl Storage {
             _ => None,
         };
         sqlx::query(
-            "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 0, ?24)
+            "INSERT INTO messages (account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at, is_forwarded, forwarding_score, pinned_until)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 0, ?24, ?25, ?26, ?27)
              ON CONFLICT(account_id, message_id) DO UPDATE SET
-               msg_type = excluded.msg_type,
-               body = excluded.body,
+               msg_type = CASE WHEN messages.is_revoked = 1 AND excluded.is_revoked = 0 THEN messages.msg_type ELSE excluded.msg_type END,
+               body = CASE WHEN messages.is_revoked = 1 AND excluded.is_revoked = 0 THEN messages.body ELSE excluded.body END,
                media_ref = COALESCE(excluded.media_ref, messages.media_ref),
                ack = MAX(messages.ack, excluded.ack),
                is_edited = MAX(messages.is_edited, excluded.is_edited),
@@ -1528,7 +1534,10 @@ impl Storage {
                file_size = COALESCE(excluded.file_size, messages.file_size),
                mime_type = COALESCE(excluded.mime_type, messages.mime_type),
                duration_s = COALESCE(excluded.duration_s, messages.duration_s),
-               expires_at = COALESCE(excluded.expires_at, messages.expires_at)",
+               expires_at = COALESCE(excluded.expires_at, messages.expires_at),
+               is_forwarded = MAX(messages.is_forwarded, excluded.is_forwarded),
+               forwarding_score = MAX(messages.forwarding_score, excluded.forwarding_score),
+               pinned_until = COALESCE(excluded.pinned_until, messages.pinned_until)",
         )
         .bind(&msg.account_id)
         .bind(&msg.message_id)
@@ -1554,6 +1563,9 @@ impl Storage {
         .bind(&msg.mime_type)
         .bind(msg.duration_s)
         .bind(msg.expires_at)
+        .bind(if msg.is_forwarded { 1i64 } else { 0i64 })
+        .bind(msg.forwarding_score)
+        .bind(msg.pinned_until)
         .execute(&mut **tx)
         .await?;
         Ok(())
@@ -1743,7 +1755,7 @@ impl Storage {
         let safe_offset = offset.max(0);
 
         let rows = sqlx::query(
-            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at, is_forwarded, forwarding_score, pinned_until
              FROM messages
              WHERE account_id = ?1 AND chat_id = ?2 AND is_view_once = 0
              ORDER BY timestamp DESC
@@ -1783,7 +1795,7 @@ impl Storage {
     ) -> Result<Vec<Message>, StorageError> {
         let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
         let rows = sqlx::query(
-            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at, is_forwarded, forwarding_score, pinned_until
              FROM messages
              WHERE account_id = ?1 AND chat_id = ?2 AND is_view_once = 0 AND timestamp < ?3
              ORDER BY timestamp DESC
@@ -1824,7 +1836,7 @@ impl Storage {
         let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
 
         let rows = sqlx::query(
-            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at, is_forwarded, forwarding_score, pinned_until
              FROM messages
              WHERE account_id = ?1 AND is_view_once = 0 AND body LIKE ?2 ESCAPE '\\'
              ORDER BY timestamp DESC
@@ -1875,7 +1887,7 @@ impl Storage {
             ""
         };
         let sql = format!(
-            "SELECT m.account_id, m.message_id, m.chat_id, m.direction, m.msg_type, m.body, m.media_ref, m.ack, m.timestamp, m.is_edited, m.is_revoked, m.sender_jid, m.sender_name, m.sender_phone, m.quoted_id, m.quoted_sender, m.quoted_body, m.reaction, m.is_starred, m.file_name, m.file_size, m.mime_type, m.duration_s, m.is_view_once, m.expires_at
+            "SELECT m.account_id, m.message_id, m.chat_id, m.direction, m.msg_type, m.body, m.media_ref, m.ack, m.timestamp, m.is_edited, m.is_revoked, m.sender_jid, m.sender_name, m.sender_phone, m.quoted_id, m.quoted_sender, m.quoted_body, m.reaction, m.is_starred, m.file_name, m.file_size, m.mime_type, m.duration_s, m.is_view_once, m.expires_at, m.is_forwarded, m.forwarding_score, m.pinned_until
              FROM messages_fts f
              INNER JOIN messages m ON m.account_id = f.account_id AND m.message_id = f.message_id
              LEFT JOIN chats c ON c.account_id = m.account_id AND c.chat_id = m.chat_id

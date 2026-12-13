@@ -217,6 +217,16 @@ pub struct MessageDto {
     pub is_view_once: bool,
     #[serde(rename = "expiresAt", default)]
     pub expires_at: Option<i64>,
+    #[serde(rename = "isEdited", default)]
+    pub is_edited: bool,
+    #[serde(rename = "isRevoked", default)]
+    pub is_revoked: bool,
+    #[serde(rename = "isForwarded", default)]
+    pub is_forwarded: bool,
+    #[serde(rename = "forwardingScore", default)]
+    pub forwarding_score: i64,
+    #[serde(rename = "pinnedUntil", default)]
+    pub pinned_until: Option<i64>,
 }
 
 impl MessageDto {
@@ -241,8 +251,8 @@ impl MessageDto {
             media_ref: self.media_ref.filter(|s| !s.is_empty()),
             ack: self.ack.unwrap_or(0),
             timestamp: self.timestamp.unwrap_or(0),
-            is_edited: false,
-            is_revoked: false,
+            is_edited: self.is_edited,
+            is_revoked: self.is_revoked,
             sender_jid: sender_jid.clone(),
             sender_name: self.sender_name.filter(|s| !s.trim().is_empty()).map(|s| {
                 let sender = sender_jid.as_deref().unwrap_or("");
@@ -285,6 +295,9 @@ impl MessageDto {
             duration_s: self.duration_s,
             is_view_once: self.is_view_once,
             expires_at: self.expires_at.filter(|ts| *ts > 0),
+            is_forwarded: self.is_forwarded || self.forwarding_score > 0,
+            forwarding_score: self.forwarding_score.max(0),
+            pinned_until: self.pinned_until.filter(|ts| *ts > 0),
         }
     }
 }
@@ -555,6 +568,14 @@ mod tests {
             .into_domain("acc");
         assert_eq!(chat.name, "Pengguna WhatsApp");
         assert_eq!(chat.phone, None);
+    }
+
+    #[test]
+    fn message_ops_fields_parse() {
+        let json = r#"{"id":"m1","from":"6281@s.whatsapp.net","fromMe":true,"body":"x","isEdited":true,"isForwarded":true,"forwardingScore":3,"pinnedUntil":9999}"#;
+        let msg = serde_json::from_str::<MessageDto>(json).unwrap().into_domain("acc", "6281@s.whatsapp.net");
+        assert!(msg.is_edited && msg.is_forwarded && msg.forwarding_score == 3);
+        assert_eq!(msg.pinned_until, Some(9999));
     }
 
     #[test]

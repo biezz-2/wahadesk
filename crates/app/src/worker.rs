@@ -4028,38 +4028,107 @@ async fn handle_waha_ws_event<F>(
             }
         }
         "message.edited" => {
-            if let Ok(dto) = serde_json::from_value::<MessageDto>(env.payload) {
-                let mut msg = dto.into_domain(&account_id, "unknown");
-                msg.is_edited = true;
-                if matches!(
-                    storage
-                        .process_message_mutation_tx(&account_id, &event_id, now_ts, &msg)
-                        .await,
-                    Ok(true)
-                ) {
-                    emit(AppEvent::IncomingMessage {
-                        account_id,
-                        chat_id: msg.chat_id.clone(),
-                        message: msg,
-                    });
+            // payload.id = id AKSI, editedMessageId = id asli (jangan
+            // parse sebagai MessageDto: itu membuat bubble hantu).
+            if let Some(ev) = crate::message_ops::parse_edited_payload(&env.payload) {
+                let dedupe = format!("message.edited:{}", ev.action_id);
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                    && matches!(
+                        storage
+                            .apply_message_edit(&account_id, &ev.edited_message_id, &ev.body)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    if let Ok(Some(msg)) =
+                        storage.get_message(&account_id, &ev.edited_message_id).await
+                    {
+                        emit(AppEvent::IncomingMessage {
+                            account_id,
+                            chat_id: msg.chat_id.clone(),
+                            message: msg,
+                        });
+                    }
                 }
             }
         }
         "message.revoked" => {
-            if let Ok(dto) = serde_json::from_value::<MessageDto>(env.payload) {
-                let mut msg = dto.into_domain(&account_id, "unknown");
-                msg.is_revoked = true;
-                if matches!(
-                    storage
-                        .process_message_mutation_tx(&account_id, &event_id, now_ts, &msg)
-                        .await,
-                    Ok(true)
-                ) {
-                    emit(AppEvent::IncomingMessage {
-                        account_id,
-                        chat_id: msg.chat_id.clone(),
-                        message: msg,
-                    });
+            // revokedMessageId = id asli, after.id = id aksi.
+            if let Some(ev) = crate::message_ops::parse_revoked_payload(&env.payload) {
+                let dedupe = format!("message.revoked:{}", ev.action_id);
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                    && matches!(
+                        storage
+                            .apply_message_revoke(&account_id, &ev.revoked_message_id)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    if let Ok(Some(msg)) =
+                        storage.get_message(&account_id, &ev.revoked_message_id).await
+                    {
+                        emit(AppEvent::IncomingMessage {
+                            account_id,
+                            chat_id: msg.chat_id.clone(),
+                            message: msg,
+                        });
+                    }
+                }
+            }
+        }
+        "message.pinned" => {
+            if let Some(ev) = crate::message_ops::parse_pinned_payload(&env.payload) {
+                let dedupe = format!("message.pinned:{}:{:?}", ev.action_id, ev.pinned_until);
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                    && matches!(
+                        storage
+                            .set_message_pinned(&account_id, &ev.message_id, ev.pinned_until)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    if let Ok(Some(msg)) = storage.get_message(&account_id, &ev.message_id).await
+                    {
+                        emit(AppEvent::IncomingMessage {
+                            account_id,
+                            chat_id: msg.chat_id.clone(),
+                            message: msg,
+                        });
+                    }
+                }
+            }
+        }
+        "message.delete_for_me" => {
+            // Hapus-untuk-saya dari perangkat lain (app-state embedded):
+            // sembunyikan lokal persisten, bukan revoke.
+            let mid = env
+                .payload
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let chat_id = env
+                .payload
+                .get("chatId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if !mid.is_empty() {
+                let dedupe = format!("message.delete_for_me:{mid}");
+                if matches!(storage.mark_event_seen(&account_id, &dedupe, now_ts).await, Ok(true))
+                {
+                    let _ = storage.hide_messages_local(&account_id, &[mid]).await;
+                    if !chat_id.is_empty() {
+                        if let Ok(fresh) = storage.list_messages(&account_id, &chat_id, 50, 0).await
+                        {
+                            emit(AppEvent::MessagesLoaded {
+                                account_id,
+                                chat_id,
+                                messages: fresh,
+                                from_cache: false,
+                            });
+                        }
+                    }
                 }
             }
         }
