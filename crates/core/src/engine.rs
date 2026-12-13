@@ -1,4 +1,6 @@
-use crate::models::{CommunitySummary, GroupMetadata};
+use crate::models::{
+    BlockedContact, CommunitySummary, CreatedChannel, GroupMetadata, GroupSettingsUpdate,
+};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
@@ -25,6 +27,26 @@ pub struct EngineCapabilities {
     /// Arsip via endpoint resmi WAHA POST .../chats/{id}/archive.
     #[serde(default)]
     pub archive_remote: bool,
+    /// Blokir/buka blokir kontak (UpdateBlocklist whatsmeow; WAHA resmi
+    /// POST /api/{session}/contacts/{id}/block|unblock).
+    #[serde(default)]
+    pub block_contact: bool,
+    #[serde(default)]
+    pub blocked_list: bool,
+    /// Laporkan: tidak ada API whatsmeow/WAHA, selalu false saat ini.
+    #[serde(default)]
+    pub report_contact: bool,
+    #[serde(default)]
+    pub create_group: bool,
+    #[serde(default)]
+    pub create_community: bool,
+    #[serde(default)]
+    pub create_channel: bool,
+    #[serde(default)]
+    pub join_group_link: bool,
+    /// Admin grup: peserta/nama/deskripsi/foto/pengaturan/tautan.
+    #[serde(default)]
+    pub group_admin: bool,
 }
 
 impl EngineCapabilities {
@@ -45,6 +67,14 @@ impl EngineCapabilities {
             presence: true,
             typing: true,
             archive_remote: false,
+            block_contact: true,
+            blocked_list: true,
+            report_contact: false,
+            create_group: true,
+            create_community: true,
+            create_channel: true,
+            join_group_link: true,
+            group_admin: true,
         }
     }
 
@@ -73,6 +103,18 @@ impl EngineCapabilities {
             presence: true,
             typing: true,
             archive_remote: true,
+            // WAHA resmi terverifikasi (swagger waha.devlike.pro):
+            // block/unblock kontak dan buat saluran. Sisanya belum
+            // terverifikasi bentuk payload-nya di WAHA Remote, jadi
+            // jujur false (UI nonaktif beralasan, bukan gagal senyap).
+            block_contact: true,
+            blocked_list: false,
+            report_contact: false,
+            create_group: false,
+            create_community: false,
+            create_channel: true,
+            join_group_link: false,
+            group_admin: false,
         }
     }
 
@@ -168,6 +210,75 @@ pub trait EngineBackend: Send + Sync {
         &'a self,
         session: &'a str,
         payload: StatusPostPayload,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
+    fn set_contact_blocked<'a>(
+        &'a self,
+        session: &'a str,
+        contact_jid: &'a str,
+        blocked: bool,
+    ) -> BoxFuture<'a, Result<Vec<BlockedContact>, String>>;
+
+    fn list_blocked_contacts<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<BlockedContact>, String>>;
+
+    fn create_group<'a>(
+        &'a self,
+        session: &'a str,
+        name: &'a str,
+        participants: &'a [String],
+        description: &'a str,
+        community_jid: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>>;
+
+    fn create_community<'a>(
+        &'a self,
+        session: &'a str,
+        name: &'a str,
+        description: &'a str,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>>;
+
+    fn create_channel<'a>(
+        &'a self,
+        session: &'a str,
+        name: &'a str,
+        description: &'a str,
+    ) -> BoxFuture<'a, Result<CreatedChannel, String>>;
+
+    fn group_invite_info<'a>(
+        &'a self,
+        session: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>>;
+
+    fn join_group_with_link<'a>(
+        &'a self,
+        session: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>>;
+
+    fn update_group_participants<'a>(
+        &'a self,
+        session: &'a str,
+        group_jid: &'a str,
+        action: &'a str,
+        participants: &'a [String],
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn update_group_settings<'a>(
+        &'a self,
+        session: &'a str,
+        group_jid: &'a str,
+        settings: &'a GroupSettingsUpdate,
+    ) -> BoxFuture<'a, Result<GroupMetadata, String>>;
+
+    fn group_invite_link<'a>(
+        &'a self,
+        session: &'a str,
+        group_jid: &'a str,
+        reset: bool,
     ) -> BoxFuture<'a, Result<String, String>>;
 
     fn sync_chat_state<'a>(
