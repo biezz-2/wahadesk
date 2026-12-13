@@ -1,4 +1,5 @@
 mod app_state;
+mod assistant_summary;
 mod demo;
 mod embedded_engine;
 mod headless_screenshot;

@@ -182,18 +182,79 @@ pub fn validate_provider_url(raw: &str) -> Result<String, ProviderError> {
         return Err(ProviderError::InvalidUrl("Base URL kosong".into()));
     }
     let parsed = Url::parse(trimmed).map_err(|e| ProviderError::InvalidUrl(e.to_string()))?;
+    // Kredensial/query/fragment di URL rawan bocor ke log dan riwayat;
+    // API key hanya boleh lewat header Authorization / x-api-key.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ProviderError::InvalidUrl(
+            "Base URL tidak boleh memuat nama pengguna/kata sandi; isi API key di kolom API Key"
+                .into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ProviderError::InvalidUrl(
+            "Base URL tidak boleh memuat query (?...) atau fragment (#...)".into(),
+        ));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| ProviderError::InvalidUrl("Host tidak ditemukan".into()))?;
     let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
     match parsed.scheme() {
-        "https" => Ok(trimmed.to_string()),
-        "http" if is_loopback => Ok(trimmed.to_string()),
+        "https" => Ok(trimmed.trim_end_matches('/').to_string()),
+        "http" if is_loopback => Ok(trimmed.trim_end_matches('/').to_string()),
         "http" => Err(ProviderError::InsecureUrl),
         other => Err(ProviderError::InvalidUrl(format!(
             "Skema '{other}' tidak didukung; gunakan https://"
         ))),
     }
+}
+
+/// `true` bila base URL menunjuk runtime lokal (Ollama/LM Studio/dll.)
+/// yang lazimnya tidak membutuhkan API key.
+pub fn is_loopback_provider_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .map(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        .unwrap_or(false)
+}
+
+impl ProviderConfig {
+    /// Syarat provider boleh dipakai mengirim isi chat: URL valid, model
+    /// terisi, persetujuan privasi tercatat, dan API key tersedia
+    /// (kecuali runtime loopback lokal yang memang tanpa key).
+    /// Pesan galat siap ditampilkan ke pengguna.
+    pub fn validate_for_use(&self, secret: &ProviderSecret) -> Result<(), String> {
+        validate_provider_url(&self.base_url).map_err(|e| e.to_string())?;
+        if self.model.trim().is_empty() {
+            return Err("Nama model provider belum diisi di Setelan Asisten.".into());
+        }
+        if self.consented_at.is_none() {
+            return Err(
+                "Persetujuan privasi provider belum tercatat; simpan ulang penyedia di Setelan Asisten."
+                    .into(),
+            );
+        }
+        if secret.is_empty() && !is_loopback_provider_url(&self.base_url) {
+            return Err(
+                "API key provider belum tersimpan di Windows Credential Manager; isi di Setelan Asisten."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Menghapus kemunculan API key dari teks galat provider sebelum teks itu
+/// ditampilkan/disimpan, lalu memotongnya. Provider yang memantulkan key
+/// di body galat tidak boleh membocorkannya ke UI atau log.
+pub(crate) fn scrub_secret_from_error(text: &str, secret: &ProviderSecret) -> String {
+    let cleaned = if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret.expose(), "[REDACTED]")
+    };
+    cleaned.chars().take(400).collect()
 }
 
 /// F8-04: Persists API key ONLY into Windows Credential Manager / OS Keyring (never SQLite).
@@ -209,6 +270,14 @@ pub fn load_provider_api_key(secret_ref: &str) -> Result<ProviderSecret, Provide
     store
         .load_secret(secret_ref)
         .map(ProviderSecret::new)
+        .map_err(|e| ProviderError::Keyring(e.to_string()))
+}
+
+/// Menghapus API key provider dari Windows Credential Manager / OS Keyring.
+pub fn delete_provider_api_key(secret_ref: &str) -> Result<(), ProviderError> {
+    let store = KeyringStore::new();
+    store
+        .delete_secret(secret_ref)
         .map_err(|e| ProviderError::Keyring(e.to_string()))
 }
 
@@ -331,7 +400,7 @@ pub trait Provider: Send + Sync {
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, ProviderError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(timeout_secs.clamp(5, 300)))
+        .timeout(Duration::from_secs(timeout_secs.clamp(1, 300)))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| ProviderError::Http(e.to_string()))
@@ -467,12 +536,16 @@ impl Provider for OpenAiProvider {
                 let err_body = resp.text().await.unwrap_or_default();
                 return Err(ProviderError::ApiStatus {
                     status,
-                    body: err_body.chars().take(400).collect(),
+                    body: scrub_secret_from_error(&err_body, &self.secret),
                 });
             }
 
             let mut stream = resp.bytes_stream();
             let mut buffer = String::new();
+            // Salinan mentah terbatas untuk provider yang mengabaikan
+            // stream=true dan membalas JSON biasa (bukan SSE).
+            let mut raw_all = String::new();
+            let mut saw_sse_data = false;
             let mut full_text = String::new();
             let mut tool_acc: BTreeMap<usize, ToolCallRequest> = BTreeMap::new();
             let mut stop_reason: Option<String> = None;
@@ -481,14 +554,30 @@ impl Provider for OpenAiProvider {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(ProviderError::Cancelled);
                 }
-                let chunk = chunk_res.map_err(|e| ProviderError::Http(e.to_string()))?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                let chunk = chunk_res.map_err(|e| {
+                    if e.is_timeout() {
+                        ProviderError::Timeout
+                    } else {
+                        ProviderError::Http(scrub_secret_from_error(
+                            &e.to_string(),
+                            &self.secret,
+                        ))
+                    }
+                })?;
+                let chunk_text = String::from_utf8_lossy(&chunk);
+                if raw_all.len() < 1_048_576 {
+                    raw_all.push_str(&chunk_text);
+                }
+                buffer.push_str(&chunk_text);
 
                 while let Some(nl_pos) = buffer.find('\n') {
                     let line = buffer[..nl_pos].trim().to_string();
                     buffer.drain(..=nl_pos);
                     if line.is_empty() || line.starts_with(':') {
                         continue;
+                    }
+                    if line.starts_with("data:") {
+                        saw_sse_data = true;
                     }
                     let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
                         continue;
@@ -555,6 +644,47 @@ impl Provider for OpenAiProvider {
                 }
             }
 
+            if !saw_sse_data && full_text.is_empty() && tool_acc.is_empty() {
+                // Bukan SSE: coba tafsirkan sebagai JSON chat completion
+                // biasa; selain itu ini galat parse yang jujur, bukan
+                // jawaban kosong yang senyap.
+                let raw = raw_all.trim();
+                if !raw.is_empty() {
+                    let val: Value = serde_json::from_str(raw).map_err(|e| {
+                        ProviderError::Parse(format!(
+                            "respons provider bukan SSE maupun JSON valid: {e}"
+                        ))
+                    })?;
+                    if let Some(content) = val
+                        .get("choices")
+                        .and_then(|c| c.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|c| c.get("message"))
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                    {
+                        full_text = content.to_string();
+                        if let Some(ref tx) = delta_tx {
+                            let _ = tx.send(StreamDelta::Text(full_text.clone()));
+                        }
+                    } else if let Some(err_msg) = val
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                    {
+                        return Err(ProviderError::ApiStatus {
+                            status: 200,
+                            body: scrub_secret_from_error(err_msg, &self.secret),
+                        });
+                    } else {
+                        return Err(ProviderError::Parse(
+                            "respons JSON provider tidak memuat choices[0].message.content"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+
             let tool_calls: Vec<ToolCallRequest> = tool_acc.into_values().collect();
             let est_tokens = ((full_text.len()
                 + tool_calls
@@ -588,7 +718,10 @@ impl Provider for OpenAiProvider {
             let status = resp.status().as_u16();
             if !(200..300).contains(&status) {
                 let body = resp.text().await.unwrap_or_default();
-                return Err(ProviderError::ApiStatus { status, body });
+                return Err(ProviderError::ApiStatus {
+                    status,
+                    body: scrub_secret_from_error(&body, &self.secret),
+                });
             }
             let val: Value = resp
                 .json()
@@ -768,7 +901,7 @@ impl Provider for AnthropicProvider {
                 let err_body = resp.text().await.unwrap_or_default();
                 return Err(ProviderError::ApiStatus {
                     status,
-                    body: err_body.chars().take(400).collect(),
+                    body: scrub_secret_from_error(&err_body, &self.secret),
                 });
             }
 
@@ -910,7 +1043,10 @@ impl Provider for AnthropicProvider {
             let status = resp.status().as_u16();
             if !(200..300).contains(&status) {
                 let body = resp.text().await.unwrap_or_default();
-                return Err(ProviderError::ApiStatus { status, body });
+                return Err(ProviderError::ApiStatus {
+                    status,
+                    body: scrub_secret_from_error(&body, &self.secret),
+                });
             }
             let val: Value = resp
                 .json()
@@ -942,12 +1078,40 @@ pub fn build_provider(
     }
 }
 
-/// F8-03: Verifies authentication, SSE streaming, and one trial tool call.
+/// F8-03: Verifies authentication (GET /models bila tersedia), SSE
+/// streaming, and one trial tool call. Hanya dipanggil saat pengguna
+/// menekan tombol tes; tidak ada isi chat yang dikirim, hanya probe kecil.
 /// If the model responds with text only (no tool calling), returns `supports_tools = false` ("chat saja").
 pub async fn test_provider_connection(
     provider: &dyn Provider,
 ) -> Result<ConnectionCheckReport, ProviderError> {
     let endpoint_url = provider.config().resolved_endpoint_url()?;
+    // 1) GET /models: cek autentikasi + keberadaan model tanpa biaya token
+    //    chat. Provider tanpa endpoint /models (404/405) lanjut ke probe
+    //    chat; galat auth (401/403) langsung dilaporkan apa adanya.
+    let models_note = match provider.list_models().await {
+        Ok(models) => {
+            let wanted = provider.config().model.trim();
+            if models.iter().any(|m| m == wanted) {
+                Some(format!(
+                    "GET /models OK ({} model, '{wanted}' tersedia).",
+                    models.len()
+                ))
+            } else if models.is_empty() {
+                Some("GET /models OK (daftar model kosong).".to_string())
+            } else {
+                Some(format!(
+                    "GET /models OK ({} model), tetapi '{wanted}' tidak terlihat di daftar; periksa nama model.",
+                    models.len()
+                ))
+            }
+        }
+        Err(ProviderError::ApiStatus { status: 404 | 405, .. }) => {
+            Some("Endpoint /models tidak tersedia di provider ini; lanjut probe chat.".to_string())
+        }
+        Err(e) => return Err(e),
+    };
+    // 2) Probe chat completion kecil untuk streaming + tool calling.
     let probe_tool = ToolDefinition {
         name: "ping_probe".to_string(),
         description: "Test tool calling capability. Always call this tool with {\"ok\": true}."
@@ -974,10 +1138,14 @@ pub async fn test_provider_connection(
     }
     let supports_tools = !turn.tool_calls.is_empty();
     let streaming_ok = got_stream_event || !turn.text.is_empty() || supports_tools;
-    let message = if supports_tools {
-        "Terhubung penuh (autentikasi, streaming, dan tool calling berfungsi).".to_string()
+    let probe_message = if supports_tools {
+        "Terhubung penuh (autentikasi, streaming, dan tool calling berfungsi)."
     } else {
-        "Terhubung dalam mode chat saja (model tidak memanggil tool pada uji coba).".to_string()
+        "Terhubung dalam mode chat saja (model tidak memanggil tool pada uji coba)."
+    };
+    let message = match models_note {
+        Some(note) => format!("{note} {probe_message}"),
+        None => probe_message.to_string(),
     };
     Ok(ConnectionCheckReport {
         endpoint_url,
