@@ -56,6 +56,8 @@ pub struct CreateDialogState {
     pub selected: HashSet<String>,
     pub join_code: String,
     pub preview: Option<GroupMetadata>,
+    /// Grup baru di dalam komunitas ini (dari "+ Tambah grup").
+    pub community_jid: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -69,6 +71,7 @@ impl CreateDialogState {
             selected: HashSet::new(),
             join_code: String::new(),
             preview: None,
+            community_jid: None,
             busy: false,
             error: None,
         }
@@ -130,6 +133,14 @@ pub fn render_create_dialog(
                             .desired_width(f32::INFINITY),
                     );
                     if state.kind == CreateKind::Group {
+                        if state.community_jid.is_some() {
+                            ui.add_space(8.0);
+                            ui.label(rich_regular(
+                                "Grup baru akan dibuat di dalam komunitas ini.",
+                                12.0,
+                                TEXT_SECONDARY,
+                            ));
+                        }
                         ui.add_space(10.0);
                         ui.label(rich_medium(
                             format!("Tambah anggota ({})", state.selected.len()),
@@ -356,6 +367,17 @@ pub fn render_group_admin_section(
                 .hint_text("C:\\...\\foto.jpg")
                 .desired_width((ui.available_width() - 170.0).max(80.0)),
         );
+        if ui
+            .add_enabled(enabled, egui::Button::new("Pilih berkas foto…"))
+            .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Gambar JPEG", &["jpg", "jpeg"])
+                .pick_file()
+            {
+                state.photo_path = path.to_string_lossy().into_owned();
+            }
+        }
         if ui
             .add_enabled(
                 enabled && !state.photo_path.trim().is_empty(),

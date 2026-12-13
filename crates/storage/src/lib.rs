@@ -2414,6 +2414,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocked_contacts_cache_round_trip_and_replace() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage
+            .upsert_instance(&sample_instance("inst-1"))
+            .await
+            .unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        let kontak = vec![
+            wahadesk_core::BlockedContact {
+                jid: "6281200000001@s.whatsapp.net".into(),
+                name: "Contoh Satu".into(),
+                phone: "+62 812-0000-0001".into(),
+                blocked: true,
+            },
+            wahadesk_core::BlockedContact {
+                jid: "6281200000002@s.whatsapp.net".into(),
+                name: String::new(),
+                phone: "+62 812-0000-0002".into(),
+                blocked: true,
+            },
+        ];
+        storage
+            .replace_blocked_contacts("acc-1", &kontak)
+            .await
+            .unwrap();
+        let listed = storage.list_blocked_contacts("acc-1").await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|c| c.jid == "6281200000001@s.whatsapp.net"));
+        assert!(listed.iter().all(|c| c.blocked));
+        // Replace mengosongkan yang lama (buka blokir semua).
+        storage.replace_blocked_contacts("acc-1", &[]).await.unwrap();
+        assert!(storage
+            .list_blocked_contacts("acc-1")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn duplicate_me_id_across_instances_is_blocked() {
         let storage = Storage::open_in_memory().await.unwrap();
         storage

@@ -470,6 +470,11 @@ impl WahaDeskApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                if ui.button("Saluran baru").clicked() {
+                                                    self.open_create_dialog(
+                                                        crate::ui::groups_admin::CreateKind::Channel,
+                                                    );
+                                                }
                                                 if icon_button(
                                                     ui,
                                                     Icon::Refresh,

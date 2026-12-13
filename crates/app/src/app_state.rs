@@ -1331,6 +1331,14 @@ impl WahaDeskApp {
             }
             self.labels_account_id = Some(account_id.clone());
             reload_labels_for = Some(account_id.clone());
+            // Daftar blokir akun ini agar status blokir di info kontak
+            // benar tanpa membuka dialog daftar terblokir dulu.
+            self.blocked_contacts.clear();
+            if let AppRuntime::Live(tx) = &self.runtime {
+                let _ = tx.cmd_tx.send(AppCommand::LoadBlockedContacts {
+                    account_id: account_id.clone(),
+                });
+            }
         }
         // Chat baru (live): tandai sebagai tujuan buka agar MessagesLoaded
         // untuk chat itu boleh diterapkan; event latar lain tidak boleh
@@ -4431,6 +4439,12 @@ impl WahaDeskApp {
                 crate::ui::communities_view::CommunitiesAction::CreateCommunity => {
                     self.open_create_dialog(crate::ui::groups_admin::CreateKind::Community);
                 }
+                crate::ui::communities_view::CommunitiesAction::CreateGroupInCommunity(cjid) => {
+                    self.open_create_dialog(crate::ui::groups_admin::CreateKind::Group);
+                    if let Some(dialog) = self.create_dialog.as_mut() {
+                        dialog.community_jid = Some(cjid);
+                    }
+                }
                 crate::ui::communities_view::CommunitiesAction::None => {}
             }
         } else {
@@ -7264,7 +7278,7 @@ impl WahaDeskApp {
                             name: dlg.name.trim().to_string(),
                             participants: dlg.selected.iter().cloned().collect(),
                             description: dlg.description.trim().to_string(),
-                            community_jid: None,
+                            community_jid: dlg.community_jid.clone(),
                         },
                         CreateKind::Community => AppCommand::CreateCommunity {
                             account_id: acc_id,
