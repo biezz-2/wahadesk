@@ -101,6 +101,13 @@ func (e *Engine) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"calls_video_1to1":        false,
 		"calls_group":             false,
 		"remote_waha":             false,
+		"presence":                false,
+		"typing":                  false,
+		"archive_remote":          false,
+		"status_list":             true,
+		"channels":                true,
+		"contacts":                false,
+		"star_sync":               true,
 		"sticker_sync":            true,
 		"sticker_installed_packs": false,
 	})
