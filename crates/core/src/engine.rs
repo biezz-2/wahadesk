@@ -51,6 +51,10 @@ pub struct EngineCapabilities {
     /// selalu mengeksposnya; None = tidak diketahui, bukan tebakan).
     #[serde(default)]
     pub server_version: Option<String>,
+    /// Kode pairing 8 karakter: embedded via whatsmeow PairPhone,
+    /// WAHA Remote via endpoint resmi auth/request-code.
+    #[serde(default)]
+    pub pairing_code: bool,
 }
 
 impl EngineCapabilities {
@@ -81,6 +85,7 @@ impl EngineCapabilities {
             star_sync: true,
             engine_name: Some("EMBEDDED-WHATSMEOW".into()),
             server_version: None,
+            pairing_code: true,
         }
     }
 
@@ -113,6 +118,7 @@ impl EngineCapabilities {
             presence: true,
             typing: true,
             archive_remote: false,
+            pairing_code: true,
             // Tidak ada API daftar status / library stiker resmi.
             status_list: false,
             sticker_sync: false,

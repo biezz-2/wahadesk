@@ -332,7 +332,7 @@ async fn auth_qr_pairing_start_and_capabilities_noweb() {
         .request_pairing_code("default", "+62 812-3456-7890")
         .await
         .unwrap();
-    assert_eq!(code, "ABCD-1234");
+    assert_eq!(code.code, "ABCD-1234");
     assert_eq!(
         mock.find("POST", "/api/default/auth/request-code").body["phoneNumber"],
         "6281234567890"

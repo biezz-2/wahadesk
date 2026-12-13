@@ -3,9 +3,9 @@ use eframe::egui;
 use crate::app_state::{PageLoadState, WahaDeskApp};
 use crate::theme::{
     font_bold, font_medium, font_regular, rich_bold, rich_medium, rich_regular, ACCENT_BLUE,
-    ACCENT_DANGER, ACCENT_GREEN, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED,
-    BG_HOVER_SUBTLE, BG_INPUT, BG_NAV_RAIL, BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT,
-    BORDER_SUBTLE, ICON_MUTED, TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_DANGER, ACCENT_GREEN, ACTIVE_PILL_BG, ACTIVE_PILL_TEXT, BG_ELEVATED, BG_HOVER_SUBTLE,
+    BG_INPUT, BG_NAV_RAIL, BG_POPOVER, BG_SURFACE, BORDER_DIVIDER_SOFT, BORDER_SUBTLE, ICON_MUTED,
+    TEXT_BRIGHT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::anim::{
     anim_bool, anim_hover, fade, lerp_color, popover_alpha, DUR_POPOVER, DUR_POPOVER_EXIT, DUR_TAB,
@@ -471,12 +471,9 @@ impl WahaDeskApp {
                                         .count();
                                     ui.label(rich_regular(
                                         if channel_total > 0 {
-                                            format!(
-                                                "{channel_total} saluran yang Anda ikuti"
-                                            )
+                                            format!("{channel_total} saluran yang Anda ikuti")
                                         } else {
-                                            "Pembaruan saluran WhatsApp yang Anda ikuti"
-                                                .to_string()
+                                            "Pembaruan saluran WhatsApp yang Anda ikuti".to_string()
                                         },
                                         12.0,
                                         TEXT_SECONDARY,
@@ -648,7 +645,9 @@ impl WahaDeskApp {
                             NavTab::Communities => !c.is_archived && c.chat_id.ends_with("@g.us"),
                             _ => match self.chat_filter {
                                 ChatFilter::All => !c.is_archived && !is_channel,
-                                ChatFilter::Unread => !c.is_archived && !is_channel && c.unread_count > 0,
+                                ChatFilter::Unread => {
+                                    !c.is_archived && !is_channel && c.unread_count > 0
+                                }
                                 ChatFilter::Favorites => {
                                     !c.is_archived
                                         && !is_channel
@@ -691,7 +690,16 @@ impl WahaDeskApp {
                 // Reserve bottom 64px ONLY when F4-18 Status Banner is visible
                 let banner_visible =
                     should_show_status_banner(&self.engine_health, self.unhealthy_since, now_secs);
-                let banner_reserve = if banner_visible { 68.0 } else { 0.0 };
+                let pagination_reserve = if self.chats_total.is_some()
+                    || self.chats_has_more
+                    || self.chats_loading_more
+                    || self.chats_load_more_error.is_some()
+                {
+                    30.0
+                } else {
+                    0.0
+                };
+                let banner_reserve = if banner_visible { 68.0 } else { 0.0 } + pagination_reserve;
                 let list_h = (ui.available_height() - banner_reserve).max(120.0);
 
                 if visible_indices.is_empty()
@@ -803,7 +811,7 @@ impl WahaDeskApp {
                         TEXT_SECONDARY,
                     );
                 }
-                egui::ScrollArea::vertical()
+                let chat_scroll_out = egui::ScrollArea::vertical()
                     // Ganti tab/filter/label = scroll kembali ke atas.
                     .id_salt(format!(
                         "virtual_chat_list_{:?}_{:?}_{}",
@@ -1187,6 +1195,90 @@ impl WahaDeskApp {
                         }
                     });
                 ui.spacing_mut().item_spacing = prev_item_spacing;
+
+                // Paginasi daftar chat: muat halaman berikut saat
+                // mendekati bawah + label total/loading jujur.
+                {
+                    let near_bottom = chat_scroll_out.content_size.y
+                        - chat_scroll_out.state.offset.y
+                        - chat_scroll_out.inner_rect.height()
+                        < 500.0;
+                    let can_load_more = self.nav_tab == NavTab::Chats
+                        && self.chat_filter == ChatFilter::All
+                        && self.search_query.trim().is_empty()
+                        && self.selected_label.is_none()
+                        && self.chats_has_more
+                        && !self.chats_loading_more;
+                    if near_bottom && can_load_more {
+                        if let Some(acc_id) = self.selected_account_id.clone() {
+                            self.chats_loading_more = true;
+                            self.chats_load_more_error = None;
+                            let offset = if self.chats_next_offset > 0 {
+                                self.chats_next_offset
+                            } else {
+                                self.chats.len()
+                            };
+                            self.send_cmd(AppCommand::LoadMoreChats {
+                                account_id: acc_id,
+                                offset,
+                            });
+                        }
+                    }
+                    if self.chats_loading_more
+                        || self.chats_load_more_error.is_some()
+                        || self.chats_total.is_some()
+                    {
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            if self.chats_loading_more {
+                                ui.spinner();
+                                ui.label(rich_regular(
+                                    "Memuat chat berikutnya...",
+                                    12.0,
+                                    TEXT_SECONDARY,
+                                ));
+                            } else if let Some(err) = self.chats_load_more_error.clone() {
+                                ui.label(rich_regular(
+                                    format!("Gagal memuat chat berikutnya: {err}"),
+                                    12.0,
+                                    ACCENT_DANGER,
+                                ));
+                                if ui.small_button("Coba lagi").clicked() {
+                                    if let Some(acc_id) = self.selected_account_id.clone() {
+                                        self.chats_loading_more = true;
+                                        self.chats_load_more_error = None;
+                                        let offset = if self.chats_next_offset > 0 {
+                                            self.chats_next_offset
+                                        } else {
+                                            self.chats.len()
+                                        };
+                                        self.send_cmd(AppCommand::LoadMoreChats {
+                                            account_id: acc_id,
+                                            offset,
+                                        });
+                                    }
+                                }
+                            } else if let Some(total) = self.chats_total {
+                                let hint = if self.chats_has_more {
+                                    " - gulir ke bawah untuk memuat lagi"
+                                } else {
+                                    ""
+                                };
+                                ui.label(rich_regular(
+                                    format!(
+                                        "Menampilkan {} dari {} chat{}",
+                                        visible_indices.len(),
+                                        total,
+                                        hint
+                                    ),
+                                    12.0,
+                                    TEXT_SECONDARY,
+                                ));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
 
                 // F4-18: Bottom Status Banner pinned at foot of Column 2 (ONLY when unhealthy)
                 if banner_visible {

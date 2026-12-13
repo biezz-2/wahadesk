@@ -82,6 +82,78 @@ pub enum SendOutcome {
     ReadOnly403,
 }
 
+/// Kode pairing 8 karakter berkelompok XXXX-XXXX.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingCode {
+    pub code: String,
+    /// Sisa jendela login bila engine melaporkannya; WAHA Remote
+    /// resmi tidak melaporkannya (None = segera masukkan).
+    pub expires_in_secs: Option<u64>,
+}
+
+/// Satu halaman hasil paginasi + total/has-more dari header engine
+/// (X-Total-Count/X-Has-More). WAHA Remote tidak mengirim header
+/// itu: total None, has_more diturunkan dari halaman penuh.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total: Option<usize>,
+    pub has_more: bool,
+}
+
+fn page_meta(headers: &HeaderMap, returned: usize, limit: usize) -> (Option<usize>, bool) {
+    let total = headers
+        .get("x-total-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    let has_more = headers
+        .get("x-has-more")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(returned >= limit && limit > 0);
+    (total, has_more)
+}
+
+/// Normalisasi nomor pairing ke digit internasional (kode negara,
+/// tanpa awalan 0). Sama seperti validasi engine.
+pub fn normalize_pairing_phone(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let mut digits = String::new();
+    for (i, c) in raw.chars().enumerate() {
+        match c {
+            '0'..='9' => digits.push(c),
+            '+' if i == 0 => {}
+            ' ' | '-' | '(' | ')' | '.' => {}
+            _ => return Err("Nomor mengandung karakter tidak valid.".into()),
+        }
+    }
+    if digits.starts_with('0') {
+        return Err(
+            "Nomor harus format internasional dengan kode negara, tanpa awalan 0 (contoh +62...)."
+                .into(),
+        );
+    }
+    if digits.len() < 7 || digits.len() > 15 {
+        return Err("Panjang nomor internasional harus 7-15 digit termasuk kode negara.".into());
+    }
+    Ok(digits)
+}
+
+/// Kelompokkan kode pairing menjadi XXXX-XXXX.
+pub fn format_pairing_code(code: &str) -> String {
+    let clean: String = code
+        .trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if clean.len() == 8 {
+        format!("{}-{}", &clean[..4], &clean[4..])
+    } else {
+        clean
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadedMedia {
     pub bytes: Vec<u8>,
@@ -437,45 +509,6 @@ impl WahaClient {
         Ok(())
     }
 
-    /// Kode pairing nomor telepon (WAHA resmi saja):
-    /// `POST /api/{session}/auth/request-code {phoneNumber}`.
-    /// Engine tertanam belum mendukung -> Unsupported jujur.
-    pub async fn request_pairing_code(
-        &self,
-        session: &str,
-        phone_number: &str,
-    ) -> Result<String, WahaClientError> {
-        if !self.is_official_waha() {
-            return Err(unsupported(
-                "Kode pairing tidak didukung engine tertanam; gunakan QR.",
-            ));
-        }
-        let session = validate_session_name(session)?;
-        let digits: String = phone_number
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        if digits.len() < 8 {
-            return Err(WahaClientError::Build(
-                "Nomor telepon untuk kode pairing tidak valid.".into(),
-            ));
-        }
-        let value = self
-            .send_json(
-                reqwest::Method::POST,
-                &["api", session, "auth", "request-code"],
-                Some(serde_json::json!({ "phoneNumber": digits })),
-            )
-            .await?;
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&value).map_err(|e| WahaClientError::Decode(e.to_string()))?;
-        parsed
-            .get("code")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .ok_or_else(|| WahaClientError::Decode("Kode pairing kosong dari WAHA".into()))
-    }
-
     pub async fn logout_session(&self, session: &str) -> Result<(), WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
@@ -535,6 +568,72 @@ impl WahaClient {
             .ok_or_else(|| WahaClientError::Decode("QR payload kosong dari WAHA".into()))
     }
 
+    /// Minta kode pairing 8 karakter: POST /api/{session}/auth/request-code
+    /// (endpoint resmi WAHA; engine embedded memakai bentuk sama via
+    /// whatsmeow PairPhone). Server tanpa endpoint ini -> galat jujur
+    /// menyuruh memakai QR, bukan kode palsu.
+    pub async fn request_pairing_code(
+        &self,
+        session: &str,
+        phone: &str,
+    ) -> Result<PairingCode, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let phone = normalize_pairing_phone(phone).map_err(WahaClientError::Build)?;
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| WahaClientError::Build("Semaphore tertutup".into()))?;
+        let url = self.build_url(&["api", session, "auth", "request-code"], &[])?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers()?)
+            .json(&serde_json::json!({ "phoneNumber": phone }))
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let (buf, _headers) = match self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await {
+            Ok(v) => v,
+            Err(WahaClientError::HttpStatus { status, message })
+                if matches!(status, 404 | 405 | 422 | 501) =>
+            {
+                return Err(WahaClientError::HttpStatus {
+                    status,
+                    message: format!(
+                        "endpoint kode pairing (auth/request-code) tidak tersedia di server ini ({message}); gunakan kode QR"
+                    ),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        #[derive(serde::Deserialize)]
+        struct PairingDto {
+            code: Option<String>,
+            #[serde(rename = "expiresInSeconds")]
+            expires_in_seconds: Option<u64>,
+        }
+        let dto: PairingDto = serde_json::from_slice(&buf).map_err(|_| {
+            WahaClientError::Decode(
+                "server tidak mengembalikan kode pairing yang dapat dibaca; gunakan kode QR"
+                    .into(),
+            )
+        })?;
+        let code = dto
+            .code
+            .map(|c| format_pairing_code(&c))
+            .filter(|c| c.replace('-', "").len() == 8)
+            .ok_or_else(|| {
+                WahaClientError::Decode(
+                    "server tidak mengembalikan kode pairing 8 karakter; gunakan kode QR".into(),
+                )
+            })?;
+        Ok(PairingCode {
+            code,
+            expires_in_secs: dto.expires_in_seconds.filter(|s| *s > 0),
+        })
+    }
+
     pub async fn list_chats(
         &self,
         account_id: &str,
@@ -557,6 +656,21 @@ impl WahaClient {
         offset: usize,
         filter: Option<&str>,
     ) -> Result<Vec<Chat>, WahaClientError> {
+        Ok(self
+            .list_chats_page_total(account_id, session, limit, offset, filter)
+            .await?
+            .items)
+    }
+
+    /// Seperti list_chats_page + total/has-more dari header engine.
+    pub async fn list_chats_page_total(
+        &self,
+        account_id: &str,
+        session: &str,
+        limit: usize,
+        offset: usize,
+        filter: Option<&str>,
+    ) -> Result<Page<Chat>, WahaClientError> {
         let session = validate_session_name(session)?;
         let capped = limit.clamp(1, 200);
         if self.is_official_waha() {
@@ -621,11 +735,19 @@ impl WahaClient {
             .send()
             .await
             .map_err(map_reqwest_error)?;
-        let dtos: Vec<ChatOverviewDto> = self.read_bounded_json(resp).await?;
-        Ok(dtos
+        let (buf, headers) = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        let dtos: Vec<ChatOverviewDto> =
+            serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))?;
+        let items: Vec<Chat> = dtos
             .into_iter()
             .map(|d| d.into_domain(account_id))
-            .collect())
+            .collect();
+        let (total, has_more) = page_meta(&headers, items.len(), capped);
+        Ok(Page {
+            items,
+            total,
+            has_more,
+        })
     }
 
     /// Saluran yang diikuti/dimiliki. WAHA resmi:
@@ -661,6 +783,26 @@ impl WahaClient {
         limit: usize,
         since_ts: Option<i64>,
     ) -> Result<Vec<Message>, WahaClientError> {
+        Ok(self
+            .list_messages_page(account_id, session, chat_id, limit, since_ts, None, 0)
+            .await?
+            .items)
+    }
+
+    /// Satu halaman pesan. `before` = cursor (timestamp, message_id)
+    /// pesan tertua yang sudah dimuat (engine embedded, keyset);
+    /// `offset` untuk WAHA Remote resmi yang tidak mengenal cursor
+    /// kita. Keduanya tidak dipakai bersamaan oleh worker.
+    pub async fn list_messages_page(
+        &self,
+        account_id: &str,
+        session: &str,
+        chat_id: &str,
+        limit: usize,
+        since_ts: Option<i64>,
+        before: Option<(i64, &str)>,
+        offset: usize,
+    ) -> Result<Page<Message>, WahaClientError> {
         let session = validate_session_name(session)?;
         let _permit = self
             .limiter
@@ -677,6 +819,13 @@ impl WahaClient {
         if let Some(ts) = since_ts {
             query.push(("filter.timestamp.gte", ts.to_string()));
         }
+        if let Some((before_ts, before_id)) = before {
+            query.push(("before_ts", before_ts.to_string()));
+            query.push(("before_id", before_id.to_string()));
+        }
+        if offset > 0 {
+            query.push(("offset", offset.to_string()));
+        }
         let url = self.build_url(&["api", session, "chats", chat_id, "messages"], &query)?;
         let resp = self
             .http
@@ -685,11 +834,19 @@ impl WahaClient {
             .send()
             .await
             .map_err(map_reqwest_error)?;
-        let dtos: Vec<MessageDto> = self.read_bounded_json(resp).await?;
-        Ok(dtos
+        let (buf, headers) = self.read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await?;
+        let dtos: Vec<MessageDto> =
+            serde_json::from_slice(&buf).map_err(|e| WahaClientError::Decode(e.to_string()))?;
+        let items: Vec<Message> = dtos
             .into_iter()
             .map(|d| d.into_domain(account_id, chat_id))
-            .collect())
+            .collect();
+        let (total, has_more) = page_meta(&headers, items.len(), capped);
+        Ok(Page {
+            items,
+            total,
+            has_more,
+        })
     }
 
     pub async fn download_avatar(
@@ -2033,6 +2190,75 @@ mod tests {
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("super-secret-waha-key-123"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn pairing_phone_and_code_formatting() {
+        assert_eq!(
+            normalize_pairing_phone("+62 812-3456-7890").unwrap(),
+            "6281234567890"
+        );
+        assert!(normalize_pairing_phone("081234567890").is_err());
+        assert!(normalize_pairing_phone("123").is_err());
+        assert_eq!(format_pairing_code("abcd1234"), "ABCD-1234");
+        assert_eq!(format_pairing_code("ABCD-1234"), "ABCD-1234");
+    }
+
+    #[tokio::test]
+    async fn request_pairing_code_posts_phone_and_parses_code() {
+        let body = r#"{"code":"WXYZ-5678","expiresInSeconds":120}"#;
+        let resp = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = spawn_mock_http(resp.into_bytes()).await;
+        let client =
+            WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let pc = client
+            .request_pairing_code("default", "+62 812-3456-7890")
+            .await
+            .unwrap();
+        assert_eq!(pc.code, "WXYZ-5678");
+        assert_eq!(pc.expires_in_secs, Some(120));
+    }
+
+    #[tokio::test]
+    async fn request_pairing_code_remote_without_endpoint_is_honest() {
+        let body = r#"{"error":"not found"}"#;
+        let resp = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = spawn_mock_http(resp.into_bytes()).await;
+        let client =
+            WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let err = client
+            .request_pairing_code("default", "+6281234567890")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("tidak tersedia"), "{err}");
+        assert!(err.to_string().contains("QR"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn chats_page_reads_total_and_has_more_headers() {
+        let body = "[]";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Total-Count: 250\r\nX-Has-More: true\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = spawn_mock_http(resp.into_bytes()).await;
+        let client =
+            WahaClient::new(&url, ConnectionKind::Local, "secret-key".into(), None).unwrap();
+        let page = client
+            .list_chats_page_total("acc", "default", 200, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(page.total, Some(250));
+        assert!(page.has_more);
     }
 
     async fn spawn_capture_mock() -> (String, tokio::sync::oneshot::Receiver<String>) {

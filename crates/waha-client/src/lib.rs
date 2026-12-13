@@ -6,7 +6,8 @@ pub mod ws;
 
 pub use backend::WahaEngineBackend;
 pub use client::{
-    BackendKind, DownloadedMedia, SendOutcome, WahaClient, WahaClientError, MAX_JSON_BODY_BYTES,
+    format_pairing_code, normalize_pairing_phone, BackendKind, DownloadedMedia, Page,
+    PairingCode, SendOutcome, WahaClient, WahaClientError, MAX_JSON_BODY_BYTES,
     MAX_MEDIA_BODY_BYTES, MAX_PARALLEL_REQUESTS,
 };
 pub use dto::{

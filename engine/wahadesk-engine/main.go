@@ -39,13 +39,14 @@ const maxMediaBytes = 25 * 1024 * 1024 // 25 MB (FR-011)
 var sessionNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type SessionRunner struct {
-	name     string
-	mu       sync.RWMutex
-	status   string
-	latestQR string
-	client   *whatsmeow.Client
-	dbPath   string
-	cancel   context.CancelFunc
+	name      string
+	mu        sync.RWMutex
+	status    string
+	latestQR  string
+	qrFirstAt time.Time
+	client    *whatsmeow.Client
+	dbPath    string
+	cancel    context.CancelFunc
 }
 
 type Engine struct {
@@ -64,6 +65,9 @@ type Engine struct {
 	fetchStickerPack  func(ctx context.Context, r *SessionRunner, packID string) (*types.StickerPack, error)
 	stickerRefreshMu  sync.Mutex
 	stickerRefreshing map[string]bool
+	// Pairing code: nil di produksi (whatsmeow PairPhone); test
+	// menyuntikkan fake agar tidak pernah pairing akun asli.
+	pairPhone func(ctx context.Context, r *SessionRunner, phone string) (string, error)
 }
 
 type wsEnvelope struct {
@@ -290,6 +294,8 @@ func initCacheSchema(db *sql.DB) error {
 			PRIMARY KEY (session_name, message_id)
 		);
 		CREATE INDEX IF NOT EXISTS idx_messages_sess_chat_ts ON messages(session_name, chat_id, timestamp DESC);
+		CREATE INDEX IF NOT EXISTS idx_messages_sess_chat_ts_id ON messages(session_name, chat_id, timestamp DESC, message_id DESC);
+		CREATE INDEX IF NOT EXISTS idx_chats_sess_pinned_ts ON chats(session_name, is_pinned DESC, last_message_ts DESC, chat_id ASC);
 
 		CREATE TABLE IF NOT EXISTS stickers (
 			sha256 TEXT PRIMARY KEY NOT NULL,
@@ -468,6 +474,9 @@ func (e *Engine) startSessionWhatsApp(ctx context.Context, r *SessionRunner) {
 			switch evt.Event {
 			case "code":
 				r.mu.Lock()
+				if r.qrFirstAt.IsZero() {
+					r.qrFirstAt = time.Now()
+				}
 				r.latestQR = evt.Code
 				r.status = "SCAN_QR_CODE"
 				r.mu.Unlock()
@@ -482,6 +491,7 @@ func (e *Engine) startSessionWhatsApp(ctx context.Context, r *SessionRunner) {
 			case "timeout":
 				r.mu.Lock()
 				r.latestQR = ""
+				r.qrFirstAt = time.Time{}
 				r.mu.Unlock()
 				e.setSessionStatus(r, "STOPPED")
 			}
@@ -1870,6 +1880,9 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		}
 		writeJSON(w, http.StatusOK, out)
 
+	case sub == "auth/request-code":
+		e.handleRequestPairingCode(w, r, sr)
+
 	case sub == "auth/qr":
 		sr.mu.RLock()
 		qr := sr.latestQR
@@ -2045,15 +2058,20 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "filter tidak dikenal: " + filter})
 			return
 		}
-		// Fetch extra from the start so LID/PN duplicate rows merge
-		// before paging (issue 1); slicing happens after the merge.
-		fetch := offset + limit + 50
+		// Total jujur untuk UI (baris cache sebelum merge LID/PN;
+		// duplikat identitas bisa membuat total sedikit lebih besar
+		// dari jumlah chat unik yang tampil).
+		var totalChats int64
+		_ = e.cacheDB.QueryRow(`SELECT COUNT(*) FROM chats WHERE `+where, sessName).Scan(&totalChats)
+		// Jendela halaman saja (limit+50 untuk merge duplikat LID/PN
+		// di dalam jendela), bukan memuat offset+limit baris dari awal.
+		fetch := limit + 50
 		rows, err := e.cacheDB.Query(`
 			SELECT chat_id, name, unread_count, last_message_ts, last_message_body, is_archived, is_pinned, is_channel, muted_until,
 				COALESCE(community_jid, ''), COALESCE(community_name, ''), COALESCE(is_announcement, 0)
 			FROM chats WHERE `+where+`
-			ORDER BY is_pinned DESC, last_message_ts DESC, chat_id ASC LIMIT ?
-		`, sessName, fetch)
+			ORDER BY is_pinned DESC, last_message_ts DESC, chat_id ASC LIMIT ? OFFSET ?
+		`, sessName, fetch, offset)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -2119,10 +2137,7 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 			merged = append(merged, row)
 		}
 		out := make([]map[string]any, 0)
-		for i, row := range merged {
-			if i < offset {
-				continue
-			}
+		for _, row := range merged {
 			if len(out) >= limit {
 				break
 			}
@@ -2157,6 +2172,9 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		w.Header().Set("X-Total-Count", strconv.FormatInt(totalChats, 10))
+		hasMore := int64(offset+len(out)) < totalChats || len(merged) > limit
+		w.Header().Set("X-Has-More", strconv.FormatBool(hasMore))
 		writeJSON(w, http.StatusOK, out)
 
 	case strings.HasPrefix(sub, "chats/") && strings.HasSuffix(sub, "/messages"):
@@ -2181,17 +2199,29 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 		}
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(altIDs)), ",")
 		limit := parseBoundedInt(r.URL.Query().Get("limit"), 50, 1, 50)
+		offset := parseBoundedInt(r.URL.Query().Get("offset"), 0, 0, 1000000)
 		sinceTS := int64(parseBoundedInt(r.URL.Query().Get("filter.timestamp.gte"), 0, 0, 2147483647))
+		// Cursor keyset pesan lebih lama (stabil saat pesan baru masuk).
+		beforeTS := int64(parseBoundedInt(r.URL.Query().Get("before_ts"), 0, 0, 2147483647))
+		beforeID := r.URL.Query().Get("before_id")
 		queryArgs := []any{sessName}
 		for _, alt := range altIDs {
 			queryArgs = append(queryArgs, alt)
 		}
-		queryArgs = append(queryArgs, sinceTS, limit)
+		queryArgs = append(queryArgs, sinceTS)
+		var totalMsgs int64
+		_ = e.cacheDB.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ?`, queryArgs...).Scan(&totalMsgs)
+		cursorClause := ""
+		if beforeTS > 0 {
+			cursorClause = ` AND (timestamp < ? OR (timestamp = ? AND message_id < ?))`
+			queryArgs = append(queryArgs, beforeTS, beforeTS, beforeID)
+		}
+		queryArgs = append(queryArgs, limit+1, offset)
 		rows, err := e.cacheDB.Query(`
 			SELECT message_id, from_jid, to_jid, from_me, body, msg_type, media_local_path, media_filename, media_mime, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, COALESCE(ack, 1), COALESCE(file_size, 0), COALESCE(duration_s, 0), COALESCE(expires_at, 0), timestamp
 			FROM messages
-			WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ?
-			ORDER BY timestamp DESC LIMIT ?
+			WHERE session_name = ? AND chat_id IN (`+placeholders+`) AND timestamp >= ?`+cursorClause+`
+			ORDER BY timestamp DESC, message_id DESC LIMIT ? OFFSET ?
 		`, queryArgs...)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -2237,6 +2267,16 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 				})
 			}
 		}
+		hasMore := len(out) > limit
+		if hasMore {
+			out = out[:limit]
+		}
+		if err := rows.Err(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		w.Header().Set("X-Total-Count", strconv.FormatInt(totalMsgs, 10))
+		w.Header().Set("X-Has-More", strconv.FormatBool(hasMore))
 		writeJSON(w, http.StatusOK, out)
 
 	default:

@@ -178,8 +178,8 @@ impl ReplyTarget {
         };
         let (quoted_body, quoted_caption) = match msg.msg_type.as_str() {
             "image" => {
-                let cap = strip_media_placeholder(&msg.body, &["[Foto]", "[Gambar]"])
-                    .map(str::to_string);
+                let cap =
+                    strip_media_placeholder(&msg.body, &["[Foto]", "[Gambar]"]).map(str::to_string);
                 let body = match &cap {
                     Some(c) => format!("[Foto] {c}"),
                     None => "[Foto]".to_string(),
@@ -187,7 +187,11 @@ impl ReplyTarget {
                 (body, cap)
             }
             "video" | "gif" => {
-                let label = if msg.msg_type == "gif" { "[GIF]" } else { "[Video]" };
+                let label = if msg.msg_type == "gif" {
+                    "[GIF]"
+                } else {
+                    "[Video]"
+                };
                 let cap =
                     strip_media_placeholder(&msg.body, &["[Video]", "[GIF]"]).map(str::to_string);
                 let body = match &cap {
@@ -274,6 +278,22 @@ pub enum AppCommand {
     FetchQr {
         instance_id: String,
         session_name: String,
+    },
+    RequestPairingCode {
+        instance_id: String,
+        session_name: String,
+        phone: String,
+    },
+    LoadMoreChats {
+        account_id: String,
+        offset: usize,
+    },
+    LoadOlderMessages {
+        account_id: String,
+        chat_id: String,
+        before_ts: i64,
+        before_id: String,
+        loaded_count: usize,
     },
     SelectAccount {
         account_id: String,
@@ -661,6 +681,49 @@ pub enum AppEvent {
         qr_raw: String,
     },
     QrCleared,
+    PairingCodeLoaded {
+        session_name: String,
+        code: String,
+        expires_in_secs: Option<u64>,
+    },
+    PairingCodeFailed {
+        session_name: String,
+        error: String,
+    },
+    ChatsPagination {
+        account_id: String,
+        total: Option<usize>,
+        has_more: bool,
+        next_offset: usize,
+    },
+    ChatsPageAppended {
+        account_id: String,
+        chats: Vec<Chat>,
+        total: Option<usize>,
+        has_more: bool,
+        next_offset: usize,
+    },
+    ChatsPageAppendFailed {
+        error: String,
+    },
+    MessagesPagination {
+        account_id: String,
+        chat_id: String,
+        total: Option<usize>,
+        has_more: bool,
+    },
+    OlderMessagesLoaded {
+        account_id: String,
+        chat_id: String,
+        messages: Vec<Message>,
+        total: Option<usize>,
+        has_more: bool,
+        warning: Option<String>,
+    },
+    OlderMessagesLoadFailed {
+        chat_id: String,
+        error: String,
+    },
     ChatsLoaded {
         account_id: String,
         chats: Vec<Chat>,
@@ -732,7 +795,10 @@ pub enum AppEvent {
         chat_id: String,
         outcome: Result<SendOutcome, String>,
     },
-    SearchResults(Vec<Message>),
+    SearchResults {
+        results: Vec<Message>,
+        total: i64,
+    },
     AccountWiped {
         account_id: String,
         guidance: String,
@@ -1606,6 +1672,232 @@ pub fn spawn_worker(
                                     Err(e) => emit(AppEvent::Error(e.to_string())),
                                 }
                             }
+                            AppCommand::RequestPairingCode {
+                                instance_id,
+                                session_name,
+                                phone,
+                            } => {
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::PairingCodeFailed {
+                                            session_name,
+                                            error: e,
+                                        });
+                                        continue;
+                                    }
+                                };
+                                match client.request_pairing_code(&session_name, &phone).await {
+                                    Ok(pc) => emit(AppEvent::PairingCodeLoaded {
+                                        session_name,
+                                        code: pc.code,
+                                        expires_in_secs: pc.expires_in_secs,
+                                    }),
+                                    Err(e) => emit(AppEvent::PairingCodeFailed {
+                                        session_name,
+                                        error: e.to_string(),
+                                    }),
+                                }
+                            }
+                            AppCommand::LoadMoreChats { account_id, offset } => {
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::ChatsPageAppendFailed {
+                                        error: "Akun tidak ditemukan; daftar chat tidak dapat dimuat lagi.".into(),
+                                    });
+                                    continue;
+                                };
+                                let client = match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        emit(AppEvent::ChatsPageAppendFailed { error: e });
+                                        continue;
+                                    }
+                                };
+                                match client
+                                    .list_chats_page_total(&acc.id, &acc.session_name, 200, offset, None)
+                                    .await
+                                {
+                                    Ok(page) => {
+                                        for c in &page.items {
+                                            let _ = storage.upsert_chat(c).await;
+                                        }
+                                        let next_offset = offset + page.items.len();
+                                        emit(AppEvent::ChatsPageAppended {
+                                            account_id,
+                                            chats: page.items,
+                                            total: page.total,
+                                            has_more: page.has_more,
+                                            next_offset,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        match storage.list_chats(&account_id, 200, offset as i64).await {
+                                            Ok(cached) if !cached.is_empty() => {
+                                                let total = storage
+                                                    .count_chats(&account_id)
+                                                    .await
+                                                    .ok()
+                                                    .map(|n| n.max(0) as usize);
+                                                let next_offset = offset + cached.len();
+                                                let has_more = total
+                                                    .map(|t| next_offset < t)
+                                                    .unwrap_or(cached.len() >= 200);
+                                                emit(AppEvent::ChatsPageAppended {
+                                                    account_id,
+                                                    chats: cached,
+                                                    total,
+                                                    has_more,
+                                                    next_offset,
+                                                });
+                                            }
+                                            _ => emit(AppEvent::ChatsPageAppendFailed {
+                                                error: format!("Gagal memuat chat berikutnya: {e}"),
+                                            }),
+                                        }
+                                    }
+                                }
+                            }
+                            AppCommand::LoadOlderMessages {
+                                account_id,
+                                chat_id,
+                                before_ts,
+                                before_id,
+                                loaded_count,
+                            } => {
+                                let Some(acc) = find_account(&storage, &account_id).await else {
+                                    emit(AppEvent::OlderMessagesLoadFailed {
+                                        chat_id,
+                                        error: "Akun tidak ditemukan.".into(),
+                                    });
+                                    continue;
+                                };
+                                let is_remote = acc.instance_id != EMBEDDED_INSTANCE_ID;
+                                let mut warning: Option<String> = None;
+                                let mut remote_total: Option<usize> = None;
+                                let mut remote_has_more: Option<bool> = None;
+                                match build_client_for_instance(
+                                    &storage,
+                                    &keyring,
+                                    embedded_api_key.as_deref(),
+                                    &acc.instance_id,
+                                )
+                                .await
+                                {
+                                    Ok(client) => {
+                                        let page_res = if is_remote {
+                                            client
+                                                .list_messages_page(
+                                                    &acc.id,
+                                                    &acc.session_name,
+                                                    &chat_id,
+                                                    50,
+                                                    None,
+                                                    None,
+                                                    loaded_count,
+                                                )
+                                                .await
+                                        } else {
+                                            client
+                                                .list_messages_page(
+                                                    &acc.id,
+                                                    &acc.session_name,
+                                                    &chat_id,
+                                                    50,
+                                                    None,
+                                                    Some((before_ts, before_id.as_str())),
+                                                    0,
+                                                )
+                                                .await
+                                        };
+                                        match page_res {
+                                            Ok(page) => {
+                                                remote_total = page.total;
+                                                remote_has_more = Some(page.has_more);
+                                                for m in &page.items {
+                                                    let _ = storage.upsert_message(m).await;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warning = Some(format!(
+                                                    "Riwayat lebih lama dari server gagal dimuat ({e}); menampilkan cache lokal bila ada."
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warning = Some(format!(
+                                            "Klien engine tidak tersedia ({e}); menampilkan cache lokal bila ada."
+                                        ));
+                                    }
+                                }
+                                match storage
+                                    .list_messages_before_cursor(
+                                        &account_id,
+                                        &chat_id,
+                                        before_ts,
+                                        &before_id,
+                                        50,
+                                    )
+                                    .await
+                                {
+                                    Ok(older) => {
+                                        if older.is_empty() {
+                                            if let Some(w) = warning {
+                                                emit(AppEvent::OlderMessagesLoadFailed {
+                                                    chat_id,
+                                                    error: w,
+                                                });
+                                            } else {
+                                                emit(AppEvent::OlderMessagesLoaded {
+                                                    account_id,
+                                                    chat_id,
+                                                    messages: older,
+                                                    total: remote_total,
+                                                    has_more: false,
+                                                    warning: None,
+                                                });
+                                            }
+                                        } else {
+                                            let local_total = storage
+                                                .count_messages(&account_id, &chat_id)
+                                                .await
+                                                .ok()
+                                                .map(|n| n.max(0) as usize);
+                                            let has_more = remote_has_more.unwrap_or_else(|| {
+                                                local_total
+                                                    .map(|t| loaded_count + older.len() < t)
+                                                    .unwrap_or(older.len() >= 50)
+                                            });
+                                            emit(AppEvent::OlderMessagesLoaded {
+                                                account_id,
+                                                chat_id,
+                                                messages: older,
+                                                total: remote_total.or(local_total),
+                                                has_more,
+                                                warning,
+                                            });
+                                        }
+                                    }
+                                    Err(e) => emit(AppEvent::OlderMessagesLoadFailed {
+                                        chat_id,
+                                        error: e.to_string(),
+                                    }),
+                                }
+                            }
                             AppCommand::SelectAccount { account_id } => {
                                 active_account_id = Some(account_id.clone());
                                 active_chat_id = None;
@@ -1689,12 +1981,25 @@ pub fn spawn_worker(
                                             emit(AppEvent::QrCleared);
                                         }
 
-                                        if let Ok(remote_chats) =
-                                            client.list_chats(&acc.id, &acc.session_name, 200, 0).await
+                                        if let Ok(page) = client
+                                            .list_chats_page_total(
+                                                &acc.id,
+                                                &acc.session_name,
+                                                200,
+                                                0,
+                                                None,
+                                            )
+                                            .await
                                         {
-                                            for c in &remote_chats {
+                                            for c in &page.items {
                                                 let _ = storage.upsert_chat(c).await;
                                             }
+                                            emit(AppEvent::ChatsPagination {
+                                                account_id: account_id.clone(),
+                                                total: page.total,
+                                                has_more: page.has_more,
+                                                next_offset: page.items.len(),
+                                            });
                                             if let Ok(updated) = storage.list_chats(&account_id, 200, 0).await {
                                                 emit(AppEvent::ChatsLoaded {
                                                     account_id,
@@ -2913,8 +3218,13 @@ pub fn spawn_worker(
                                 }
                             }
                             AppCommand::SearchLocal { account_id, query } => {
-                                match storage.search_messages(&account_id, &query, 50).await {
-                                    Ok(results) => emit(AppEvent::SearchResults(results)),
+                                match storage
+                                    .search_messages_with_total(&account_id, &query, 50)
+                                    .await
+                                {
+                                    Ok((results, total)) => {
+                                        emit(AppEvent::SearchResults { results, total })
+                                    }
                                     Err(e) => emit(AppEvent::Error(e.to_string())),
                                 }
                             }
@@ -3991,15 +4301,23 @@ async fn run_load_stickers(
     let packs = page.packs.clone();
     if total == 0 {
         let _ = evt_tx.send(AppEvent::StickersLoaded {
-            items: Vec::new(), packs, counts, total: 0,
-            append: false, done: true, error: note,
+            items: Vec::new(),
+            packs,
+            counts,
+            total: 0,
+            append: false,
+            done: true,
+            error: note,
         });
         return;
     }
     const BATCH: usize = 48;
     const PARALLEL: usize = 8;
-    let chunks: Vec<Vec<StickerDto>> =
-        page.items.chunks(BATCH).map(|chunk| chunk.to_vec()).collect();
+    let chunks: Vec<Vec<StickerDto>> = page
+        .items
+        .chunks(BATCH)
+        .map(|chunk| chunk.to_vec())
+        .collect();
     let chunk_count = chunks.len();
     for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
         let mut loaded: Vec<LoadedSticker> = Vec::with_capacity(chunk.len());
@@ -4049,7 +4367,11 @@ async fn run_load_stickers(
         loaded.extend(results.into_iter().map(|(_, item)| item));
         let _ = evt_tx.send(AppEvent::StickersLoaded {
             items: loaded,
-            packs: if chunk_idx == 0 { packs.clone() } else { Vec::new() },
+            packs: if chunk_idx == 0 {
+                packs.clone()
+            } else {
+                Vec::new()
+            },
             counts: counts.clone(),
             total,
             append: chunk_idx > 0,
@@ -4068,14 +4390,15 @@ fn decode_color_image_result(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("Pratinjau tidak dapat dibaca: {e}"))?;
-    let (w, h) = reader
-        .into_dimensions()
-        .map_err(|_| "Thumbnail tidak tersedia atau format pratinjau tidak didukung.".to_string())?;
+    let (w, h) = reader.into_dimensions().map_err(|_| {
+        "Thumbnail tidak tersedia atau format pratinjau tidak didukung.".to_string()
+    })?;
     if (w as u64) * (h as u64) > 16_000_000 {
         return Err("Pratinjau melebihi batas 16 megapiksel.".to_string());
     }
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|_| "Thumbnail tidak tersedia atau format pratinjau tidak didukung.".to_string())?;
+    let dyn_img = image::load_from_memory(bytes).map_err(|_| {
+        "Thumbnail tidak tersedia atau format pratinjau tidak didukung.".to_string()
+    })?;
     let resized = if w > 384 || h > 384 {
         dyn_img.thumbnail(384, 384)
     } else {
@@ -4460,9 +4783,11 @@ async fn handle_waha_ws_event<F>(
             let pinned = env.payload.get("pinned").and_then(|v| v.as_bool());
             let is_channel = env.payload.get("isChannel").and_then(|v| v.as_bool());
             let unread_count = env.payload.get("unreadCount").and_then(|v| v.as_i64());
-            let muted_until = env.payload.get("mutedUntil").and_then(|v| v.as_i64()).map(
-                |v| if v == 0 { None } else { Some(v) },
-            );
+            let muted_until = env
+                .payload
+                .get("mutedUntil")
+                .and_then(|v| v.as_i64())
+                .map(|v| if v == 0 { None } else { Some(v) });
             if let Some(v) = archived {
                 let _ = storage.set_chat_archived(&account_id, &chat_id, v).await;
             }
@@ -4739,10 +5064,17 @@ async fn backfill_chat<F>(
         .ok()
         .flatten();
     match client
-        .list_messages(&acc.id, &acc.session_name, chat_id, 50, None)
+        .list_messages_page(&acc.id, &acc.session_name, chat_id, 50, None, None, 0)
         .await
     {
-        Ok(msgs) => {
+        Ok(page) => {
+            let msgs = page.items;
+            emit(AppEvent::MessagesPagination {
+                account_id: account_id.to_string(),
+                chat_id: chat_id.to_string(),
+                total: page.total,
+                has_more: page.has_more,
+            });
             let mut max_ts = since_ts.unwrap_or(0);
             for m in &msgs {
                 max_ts = max_ts.max(m.timestamp);
@@ -4907,10 +5239,7 @@ fn write_cache_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let tmp = target.with_extension(format!(
         "{}.tmp{}",
-        target
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("bin"),
+        target.extension().and_then(|e| e.to_str()).unwrap_or("bin"),
         std::process::id()
     ));
     std::fs::write(&tmp, bytes).map_err(|e| format!("Gagal menulis media terkelola: {e}"))?;
@@ -5087,17 +5416,14 @@ mod tests {
             local_path: None,
             filename: None,
         };
-        let thumb =
-            resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, true).unwrap();
+        let thumb = resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, true).unwrap();
         assert!(thumb.to_string_lossy().contains("thumbs"));
         assert!(thumb.to_string_lossy().contains(".thumb.jpg"));
-        let full =
-            resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, false).unwrap();
+        let full = resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, false).unwrap();
         assert!(full.to_string_lossy().contains("downloads"));
         assert_ne!(thumb, full);
         // Tulis ulang ukuran sama = cache hit, isi tetap.
-        let again =
-            resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, false).unwrap();
+        let again = resolve_safe_media_path_kind(&managed, false, "msg-1", &dl, false).unwrap();
         assert_eq!(std::fs::read(&again).unwrap(), b"JPEG_THUMB");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -5115,7 +5441,10 @@ mod tests {
     #[test]
     fn validated_extensions_cover_whatsapp_video_containers() {
         assert_eq!(validated_extension_for_mime("video/3gpp").unwrap(), "3gp");
-        assert_eq!(validated_extension_for_mime("video/x-matroska").unwrap(), "mkv");
+        assert_eq!(
+            validated_extension_for_mime("video/x-matroska").unwrap(),
+            "mkv"
+        );
         assert_eq!(validated_extension_for_mime("image/heic").unwrap(), "heic");
     }
 
@@ -5297,7 +5626,10 @@ mod tests {
             normalize_chat_id("120363000000000000@g.us"),
             "120363000000000000@g.us"
         );
-        assert_eq!(normalize_chat_id("+62 812-3456-7890"), "6281234567890@s.whatsapp.net");
+        assert_eq!(
+            normalize_chat_id("+62 812-3456-7890"),
+            "6281234567890@s.whatsapp.net"
+        );
         assert_eq!(normalize_chat_id("Nama Tampilan"), "");
         assert_eq!(normalize_chat_id("nama@contoh.com"), "");
         assert!(is_user_jid("123@lid"));

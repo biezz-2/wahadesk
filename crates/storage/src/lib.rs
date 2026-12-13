@@ -48,7 +48,7 @@ pub const DEFAULT_SEED_LABELS: &[(&str, &str)] = &[
     ("Prospek", "#53BDEB"),
 ];
 
-const LATEST_MIGRATION_VERSION: i64 = 8;
+const LATEST_MIGRATION_VERSION: i64 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRecord {
@@ -740,6 +740,33 @@ impl Storage {
             out.push(Self::row_to_chat(&row)?);
         }
         Ok(out)
+    }
+
+    /// Total chat tersimpan lokal (untuk label "X dari Y" paginasi).
+    pub async fn count_chats(&self, account_id: &str) -> Result<i64, StorageError> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chats WHERE account_id = ?1 AND chat_id != 'status@broadcast'",
+        )
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total)
+    }
+
+    /// Total pesan tersimpan lokal untuk satu chat.
+    pub async fn count_messages(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+    ) -> Result<i64, StorageError> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND chat_id = ?2 AND is_view_once = 0",
+        )
+        .bind(account_id)
+        .bind(chat_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total)
     }
 
     // -------------------------------------------------------------------------
@@ -1811,6 +1838,72 @@ impl Storage {
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// Seperti list_messages_before tetapi cursor (timestamp,
+    /// message_id) agar pesan se-detik yang sama tidak terlewat/
+    /// terduplikat saat memuat riwayat lebih lama.
+    pub async fn list_messages_before_cursor(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        before_ts: i64,
+        before_id: &str,
+        limit: i64,
+    ) -> Result<Vec<Message>, StorageError> {
+        let capped_limit = limit.clamp(1, MAX_PAGE_SIZE);
+        let rows = sqlx::query(
+            "SELECT account_id, message_id, chat_id, direction, msg_type, body, media_ref, ack, timestamp, is_edited, is_revoked, sender_jid, sender_name, sender_phone, quoted_id, quoted_sender, quoted_body, reaction, is_starred, file_name, file_size, mime_type, duration_s, is_view_once, expires_at
+             FROM messages
+             WHERE account_id = ?1 AND chat_id = ?2 AND is_view_once = 0
+               AND (timestamp < ?3 OR (timestamp = ?3 AND message_id < ?4))
+             ORDER BY timestamp DESC, message_id DESC
+             LIMIT ?5",
+        )
+        .bind(account_id)
+        .bind(chat_id)
+        .bind(before_ts)
+        .bind(before_id)
+        .bind(capped_limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let hidden: std::collections::HashSet<String> = self
+            .hidden_message_ids(account_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let msg = Self::row_to_message(&row)?;
+            if !hidden.contains(&msg.message_id) {
+                out.push(msg);
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Pencarian lokal + total kecocokan, agar UI jujur soal
+    /// cakupan ("50 dari N hasil di riwayat tersimpan lokal").
+    /// Mencari seluruh riwayat yang sudah termuat/tersinkron ke
+    /// storage, termasuk halaman lama hasil paginasi.
+    pub async fn search_messages_with_total(
+        &self,
+        account_id: &str,
+        query_text: &str,
+        limit: i64,
+    ) -> Result<(Vec<Message>, i64), StorageError> {
+        let pattern = format!("%{}%", query_text.replace('%', "\\%").replace('_', "\\_"));
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND is_view_once = 0 AND body LIKE ?2 ESCAPE '\\'",
+        )
+        .bind(account_id)
+        .bind(&pattern)
+        .fetch_one(&self.pool)
+        .await?;
+        let results = self.search_messages(account_id, query_text, limit).await?;
+        Ok((results, total))
     }
 
     /// Parameterized local LIKE search across cached messages (FR-013, BOLA-safe).
@@ -3576,4 +3669,95 @@ mod tests {
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].name, "Channel Sepi");
     }
+    #[tokio::test]
+    async fn pagination_beyond_200_chats_and_50_messages() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        storage.upsert_instance(&sample_instance("inst-1")).await.unwrap();
+        storage
+            .upsert_account(&sample_account("acc-1", "inst-1", None))
+            .await
+            .unwrap();
+        for i in 0..250 {
+            storage
+                .upsert_chat(&Chat {
+                    account_id: "acc-1".into(),
+                    chat_id: format!("6281000000{i:03}@s.whatsapp.net"),
+                    name: format!("Sintetis {i}"),
+                    last_message_ts: Some(20_000 + i),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(storage.count_chats("acc-1").await.unwrap(), 250);
+        let page1 = storage.list_chats("acc-1", 200, 0).await.unwrap();
+        let page2 = storage.list_chats("acc-1", 200, 200).await.unwrap();
+        assert_eq!(page1.len(), 200);
+        assert_eq!(page2.len(), 50);
+        assert!(page2
+            .iter()
+            .all(|c| page1.iter().all(|p| p.chat_id != c.chat_id)));
+
+        let chat_id = "6281000000001@s.whatsapp.net";
+        for i in 0..120 {
+            storage
+                .upsert_message(&Message {
+                    account_id: "acc-1".into(),
+                    message_id: format!("msg-{i:03}"),
+                    chat_id: chat_id.into(),
+                    direction: MessageDirection::Inbound,
+                    msg_type: "text".into(),
+                    body: format!("sintetis riwayat {i}"),
+                    ack: 1,
+                    timestamp: 30_000 + i,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(storage.count_messages("acc-1", chat_id).await.unwrap(), 120);
+        let newest = storage.list_messages("acc-1", chat_id, 50, 0).await.unwrap();
+        assert_eq!(newest.len(), 50);
+        let oldest = &newest[0];
+        let older = storage
+            .list_messages_before_cursor(
+                "acc-1",
+                chat_id,
+                oldest.timestamp,
+                &oldest.message_id,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(older.len(), 50);
+        assert!(older
+            .iter()
+            .all(|m| newest.iter().all(|n| n.message_id != m.message_id)));
+        let oldest2 = &older[0];
+        let oldest_page = storage
+            .list_messages_before_cursor(
+                "acc-1",
+                chat_id,
+                oldest2.timestamp,
+                &oldest2.message_id,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(oldest_page.len(), 20);
+
+        // Pencarian menjangkau riwayat lama yang sudah termuat.
+        let (hits, total) = storage
+            .search_messages_with_total("acc-1", "sintetis riwayat 3", 50)
+            .await
+            .unwrap();
+        assert!(total >= 1 && hits.iter().any(|m| m.message_id == "msg-003"));
+        let (hits, total) = storage
+            .search_messages_with_total("acc-1", "sintetis riwayat", 50)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 50);
+        assert_eq!(total, 120);
+    }
+
 }

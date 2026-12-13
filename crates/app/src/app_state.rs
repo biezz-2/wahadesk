@@ -23,9 +23,7 @@ use wahadesk_core::{
     MessageDirection, PresenceKind, SecurityEvent, WahaInstance,
 };
 use wahadesk_storage::{ChatListFilter, DEFAULT_RETENTION_DAYS};
-use wahadesk_waha_client::{
-    SendOutcome, StickerCountsDto, StickerDto, StickerPackDto, WsAuthMode,
-};
+use wahadesk_waha_client::{SendOutcome, StickerCountsDto, StickerDto, StickerPackDto, WsAuthMode};
 
 pub(crate) enum AppRuntime {
     Live(WorkerHandle),
@@ -107,8 +105,7 @@ pub(crate) struct WahaDeskApp {
     pub(crate) media_textures: HashMap<String, egui::TextureHandle>,
     pub(crate) media_requested: HashSet<String>,
     /// State pratinjau per pesan (loading/ready/gagal-bisa-coba-lagi).
-    pub(crate) media_preview_states:
-        HashMap<String, crate::ui::media_viewer::MediaPreviewState>,
+    pub(crate) media_preview_states: HashMap<String, crate::ui::media_viewer::MediaPreviewState>,
     /// Path berkas PENUH yang sudah terunduh (bukan thumbnail), agar klik
     /// berikutnya membuka viewer seketika dari cache lokal.
     pub(crate) media_full_paths: HashMap<String, String>,
@@ -160,6 +157,18 @@ pub(crate) struct WahaDeskApp {
     pub(crate) qr_session: Option<String>,
     pub(crate) qr_texture: Option<egui::TextureHandle>,
     pub(crate) qr_last_refresh_at: f64,
+    pub(crate) pairing: crate::ui::login_loading::PairingUiState,
+    pub(crate) chats_total: Option<usize>,
+    pub(crate) chats_has_more: bool,
+    pub(crate) chats_loading_more: bool,
+    pub(crate) chats_next_offset: usize,
+    pub(crate) chats_load_more_error: Option<String>,
+    pub(crate) messages_total: Option<usize>,
+    pub(crate) messages_has_more: bool,
+    pub(crate) older_loading: bool,
+    pub(crate) older_error: Option<String>,
+    pub(crate) pending_window_grow: usize,
+    pub(crate) search_total: Option<i64>,
 
     // Remote WAHA form inside Settings
     pub(crate) form_name: String,
@@ -301,7 +310,6 @@ pub(crate) struct WahaDeskApp {
     pub(crate) last_channel_reload_ts: i64,
 }
 
-
 /// Urutan daftar chat sama seperti storage: pinned, pesan terakhir,
 /// nama, chat_id (tiebreak stabil untuk paginasi).
 pub(crate) fn sort_chats_for_list(chats: &mut [Chat]) {
@@ -349,6 +357,24 @@ pub(crate) fn merge_chats(existing: &mut Vec<Chat>, incoming: Vec<Chat>) {
     sort_chats_for_list(existing);
 }
 
+/// Gabungkan halaman pesan lebih lama: dedupe per message_id,
+/// urut (timestamp, message_id). Return jumlah pesan baru.
+pub(crate) fn merge_older_messages(existing: &mut Vec<Message>, older: Vec<Message>) -> usize {
+    let mut added = 0;
+    for msg in older {
+        if !existing.iter().any(|m| m.message_id == msg.message_id) {
+            existing.push(msg);
+            added += 1;
+        }
+    }
+    existing.sort_by(|a, b| {
+        a.timestamp
+            .cmp(&b.timestamp)
+            .then_with(|| a.message_id.cmp(&b.message_id))
+    });
+    added
+}
+
 /// Kelompokkan status per pengirim untuk tampilan + viewer: grup
 /// diurutkan dari status terbaru grupnya, di dalam grup dari yang
 /// terlama ke terbaru (urutan putar WhatsApp). Input diasumsikan
@@ -360,7 +386,10 @@ pub(crate) fn group_status_items(items: Vec<StatusItem>) -> Vec<StatusItem> {
         if !groups.contains_key(&item.sender_jid) {
             group_order.push(item.sender_jid.clone());
         }
-        groups.entry(item.sender_jid.clone()).or_default().push(item);
+        groups
+            .entry(item.sender_jid.clone())
+            .or_default()
+            .push(item);
     }
     let mut out = Vec::new();
     for sender in group_order {
@@ -440,6 +469,18 @@ impl WahaDeskApp {
             qr_session: None,
             qr_texture: None,
             qr_last_refresh_at: 0.0,
+            pairing: crate::ui::login_loading::PairingUiState::default(),
+            chats_total: None,
+            chats_has_more: false,
+            chats_loading_more: false,
+            chats_next_offset: 0,
+            chats_load_more_error: None,
+            messages_total: None,
+            messages_has_more: false,
+            older_loading: false,
+            older_error: None,
+            pending_window_grow: 0,
+            search_total: None,
             form_name: "WAHA Remote".into(),
             form_url: "https://waha.example.com".into(),
             form_kind: ConnectionKind::Remote,
@@ -662,6 +703,18 @@ impl WahaDeskApp {
             qr_session,
             qr_texture,
             qr_last_refresh_at: 0.0,
+            pairing: crate::ui::login_loading::PairingUiState::default(),
+            chats_total: None,
+            chats_has_more: false,
+            chats_loading_more: false,
+            chats_next_offset: 0,
+            chats_load_more_error: None,
+            messages_total: None,
+            messages_has_more: false,
+            older_loading: false,
+            older_error: None,
+            pending_window_grow: 0,
+            search_total: None,
             form_name: "WAHA Remote".into(),
             form_url: "https://waha.example.com".into(),
             form_kind: ConnectionKind::Remote,
@@ -871,11 +924,8 @@ impl WahaDeskApp {
                     gradient(280, 200, [0xF1, 0x5C, 0x6D], [0x5C, 0x1D, 0x2E]),
                 ),
             ] {
-                let tex = ctx.load_texture(
-                    format!("media_{id}"),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                );
+                let tex =
+                    ctx.load_texture(format!("media_{id}"), img, egui::TextureOptions::LINEAR);
                 app.media_textures.insert(id.to_string(), tex);
                 app.media_preview_states.insert(
                     id.to_string(),
@@ -1072,6 +1122,11 @@ impl WahaDeskApp {
         self.pending_new_message_count = 0;
         self.conversation_near_bottom = true;
         self.awaiting_initial_messages = true;
+        self.messages_total = None;
+        self.messages_has_more = false;
+        self.older_loading = false;
+        self.older_error = None;
+        self.pending_window_grow = 0;
         self.group_info_failed.remove(&new_chat_id);
 
         let (initial_unread, is_locked) = self
@@ -1310,11 +1365,7 @@ impl WahaDeskApp {
         }
         self.sync_calls_policy();
     }
-    pub(crate) fn open_media_hub(
-        &mut self,
-        scope_chat_id: Option<String>,
-        tab: MediaHubTab,
-    ) {
+    pub(crate) fn open_media_hub(&mut self, scope_chat_id: Option<String>, tab: MediaHubTab) {
         self.media_hub_scope_chat_id = scope_chat_id;
         self.media_hub_tab = tab;
         self.media_hub_items.clear();
@@ -1419,6 +1470,33 @@ impl WahaDeskApp {
                 }
                 AppCommand::SearchLocal { query, .. } => {
                     self.search_results = store.search_messages(&query);
+                    self.search_total = Some(self.search_results.len() as i64);
+                }
+                AppCommand::RequestPairingCode { phone, .. } => {
+                    match wahadesk_waha_client::normalize_pairing_phone(&phone) {
+                        Ok(_) => {
+                            self.pairing.loading = false;
+                            self.pairing.error = None;
+                            self.pairing.code = Some("DEMO-1234".into());
+                            self.pairing.expires_at = None;
+                            self.pairing.notice =
+                                Some("Kode sintetis mode demo; bukan kode WhatsApp asli.".into());
+                        }
+                        Err(e) => {
+                            self.pairing.loading = false;
+                            self.pairing.error = Some(e);
+                        }
+                    }
+                }
+                AppCommand::LoadMoreChats { .. } => {
+                    self.chats_loading_more = false;
+                    self.chats_has_more = false;
+                    self.chats_total = Some(self.chats.len());
+                }
+                AppCommand::LoadOlderMessages { .. } => {
+                    self.older_loading = false;
+                    self.messages_has_more = false;
+                    self.messages_total = Some(self.messages.len());
                 }
                 AppCommand::StartNewChat {
                     account_id,
@@ -1805,8 +1883,7 @@ impl WahaDeskApp {
                     sha256,
                     ..
                 } => {
-                    if let Some(entry) =
-                        self.stickers.iter_mut().find(|e| e.meta.sha256 == sha256)
+                    if let Some(entry) = self.stickers.iter_mut().find(|e| e.meta.sha256 == sha256)
                     {
                         entry.meta.is_recent = true;
                         entry.meta.last_sent_ts = Local::now().timestamp();
@@ -1951,6 +2028,103 @@ impl WahaDeskApp {
                         }
                     }
                 }
+                AppEvent::PairingCodeLoaded {
+                    code,
+                    expires_in_secs,
+                    ..
+                } => {
+                    self.pairing.loading = false;
+                    self.pairing.error = None;
+                    self.pairing.code = Some(code);
+                    self.pairing.expires_at =
+                        expires_in_secs.map(|s| ctx.input(|i| i.time) + s as f64);
+                    self.pairing.notice =
+                        Some("Masukkan kode ini di ponsel sebelum kedaluwarsa.".into());
+                }
+                AppEvent::PairingCodeFailed { error, .. } => {
+                    self.pairing.loading = false;
+                    self.pairing.error = Some(error);
+                }
+                AppEvent::ChatsPagination {
+                    account_id,
+                    total,
+                    has_more,
+                    next_offset,
+                } => {
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str())
+                        || self.chats_account_id.as_deref() == Some(account_id.as_str())
+                    {
+                        self.chats_total = total;
+                        self.chats_has_more = has_more;
+                        self.chats_next_offset = next_offset;
+                    }
+                }
+                AppEvent::ChatsPageAppended {
+                    account_id,
+                    chats,
+                    total,
+                    has_more,
+                    next_offset,
+                } => {
+                    self.chats_loading_more = false;
+                    if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
+                        merge_chats(&mut self.chats, chats);
+                        self.hydrate_chat_flags();
+                        self.chats_total = total.or(self.chats_total);
+                        self.chats_has_more = has_more;
+                        self.chats_next_offset = next_offset;
+                        self.chats_load_more_error = None;
+                    }
+                }
+                AppEvent::ChatsPageAppendFailed { error } => {
+                    self.chats_loading_more = false;
+                    self.chats_load_more_error = Some(error);
+                }
+                AppEvent::MessagesPagination {
+                    chat_id,
+                    total,
+                    has_more,
+                    ..
+                } => {
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        self.messages_total = total;
+                        self.messages_has_more = has_more;
+                    }
+                }
+                AppEvent::OlderMessagesLoaded {
+                    chat_id,
+                    messages,
+                    total,
+                    has_more,
+                    warning,
+                    ..
+                } => {
+                    self.older_loading = false;
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str())
+                        && self.messages_chat_id.as_deref() == Some(chat_id.as_str())
+                    {
+                        let anchor = self.messages.first().map(|m| m.message_id.clone());
+                        let mut merged = self.messages.clone();
+                        let added = merge_older_messages(&mut merged, messages);
+                        if added > 0 {
+                            self.set_messages(&chat_id, merged);
+                            self.pending_window_grow += added;
+                            // Jangkar: tetap di pesan yang tadi teratas.
+                            if let Some(anchor) = anchor {
+                                self.scroll_to_message_id = Some(anchor);
+                            }
+                        }
+                        self.messages_total = total.or(self.messages_total);
+                        self.messages_has_more = has_more && added > 0;
+                        self.older_error = warning;
+                    }
+                }
+                AppEvent::OlderMessagesLoadFailed { chat_id, error } => {
+                    self.older_loading = false;
+                    if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                        self.older_error = Some(error);
+                    }
+                }
                 AppEvent::QrCleared => {
                     self.explicit_qr_mode = false;
                     self.qr_session = None;
@@ -2021,10 +2195,9 @@ impl WahaDeskApp {
                                 &rs.sender_name,
                                 &rs.sender_jid,
                             ) {
-                                wahadesk_core::format_phone_from_jid(&rs.sender_jid)
-                                    .unwrap_or_else(|| {
-                                        wahadesk_core::display_label_for_jid(&rs.sender_jid)
-                                    })
+                                wahadesk_core::format_phone_from_jid(&rs.sender_jid).unwrap_or_else(
+                                    || wahadesk_core::display_label_for_jid(&rs.sender_jid),
+                                )
                             } else {
                                 rs.sender_name
                             };
@@ -2135,9 +2308,7 @@ impl WahaDeskApp {
                 } => {
                     if self.selected_account_id.as_deref() == Some(account_id.as_str()) {
                         let present = self.chats.iter().any(|c| c.chat_id == chat_id);
-                        if let Some(chat) =
-                            self.chats.iter_mut().find(|c| c.chat_id == chat_id)
-                        {
+                        if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id) {
                             if let Some(v) = archived {
                                 chat.is_archived = v;
                             }
@@ -2270,7 +2441,18 @@ impl WahaDeskApp {
                             }
                             let grew = messages.len() > self.messages.len();
                             let added = messages.len().saturating_sub(self.messages.len());
-                            self.set_messages(&chat_id, messages);
+                            if self.messages_chat_id.as_deref() == Some(chat_id.as_str())
+                                && self.messages.len() > messages.len()
+                            {
+                                let mut merged = self.messages.clone();
+                                merge_older_messages(&mut merged, messages);
+                                self.set_messages(&chat_id, merged);
+                            } else {
+                                if messages.len() >= 50 {
+                                    self.messages_has_more = true;
+                                }
+                                self.set_messages(&chat_id, messages);
+                            }
                             if self.awaiting_initial_messages {
                                 self.awaiting_initial_messages = false;
                                 self.scroll_to_bottom_frames = 4;
@@ -2494,8 +2676,7 @@ impl WahaDeskApp {
                         );
                         duration_s = m.duration_s;
                     } else if let Some(st) = self.statuses.iter().find(|s| s.id == message_id) {
-                        caption =
-                            crate::ui::media_viewer::media_caption(&st.msg_type, &st.caption);
+                        caption = crate::ui::media_viewer::media_caption(&st.msg_type, &st.caption);
                         title = format!("Status • {}", st.name);
                         kind = crate::ui::media_viewer::MediaKind::from_msg_type(
                             &st.msg_type,
@@ -2507,14 +2688,8 @@ impl WahaDeskApp {
                     let resolved_kind =
                         crate::ui::media_viewer::MediaKind::from_path(&path_buf, kind);
                     if resolved_kind.is_visual() {
-                        self.media_viewer.open_media_kind(
-                            ctx,
-                            path_buf,
-                            title,
-                            caption,
-                            kind,
-                            duration_s,
-                        );
+                        self.media_viewer
+                            .open_media_kind(ctx, path_buf, title, caption, kind, duration_s);
                     } else if crate::ui::message_bubble::is_dangerous_executable_ext(&local_path) {
                         self.dangerous_file_warning = Some(local_path);
                     } else if matches!(
@@ -2559,7 +2734,10 @@ impl WahaDeskApp {
                                     egui::TextureOptions::LINEAR,
                                 )
                             });
-                            StickerEntry { meta: loaded.meta, texture }
+                            StickerEntry {
+                                meta: loaded.meta,
+                                texture,
+                            }
                         })
                         .collect();
                     if append {
@@ -2585,8 +2763,7 @@ impl WahaDeskApp {
                     if let Some(note) = error {
                         self.sticker_status = Some(note);
                     } else if done {
-                        let failed =
-                            self.stickers.iter().filter(|e| e.texture.is_none()).count();
+                        let failed = self.stickers.iter().filter(|e| e.texture.is_none()).count();
                         self.sticker_status = Some(if total == 0 {
                             "Belum ada stiker tersinkron untuk akun ini.".to_string()
                         } else if failed > 0 {
@@ -2738,8 +2915,9 @@ impl WahaDeskApp {
                         }
                     }
                 }
-                AppEvent::SearchResults(res) => {
-                    self.search_results = res;
+                AppEvent::SearchResults { results, total } => {
+                    self.search_results = results;
+                    self.search_total = Some(total);
                 }
                 AppEvent::AccountWiped {
                     account_id,
@@ -2851,8 +3029,7 @@ impl WahaDeskApp {
                             }
                         }
                         for (chat_id, name, is_ann) in members {
-                            if let Some(chat) =
-                                self.chats.iter_mut().find(|c| c.chat_id == chat_id)
+                            if let Some(chat) = self.chats.iter_mut().find(|c| c.chat_id == chat_id)
                             {
                                 chat.community_jid = Some(comm.jid.clone());
                                 if !comm.name.trim().is_empty() {
@@ -3758,9 +3935,8 @@ impl WahaDeskApp {
                     self.status_viewer_ui.text_draft.clear();
                     self.status_viewer_ui.text_composer_open = false;
                 } else {
-                    self.banner_error = Some(
-                        "Tidak ada akun terpilih; draf status teks tetap disimpan.".into(),
-                    );
+                    self.banner_error =
+                        Some("Tidak ada akun terpilih; draf status teks tetap disimpan.".into());
                 }
             }
         }
@@ -3905,14 +4081,13 @@ impl WahaDeskApp {
                     let preview: String = cfg.bearer_token.chars().take(8).collect();
                     self.assistant_ui.mcp_running_addr = Some(format!("127.0.0.1:{}", cfg.port));
                     self.assistant_ui.mcp_token_preview = Some(format!("{preview}…"));
-                    self.banner_info = Some(
-                        "Konfigurasi MCP dibuat, tetapi server MCP belum berjalan."
-                            .into(),
-                    );
+                    self.banner_info =
+                        Some("Konfigurasi MCP dibuat, tetapi server MCP belum berjalan.".into());
                 } else {
                     self.assistant_ui.mcp_running_addr = None;
                     self.assistant_ui.mcp_token_preview = None;
-                    self.banner_info = Some("Konfigurasi MCP dimatikan (server memang belum berjalan).".into());
+                    self.banner_info =
+                        Some("Konfigurasi MCP dimatikan (server memang belum berjalan).".into());
                 }
             }
             AssistantSettingsAction::ExportAuditLog => {
@@ -4303,9 +4478,7 @@ impl WahaDeskApp {
         is_group: bool,
     ) {
         if !self.calls_supported() {
-            self.banner_error = Some(
-                "Panggilan belum didukung engine saat ini.".into(),
-            );
+            self.banner_error = Some("Panggilan belum didukung engine saat ini.".into());
             return;
         }
         self.sync_calls_policy();
@@ -4995,6 +5168,7 @@ impl WahaDeskApp {
                         self.qr_texture.as_ref(),
                         &mut self.stay_logged_in,
                         has_connected,
+                        &mut self.pairing,
                     );
                 });
             if self.stay_logged_in != stay_before {
@@ -5015,8 +5189,7 @@ impl WahaDeskApp {
                             session_name: acc.session_name,
                         });
                     } else {
-                        self.banner_error =
-                            Some("Sesi QR yang tampil tidak ditemukan.".into());
+                        self.banner_error = Some("Sesi QR yang tampil tidak ditemukan.".into());
                     }
                 }
                 crate::ui::login_loading::LoginAction::OpenRemoteSettings => {
@@ -5032,6 +5205,42 @@ impl WahaDeskApp {
                     self.explicit_qr_mode = false;
                     self.qr_texture = None;
                     self.qr_session = None;
+                }
+                crate::ui::login_loading::LoginAction::RequestPairingCode(phone) => {
+                    match wahadesk_waha_client::normalize_pairing_phone(&phone) {
+                        Err(e) => {
+                            self.pairing.error = Some(e);
+                            self.pairing.loading = false;
+                        }
+                        Ok(_) => {
+                            let acc = self
+                                .accounts
+                                .iter()
+                                .find(|a| a.session_name == sess_title)
+                                .cloned()
+                                .or_else(|| self.current_account().cloned());
+                            if let Some(acc) = acc {
+                                self.pairing.loading = true;
+                                self.pairing.error = None;
+                                self.pairing.notice = None;
+                                self.send_cmd(AppCommand::RequestPairingCode {
+                                    instance_id: acc.instance_id,
+                                    session_name: acc.session_name,
+                                    phone,
+                                });
+                            } else if self.is_demo() {
+                                self.pairing.loading = true;
+                                self.send_cmd(AppCommand::RequestPairingCode {
+                                    instance_id: "demo".into(),
+                                    session_name: sess_title.clone(),
+                                    phone,
+                                });
+                            } else {
+                                self.pairing.error =
+                                    Some("Sesi login yang tampil tidak ditemukan.".into());
+                            }
+                        }
+                    }
                 }
                 crate::ui::login_loading::LoginAction::None => {}
             }
@@ -5081,10 +5290,7 @@ impl WahaDeskApp {
         let channels_count = self
             .chats
             .iter()
-            .filter(|c| {
-                c.is_channel && !c.is_archived
-                    && c.unread_count > 0
-            })
+            .filter(|c| c.is_channel && !c.is_archived && c.unread_count > 0)
             .count();
         let archived_count = self.chats.iter().filter(|c| c.is_archived).count();
         let account_name = self
@@ -5894,9 +6100,8 @@ impl WahaDeskApp {
                         cursor_ts,
                     });
                 } else {
-                    self.banner_error = Some(
-                        "Tidak ada akun terpilih; Media Hub tidak dapat dimuat.".into(),
-                    );
+                    self.banner_error =
+                        Some("Tidak ada akun terpilih; Media Hub tidak dapat dimuat.".into());
                 }
             }
             crate::ui::media_hub::MediaHubAction::OpenLocalFile(path) => {
@@ -6602,7 +6807,6 @@ mod tests {
         assert!(!app.unlocked_chats.contains(&target));
     }
 
-
     #[test]
     fn send_message_menu_opens_target_chat_not_selected() {
         use crate::ui::overlays::ChatMenuAction;
@@ -6628,10 +6832,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = WahaDeskApp::new_demo(ctx, DemoConfig::new(DemoScreen::Chat));
         assert!(app.open_or_start_dm("123456789012345@lid", "Anggota Uji"));
-        assert_eq!(
-            app.selected_chat_id.as_deref(),
-            Some("123456789012345@lid")
-        );
+        assert_eq!(app.selected_chat_id.as_deref(), Some("123456789012345@lid"));
         let chat = app
             .chats
             .iter()
@@ -6643,10 +6844,7 @@ mod tests {
         assert!(app.open_or_start_dm("123456789012345@lid", "Anggota Uji"));
         assert_eq!(app.chats.len(), count);
         assert!(!app.open_or_start_dm("Anggota Uji", "Anggota Uji"));
-        assert_eq!(
-            app.selected_chat_id.as_deref(),
-            Some("123456789012345@lid")
-        );
+        assert_eq!(app.selected_chat_id.as_deref(), Some("123456789012345@lid"));
         assert!(!app.open_or_start_dm("120363000000000000@g.us", "Grup"));
     }
 
@@ -7125,6 +7323,23 @@ mod tests {
         assert!(!app.chat_is_read_only("628@s.whatsapp.net"));
     }
     #[test]
+    fn merge_older_messages_dedupes_and_sorts() {
+        let mk = |id: &str, ts: i64| Message {
+            message_id: id.into(),
+            timestamp: ts,
+            ..Default::default()
+        };
+        let mut existing = vec![mk("msg-050", 50), mk("msg-051", 51)];
+        let added = merge_older_messages(
+            &mut existing,
+            vec![mk("msg-049", 49), mk("msg-050", 50), mk("msg-048", 48)],
+        );
+        assert_eq!(added, 2);
+        let ids: Vec<&str> = existing.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["msg-048", "msg-049", "msg-050", "msg-051"]);
+    }
+
+    #[test]
     fn merge_chats_keeps_page_chats_outside_main_window() {
         // Issue 3: refresh jendela utama 200 tidak boleh membuang
         // arsip/channel hasil fetch halaman; baris baru menggantikan
@@ -7148,7 +7363,10 @@ mod tests {
         // Refresh utama hanya membawa chat utama + versi unarchive arsip.
         merge_chats(
             &mut chats,
-            vec![mk("utama@s.whatsapp.net", 200), mk("arsip@s.whatsapp.net", 1)],
+            vec![
+                mk("utama@s.whatsapp.net", 200),
+                mk("arsip@s.whatsapp.net", 1),
+            ],
         );
         assert_eq!(chats.len(), 2);
         let arsip = chats
@@ -7215,7 +7433,6 @@ mod tests {
     }
 }
 
-
 /// Synthetic demo stickers (issue 5) across Terbaru/Favorit/Paket/Semua.
 fn build_demo_stickers(
     ctx: &egui::Context,
@@ -7253,7 +7470,11 @@ fn build_demo_stickers(
                 is_recent: i < 6,
                 last_sent_ts: 1_700_000_000 + i as i64,
                 source: "demo".to_string(),
-                pack_ids: if in_pack { vec!["demo-pack".to_string()] } else { Vec::new() },
+                pack_ids: if in_pack {
+                    vec!["demo-pack".to_string()]
+                } else {
+                    Vec::new()
+                },
                 is_animated: i == 1,
                 is_lottie: i == 2,
                 width: 512,

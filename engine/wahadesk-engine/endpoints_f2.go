@@ -110,6 +110,7 @@ func (e *Engine) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"star_sync":               true,
 		"sticker_sync":            true,
 		"sticker_installed_packs": false,
+		"pairing_code":            true,
 	})
 }
 
