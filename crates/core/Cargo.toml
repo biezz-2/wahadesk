@@ -10,3 +10,6 @@ serde.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
