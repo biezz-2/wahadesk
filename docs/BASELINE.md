@@ -65,6 +65,7 @@ Seluruh perintah dijalankan pada snapshot pra-F0 (`a221b54`) sebelum perubahan k
 
 - Design tokens + 16 definisi layar + 16 path SVG vektor diekspor ke `docs/design-tokens.json` (`20.646` bytes).
 - 16 golden screenshots (`1440×900` PNG) diekspor ke `docs/golden/01_login.png` s.d. `docs/golden/16_media_hub_tautan.png` (lihat catatan `OQ-01` di `docs/OPEN_QUESTIONS.md`).
+- Golden tambahan 17-22 (Saluran, Panggilan, Asisten, Setelan, Profil, Chat baru; 1440x900) dibuat 2026-12-13 di dokumen FigCraft terpisah `whatsapp-web-ui-golden-tambahan` (dokumen live `whatsapp-web-ui` yang dirty tidak disentuh/disimpan) dan diekspor ke `docs/golden/17_saluran.png` s.d. `docs/golden/22_chat_baru.png`. Data contoh fiktif; rail mengikuti urutan app terkini (Chat-Panggilan-Status-Saluran-Komunitas-Asisten), bukan urutan rail lama di dokumen asal.
 
 ---
 
