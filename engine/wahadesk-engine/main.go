@@ -64,6 +64,11 @@ type Engine struct {
 	fetchStickerPack  func(ctx context.Context, r *SessionRunner, packID string) (*types.StickerPack, error)
 	stickerRefreshMu  sync.Mutex
 	stickerRefreshing map[string]bool
+
+	// Grup/admin/blokir (groups_admin.go). Nil in production; tests
+	// inject fakes agar tidak ada aksi live ke akun asli.
+	groupAdminOverride func(sr *SessionRunner) groupAdminClient
+	ownJIDsOverride    func(sr *SessionRunner) []string
 }
 
 type wsEnvelope struct {
@@ -1809,6 +1814,48 @@ func (e *Engine) handleSessionScopedRoutes(w http.ResponseWriter, r *http.Reques
 	}
 
 	switch {
+	case sub == "groups" && r.Method == http.MethodPost:
+		e.handleCreateGroup(w, r, sr, false)
+
+	case sub == "communities" && r.Method == http.MethodPost:
+		e.handleCreateGroup(w, r, sr, true)
+
+	case sub == "channels" && r.Method == http.MethodPost:
+		e.handleCreateChannel(w, r, sr)
+
+	case sub == "groups/invite-info":
+		e.handleGroupInviteInfo(w, r, sr)
+
+	case sub == "groups/join":
+		e.handleJoinGroup(w, r, sr)
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/participants"):
+		groupJID := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/participants")
+		e.handleGroupParticipants(w, r, sr, groupJID)
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/settings"):
+		groupJID := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/settings")
+		e.handleGroupSettings(w, r, sr, groupJID)
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/invite-link"):
+		groupJID := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/invite-link")
+		e.handleGroupInviteLink(w, r, sr, groupJID)
+
+	case sub == "contacts/blocked":
+		e.handleBlockedContacts(w, r, sr)
+
+	case strings.HasPrefix(sub, "contacts/") && strings.HasSuffix(sub, "/block"):
+		contactJID := strings.TrimSuffix(strings.TrimPrefix(sub, "contacts/"), "/block")
+		e.handleBlockContact(w, r, sr, contactJID, true)
+
+	case strings.HasPrefix(sub, "contacts/") && strings.HasSuffix(sub, "/unblock"):
+		contactJID := strings.TrimSuffix(strings.TrimPrefix(sub, "contacts/"), "/unblock")
+		e.handleBlockContact(w, r, sr, contactJID, false)
+
+	case strings.HasPrefix(sub, "contacts/") && strings.HasSuffix(sub, "/report"):
+		contactJID := strings.TrimSuffix(strings.TrimPrefix(sub, "contacts/"), "/report")
+		e.handleReportContact(w, r, sr, contactJID)
+
 	case sub == "communities":
 		e.handleCommunities(w, r, sr)
 
