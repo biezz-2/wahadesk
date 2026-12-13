@@ -21,6 +21,8 @@ pub enum RightDrawerAction {
     /// "Kirim pesan" pada info grup yang sedang terbuka: tutup drawer,
     /// fokus composer grup ini.
     FocusComposer,
+    GroupAdmin(Vec<crate::ui::groups_admin::GroupAdminAction>),
+    BlockContact { jid: String, name: String, blocked: bool },
 }
 
 #[derive(Default)]
@@ -49,6 +51,11 @@ pub fn render_right_drawer(
     media_textures: &HashMap<String, egui::TextureHandle>,
     avatar_textures: &HashMap<String, egui::TextureHandle>,
     info_state: &mut GroupInfoUiState,
+    admin_state: &mut crate::ui::groups_admin::GroupAdminUiState,
+    contacts: &[(String, String)],
+    invite_link: Option<&str>,
+    contact_blocked: bool,
+    caps: &wahadesk_core::EngineCapabilities,
     drawer_search_query: &mut String,
     calendar: &mut CalendarPickerState,
     focus_search: &mut bool,
@@ -114,6 +121,11 @@ pub fn render_right_drawer(
                     media_textures,
                     avatar_textures,
                     info_state,
+                    admin_state,
+                    contacts,
+                    invite_link,
+                    contact_blocked,
+                    caps,
                 );
             }
             RightDrawerMode::SearchMessages => {
@@ -205,6 +217,11 @@ fn render_group_info_drawer(
     media_textures: &HashMap<String, egui::TextureHandle>,
     avatar_textures: &HashMap<String, egui::TextureHandle>,
     info_state: &mut GroupInfoUiState,
+    admin_state: &mut crate::ui::groups_admin::GroupAdminUiState,
+    contacts: &[(String, String)],
+    invite_link: Option<&str>,
+    contact_blocked: bool,
+    caps: &wahadesk_core::EngineCapabilities,
 ) -> RightDrawerAction {
     let mut action = RightDrawerAction::None;
     let is_group = chat
@@ -668,6 +685,8 @@ fn render_group_info_drawer(
                                     .unwrap_or_else(|| "Anggota grup".to_string()),
                                 phone: m.sender_phone.clone().unwrap_or_default(),
                                 is_admin: false,
+                                is_super_admin: false,
+                                error: 0,
                             });
                         }
                     }
@@ -884,6 +903,39 @@ fn render_group_info_drawer(
                         }
                     });
             }
+            // Admin grup / blokir-laporkan (engine groups_admin.go)
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(20, 8))
+                .show(ui, |ui| {
+                    if is_group && !chat_id.ends_with("@newsletter") {
+                        if let Some(meta) = group_meta {
+                            let acts = crate::ui::groups_admin::render_group_admin_section(
+                                ui, meta, admin_state, contacts, invite_link, caps,
+                            );
+                            if !acts.is_empty() {
+                                action = RightDrawerAction::GroupAdmin(acts);
+                            }
+                        } else {
+                            ui.label(rich_regular(
+                                "Pengaturan grup tersedia setelah info grup dimuat.",
+                                12.5,
+                                TEXT_SECONDARY,
+                            ));
+                        }
+                    } else if !is_group {
+                        if crate::ui::groups_admin::render_contact_block_section(
+                            ui,
+                            contact_blocked,
+                            caps,
+                        ) {
+                            action = RightDrawerAction::BlockContact {
+                                jid: chat_id.to_string(),
+                                name: title.to_string(),
+                                blocked: !contact_blocked,
+                            };
+                        }
+                    }
+                });
         });
 
     action

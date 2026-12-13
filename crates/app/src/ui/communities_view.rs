@@ -32,6 +32,7 @@ pub enum CommunitiesAction {
     SelectCommunity(Option<String>),
     OpenChat(String),
     Refresh,
+    CreateCommunity,
 }
 
 /// F5-05 (Layar 06 — Komunitas): Full Column 2 drawer (`412px`) with list view and detail view:
@@ -107,6 +108,9 @@ pub fn render_communities_sidebar(
                             }
                             ui.add_space(6.0);
                             ui.label(rich_semibold("Komunitas", 18.0, TEXT_BRIGHT));
+                            if ui.button("Komunitas baru").clicked() {
+                                action = CommunitiesAction::CreateCommunity;
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {

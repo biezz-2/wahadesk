@@ -9,8 +9,10 @@ use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 use wahadesk_core::{
     redact_secret, validate_endpoint_url, validate_session_name, Account, Chat,
-    ChatAppStateMutation, ChatLabel, ChatPresence, CommunitySummary, ConnectionKind,
-    ConnectionTestResult, EngineCapabilities, GroupMetadata, MediaHubItem, MediaHubSort,
+    BlockedContact, ChatAppStateMutation, ChatLabel, ChatPresence, CommunitySummary,
+    ConnectionKind,
+    ConnectionTestResult, CreatedChannel, EngineCapabilities, GroupMetadata,
+    GroupSettingsUpdate, MediaHubItem, MediaHubSort,
     MediaHubTabKind, Message, MessageDirection, OutboundRateLimiter, SecurityEvent, SessionInfo,
     StatusPostPayload, SyncCursor, WahaInstance,
 };
@@ -428,6 +430,31 @@ pub enum AppCommand {
         account_id: String,
         group_jid: String,
     },
+    SetContactBlocked { account_id: String, chat_id: String, blocked: bool },
+    LoadBlockedContacts { account_id: String },
+    CreateGroup {
+        account_id: String,
+        name: String,
+        participants: Vec<String>,
+        description: String,
+        community_jid: Option<String>,
+    },
+    CreateCommunity { account_id: String, name: String, description: String },
+    CreateChannel { account_id: String, name: String, description: String },
+    PreviewGroupInvite { account_id: String, code: String },
+    JoinGroup { account_id: String, code: String },
+    UpdateGroupParticipants {
+        account_id: String,
+        group_jid: String,
+        action: String,
+        participants: Vec<String>,
+    },
+    UpdateGroupSettings {
+        account_id: String,
+        group_jid: String,
+        settings: GroupSettingsUpdate,
+    },
+    FetchGroupInviteLink { account_id: String, group_jid: String, reset: bool },
     LoadLabels {
         account_id: String,
     },
@@ -713,6 +740,13 @@ pub enum AppEvent {
     CommunitiesFailed {
         error: String,
     },
+    BlockedContactsLoaded { account_id: String, contacts: Vec<BlockedContact> },
+    ContactBlockChanged { chat_id: String, blocked: bool },
+    GroupCreated { account_id: String, meta: GroupMetadata, kind: String },
+    ChannelCreated { account_id: String, channel: CreatedChannel },
+    GroupInvitePreview { meta: GroupMetadata },
+    CreateFailed { error: String },
+    GroupInviteLinkLoaded { group_jid: String, link: String },
     LabelsLoaded {
         labels: Vec<ChatLabel>,
         chat_labels: HashMap<String, Vec<String>>,
@@ -3346,6 +3380,124 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     }
                                 }
                             }
+
+                            AppCommand::SetContactBlocked { account_id, chat_id, blocked } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.set_contact_blocked(&acc.session_name, &chat_id, blocked).await {
+                                        Ok(list) => {
+                                            let _ = storage.replace_blocked_contacts(&account_id, &list).await;
+                                            emit(AppEvent::ContactBlockChanged { chat_id, blocked });
+                                            emit(AppEvent::BlockedContactsLoaded { account_id, contacts: list });
+                                            emit(AppEvent::StatusNotice(if blocked { "Kontak diblokir.".into() } else { "Blokir kontak dibuka.".into() }));
+                                        }
+                                        Err(e) => emit(AppEvent::Error(format!("Gagal {} kontak: {e}", if blocked { "memblokir" } else { "membuka blokir" }))),
+                                    },
+                                    Err(e) => emit(AppEvent::Error(e)),
+                                }
+                            }
+                            AppCommand::LoadBlockedContacts { account_id } => {
+                                if let Ok(cached) = storage.list_blocked_contacts(&account_id).await {
+                                    if !cached.is_empty() {
+                                        emit(AppEvent::BlockedContactsLoaded { account_id: account_id.clone(), contacts: cached });
+                                    }
+                                }
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.list_blocked_contacts(&acc.session_name).await {
+                                        Ok(list) => {
+                                            let _ = storage.replace_blocked_contacts(&account_id, &list).await;
+                                            emit(AppEvent::BlockedContactsLoaded { account_id, contacts: list });
+                                        }
+                                        Err(e) => emit(AppEvent::StatusNotice(format!("Daftar terblokir tidak dapat dimuat dari engine: {e}"))),
+                                    },
+                                    Err(e) => emit(AppEvent::StatusNotice(e)),
+                                }
+                            }
+                            AppCommand::CreateGroup { account_id, name, participants, description, community_jid } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.create_group(&acc.session_name, &name, &participants, &description, community_jid.as_deref()).await {
+                                        Ok(meta) => emit(AppEvent::GroupCreated { account_id, meta, kind: "group".into() }),
+                                        Err(e) => emit(AppEvent::CreateFailed { error: format!("Gagal membuat grup: {e}") }),
+                                    },
+                                    Err(e) => emit(AppEvent::CreateFailed { error: e }),
+                                }
+                            }
+                            AppCommand::CreateCommunity { account_id, name, description } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.create_community(&acc.session_name, &name, &description).await {
+                                        Ok(meta) => emit(AppEvent::GroupCreated { account_id, meta, kind: "community".into() }),
+                                        Err(e) => emit(AppEvent::CreateFailed { error: format!("Gagal membuat komunitas: {e}") }),
+                                    },
+                                    Err(e) => emit(AppEvent::CreateFailed { error: e }),
+                                }
+                            }
+                            AppCommand::CreateChannel { account_id, name, description } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.create_channel(&acc.session_name, &name, &description).await {
+                                        Ok(channel) => emit(AppEvent::ChannelCreated { account_id, channel }),
+                                        Err(e) => emit(AppEvent::CreateFailed { error: format!("Gagal membuat saluran: {e}") }),
+                                    },
+                                    Err(e) => emit(AppEvent::CreateFailed { error: e }),
+                                }
+                            }
+                            AppCommand::PreviewGroupInvite { account_id, code } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.group_invite_info(&acc.session_name, &code).await {
+                                        Ok(meta) => emit(AppEvent::GroupInvitePreview { meta }),
+                                        Err(e) => emit(AppEvent::CreateFailed { error: format!("Tautan undangan tidak dapat dibaca: {e}") }),
+                                    },
+                                    Err(e) => emit(AppEvent::CreateFailed { error: e }),
+                                }
+                            }
+                            AppCommand::JoinGroup { account_id, code } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.join_group_with_link(&acc.session_name, &code).await {
+                                        Ok(meta) => emit(AppEvent::GroupCreated { account_id, meta, kind: "join".into() }),
+                                        Err(e) => emit(AppEvent::CreateFailed { error: format!("Gagal bergabung ke grup: {e}") }),
+                                    },
+                                    Err(e) => emit(AppEvent::CreateFailed { error: e }),
+                                }
+                            }
+                            AppCommand::UpdateGroupParticipants { account_id, group_jid, action, participants } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.update_group_participants(&acc.session_name, &group_jid, &action, &participants).await {
+                                        Ok(()) => {
+                                            emit(AppEvent::StatusNotice(match action.as_str() {
+                                                "add" => "Anggota ditambahkan.".into(),
+                                                "remove" => "Anggota dikeluarkan.".into(),
+                                                "promote" => "Anggota dijadikan admin.".into(),
+                                                "demote" => "Admin diturunkan.".into(),
+                                                _ => "Anggota diperbarui.".into(),
+                                            }));
+                                            if let Ok(meta) = client.get_group_info(&acc.session_name, &group_jid).await {
+                                                emit(AppEvent::GroupInfoLoaded(meta));
+                                            }
+                                        }
+                                        Err(e) => emit(AppEvent::Error(format!("Gagal mengubah anggota grup: {e}"))),
+                                    },
+                                    Err(e) => emit(AppEvent::Error(e)),
+                                }
+                            }
+                            AppCommand::UpdateGroupSettings { account_id, group_jid, settings } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.update_group_settings(&acc.session_name, &group_jid, &settings).await {
+                                        Ok(meta) => {
+                                            emit(AppEvent::GroupInfoLoaded(meta));
+                                            emit(AppEvent::StatusNotice("Pengaturan grup disimpan.".into()));
+                                        }
+                                        Err(e) => emit(AppEvent::Error(format!("Gagal menyimpan pengaturan grup: {e}"))),
+                                    },
+                                    Err(e) => emit(AppEvent::Error(e)),
+                                }
+                            }
+                            AppCommand::FetchGroupInviteLink { account_id, group_jid, reset } => {
+                                match account_client(&storage, &keyring, embedded_api_key.as_deref(), &account_id).await {
+                                    Ok((acc, client)) => match client.group_invite_link(&acc.session_name, &group_jid, reset).await {
+                                        Ok(link) => emit(AppEvent::GroupInviteLinkLoaded { group_jid, link }),
+                                        Err(e) => emit(AppEvent::Error(format!("Gagal mengambil tautan undangan: {e}"))),
+                                    },
+                                    Err(e) => emit(AppEvent::Error(e)),
+                                }
+                            }
                             AppCommand::LoadLabels { account_id } => {
                                 let _ = storage.seed_default_labels(&account_id).await;
                                 let labels = storage.list_labels(&account_id).await.unwrap_or_default();
@@ -4461,6 +4613,20 @@ async fn backfill_chat<F>(
         }
         Err(e) => fail(e.to_string()),
     }
+}
+
+async fn account_client(
+    storage: &Storage,
+    keyring: &KeyringStore,
+    embedded_api_key: Option<&str>,
+    account_id: &str,
+) -> Result<(Account, WahaClient), String> {
+    let acc = find_account(storage, account_id)
+        .await
+        .ok_or_else(|| "Akun tidak ditemukan.".to_string())?;
+    let client =
+        build_client_for_instance(storage, keyring, embedded_api_key, &acc.instance_id).await?;
+    Ok((acc, client))
 }
 
 async fn find_account(storage: &Storage, account_id: &str) -> Option<Account> {
