@@ -961,6 +961,220 @@ impl WahaClient {
         Ok(())
     }
 
+    /// Edit pesan sendiri: `PUT /api/{session}/chats/{chatId}/messages/{messageId}`
+    /// `{text}` (WAHA resmi & embedded sama).
+    pub async fn edit_message(
+        &self,
+        session: &str,
+        chat_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        self.send_json(
+            reqwest::Method::PUT,
+            &["api", session, "chats", chat_id, "messages", message_id],
+            Some(serde_json::json!({ "text": text })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Hapus untuk saya: hanya embedded (app-state deleteMessageForMe).
+    /// WAHA Remote tidak punya endpoint resmi untuk ini.
+    pub async fn delete_message_for_me(
+        &self,
+        session: &str,
+        chat_id: &str,
+        message_id: &str,
+        remote_waha: bool,
+    ) -> Result<(), WahaClientError> {
+        if remote_waha {
+            return Err(WahaClientError::Build(
+                "Hapus untuk saya tidak tersedia di WAHA Remote (tidak ada endpoint resmi); gunakan Sembunyikan di sini untuk komputer ini saja.".into(),
+            ));
+        }
+        let session = validate_session_name(session)?;
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", session, "chats", chat_id, "messages", message_id, "delete-for-me"],
+            Some(serde_json::json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Teruskan asli. Remote: `POST /api/forwardMessage`
+    /// `{session, chatId tujuan, messageId: "false_<chatId>_<id>"}` —
+    /// dukungan antar-engine WAHA tidak merata, galat diteruskan jujur.
+    /// Embedded: rekonstruksi proto dari cache engine.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_message(
+        &self,
+        session: &str,
+        dest_chat_id: &str,
+        source_chat_id: &str,
+        message_id: &str,
+        from_me: bool,
+        remote_waha: bool,
+    ) -> Result<Option<String>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = if remote_waha {
+            let full_id = format!(
+                "{}_{}_{}",
+                if from_me { "true" } else { "false" },
+                source_chat_id,
+                message_id
+            );
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", "forwardMessage"],
+                Some(serde_json::json!({
+                    "session": session,
+                    "chatId": dest_chat_id,
+                    "messageId": full_id,
+                })),
+            )
+            .await?
+        } else {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", session, "forwardMessage"],
+                Some(serde_json::json!({
+                    "chatId": dest_chat_id,
+                    "sourceChatId": source_chat_id,
+                    "messageId": message_id,
+                })),
+            )
+            .await?
+        };
+        Ok(parse_sent_id(&buf))
+    }
+
+    /// Semat/lepas semat pesan di chat:
+    /// `POST .../messages/{id}/pin|unpin` `{duration}` (detik).
+    pub async fn pin_message(
+        &self,
+        session: &str,
+        chat_id: &str,
+        message_id: &str,
+        duration_secs: Option<i64>,
+    ) -> Result<(), WahaClientError> {
+        let session = validate_session_name(session)?;
+        let action = if duration_secs.is_some() { "pin" } else { "unpin" };
+        self.send_json(
+            reqwest::Method::POST,
+            &["api", session, "chats", chat_id, "messages", message_id, action],
+            Some(serde_json::json!({ "duration": duration_secs.unwrap_or(0) })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn send_poll(
+        &self,
+        session: &str,
+        chat_id: &str,
+        name: &str,
+        options: &[String],
+        multiple_answers: bool,
+        remote_waha: bool,
+    ) -> Result<Option<String>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let poll = serde_json::json!({
+            "name": name,
+            "options": options,
+            "multipleAnswers": multiple_answers,
+        });
+        let buf = if remote_waha {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", "sendPoll"],
+                Some(serde_json::json!({ "session": session, "chatId": chat_id, "poll": poll })),
+            )
+            .await?
+        } else {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", session, "sendPoll"],
+                Some(serde_json::json!({ "chatId": chat_id, "poll": poll })),
+            )
+            .await?
+        };
+        Ok(parse_sent_id(&buf))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_location(
+        &self,
+        session: &str,
+        chat_id: &str,
+        latitude: f64,
+        longitude: f64,
+        title: &str,
+        address: &str,
+        remote_waha: bool,
+    ) -> Result<Option<String>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let buf = if remote_waha {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", "sendLocation"],
+                Some(serde_json::json!({
+                    "session": session, "chatId": chat_id,
+                    "latitude": latitude, "longitude": longitude,
+                    "title": title,
+                })),
+            )
+            .await?
+        } else {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", session, "sendLocation"],
+                Some(serde_json::json!({
+                    "chatId": chat_id,
+                    "latitude": latitude, "longitude": longitude,
+                    "title": title, "address": address,
+                })),
+            )
+            .await?
+        };
+        Ok(parse_sent_id(&buf))
+    }
+
+    pub async fn send_contact_vcard(
+        &self,
+        session: &str,
+        chat_id: &str,
+        full_name: &str,
+        phone_number: &str,
+        remote_waha: bool,
+    ) -> Result<Option<String>, WahaClientError> {
+        let session = validate_session_name(session)?;
+        let contacts = serde_json::json!([{
+            "fullName": full_name,
+            "phoneNumber": phone_number,
+        }]);
+        let buf = if remote_waha {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", "sendContactVcard"],
+                Some(serde_json::json!({
+                    "session": session, "chatId": chat_id, "contacts": contacts,
+                })),
+            )
+            .await?
+        } else {
+            self.send_json(
+                reqwest::Method::POST,
+                &["api", session, "sendContactVcard"],
+                Some(serde_json::json!({ "chatId": chat_id, "contacts": contacts })),
+            )
+            .await?
+        };
+        Ok(parse_sent_id(&buf))
+    }
+
     /// Probes `/api/capabilities` on the target engine. WAHA Remote memakai
     /// fallback resmi; probe embedded yang gagal -> `limited_unknown()`
     /// (terbatas), BUKAN klaim optimistis embedded_go.
@@ -1384,6 +1598,54 @@ mod tests {
             .starts_with("DELETE /api/default/chats/628@c.us/messages/true_628@c.us_AAA "));
     }
 
+
+    #[tokio::test]
+    async fn message_ops_endpoints() {
+        // edit PUT resmi
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.edit_message("default", "628@c.us", "M1", "baru").await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("PUT /api/default/chats/628@c.us/messages/M1 "), "req: {req}");
+        assert!(req.contains("\"text\":\"baru\""), "req: {req}");
+        // delete-for-me embedded saja; remote jujur error tanpa request
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.delete_message_for_me("default", "628@c.us", "M1", false).await.unwrap();
+        assert!(rx.await.unwrap().starts_with("POST /api/default/chats/628@c.us/messages/M1/delete-for-me "));
+        assert!(c.delete_message_for_me("default", "628@c.us", "M1", true).await.is_err());
+        // forward remote format false_<chatId>_<id>
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.forward_message("default", "629@c.us", "628@c.us", "M1", false, true).await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /api/forwardMessage "), "req: {req}");
+        assert!(req.contains("false_628@c.us_M1"), "req: {req}");
+        // pin + poll + location + contact
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.pin_message("default", "628@c.us", "M1", Some(604800)).await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /api/default/chats/628@c.us/messages/M1/pin "), "req: {req}");
+        assert!(req.contains("604800"), "req: {req}");
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.send_poll("default", "628@c.us", "Pilih?", &["A".into(), "B".into()], false, true).await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /api/sendPoll "), "req: {req}");
+        assert!(req.contains("multipleAnswers"), "req: {req}");
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.send_location("default", "628@c.us", -6.2, 106.8, "Jakarta", "", false).await.unwrap();
+        assert!(rx.await.unwrap().starts_with("POST /api/default/sendLocation "));
+        let (url, rx) = spawn_capture_mock().await;
+        let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
+        c.send_contact_vcard("default", "628@c.us", "Budi", "6281234567890", true).await.unwrap();
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /api/sendContactVcard "), "req: {req}");
+        assert!(req.contains("fullName"), "req: {req}");
+    }
+
     #[tokio::test]
     async fn fetch_capabilities_failure_is_limited_not_embedded() {
         // Port tertutup -> probe gagal -> terbatas, bukan embedded optimistis.
@@ -1402,6 +1664,20 @@ mod tests {
     }
 }
 
+
+fn parse_sent_id(buf: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(buf).ok()?;
+    v.get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            v.get("key")
+                .and_then(|k| k.get("id"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        })
+}
 
 fn parse_sticker_page(value: serde_json::Value) -> Result<StickerPageDto, WahaClientError> {
     if value.is_array() {

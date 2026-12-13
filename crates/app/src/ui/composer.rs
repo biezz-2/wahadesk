@@ -16,6 +16,10 @@ pub enum ComposerAction {
     AttachMedia,
     AttachDocument,
     AttachAudio,
+    AttachGif,
+    AttachPoll,
+    AttachLocation,
+    AttachContact,
     ToggleStickerDrawer,
     ToggleEmojiPicker,
     InsertEmoji(String),
@@ -189,6 +193,22 @@ pub fn render_composer_bar(
                             if attach_row(ui, Icon::Emoji, "Stiker", attach_t) {
                                 *show_attach_menu = false;
                                 action = ComposerAction::ToggleStickerDrawer;
+                            }
+                            if attach_row(ui, Icon::Media, "GIF (MP4)", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::AttachGif;
+                            }
+                            if attach_row(ui, Icon::Document, "Polling", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::AttachPoll;
+                            }
+                            if attach_row(ui, Icon::Media, "Lokasi", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::AttachLocation;
+                            }
+                            if attach_row(ui, Icon::Document, "Kontak", attach_t) {
+                                *show_attach_menu = false;
+                                action = ComposerAction::AttachContact;
                             }
                         });
                     });

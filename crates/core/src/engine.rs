@@ -25,6 +25,26 @@ pub struct EngineCapabilities {
     /// Arsip via endpoint resmi WAHA POST .../chats/{id}/archive.
     #[serde(default)]
     pub archive_remote: bool,
+    #[serde(default)]
+    pub message_edit: bool,
+    #[serde(default)]
+    pub message_revoke: bool,
+    #[serde(default)]
+    pub message_delete_for_me: bool,
+    #[serde(default)]
+    pub message_forward: bool,
+    #[serde(default)]
+    pub message_pin: bool,
+    #[serde(default)]
+    pub send_poll: bool,
+    #[serde(default)]
+    pub send_location: bool,
+    #[serde(default)]
+    pub send_contact: bool,
+    #[serde(default)]
+    pub send_gif_mp4: bool,
+    #[serde(default)]
+    pub send_gif_raw: bool,
 }
 
 impl EngineCapabilities {
@@ -45,6 +65,16 @@ impl EngineCapabilities {
             presence: true,
             typing: true,
             archive_remote: false,
+            message_edit: true,
+            message_revoke: true,
+            message_delete_for_me: true,
+            message_forward: true,
+            message_pin: true,
+            send_poll: true,
+            send_location: true,
+            send_contact: true,
+            send_gif_mp4: true,
+            send_gif_raw: false,
         }
     }
 
@@ -73,6 +103,18 @@ impl EngineCapabilities {
             presence: true,
             typing: true,
             archive_remote: true,
+            // WAHA resmi: edit/revoke/forward/pin/poll/lokasi/kontak ada;
+            // hapus-untuk-saya tidak ada endpoint resmi.
+            message_edit: true,
+            message_revoke: true,
+            message_delete_for_me: false,
+            message_forward: true,
+            message_pin: true,
+            send_poll: true,
+            send_location: true,
+            send_contact: true,
+            send_gif_mp4: true,
+            send_gif_raw: false,
         }
     }
 
