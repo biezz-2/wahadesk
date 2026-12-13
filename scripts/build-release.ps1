@@ -85,19 +85,9 @@ foreach ($bin in @("wahadesk.exe", "wahadesk-engine.exe")) {
 $manifestPath = Join-Path $stagingDir "SHA256SUMS.txt"
 Set-Content -Path $manifestPath -Value $sumLines -Encoding UTF8
 
-# Build Inno Setup installer if ISCC.exe is installed
-$iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-if ($iscc) {
-    Write-Host "==> Packaging Windows installer via Inno Setup..."
-    & $iscc.Source (Join-Path $root "packaging\wahadesk.iss")
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $installer = Get-ChildItem (Join-Path $root "dist\WahaDesk-Setup-*.exe") | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($installer) {
-        $ih = (Get-FileHash -Algorithm SHA256 -Path $installer.FullName).Hash.ToLowerInvariant()
-        Add-Content -Path (Join-Path $root "dist\SHA256SUMS.txt") -Value "$ih  $($installer.Name)" -Encoding UTF8
-    }
-} else {
-    Write-Host "==> Inno Setup (iscc.exe) not found; staged release binaries + SHA256SUMS.txt ready at $stagingDir"
-}
+# Build the Inno Setup installer into dist\installer if ISCC.exe is
+# available (PATH, per-user, or Program Files install); skip with a note
+# otherwise. See scripts\build-installer.ps1.
+& (Join-Path $root "scripts\build-installer.ps1") -StagingDir $stagingDir -SkipIfNoIscc
 
 Write-Host "Release artifacts ready in $stagingDir"
