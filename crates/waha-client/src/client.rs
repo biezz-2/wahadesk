@@ -680,7 +680,15 @@ impl WahaClient {
             match filter {
                 Some("channel") => {
                     let channels = self.list_channels(account_id, session).await?;
-                    return Ok(channels.into_iter().skip(offset).take(capped).collect());
+                    let total = channels.len();
+                    let items: Vec<Chat> =
+                        channels.into_iter().skip(offset).take(capped).collect();
+                    let has_more = offset + items.len() < total;
+                    return Ok(Page {
+                        items,
+                        total: Some(total),
+                        has_more,
+                    });
                 }
                 Some("archived") => {
                     let mut archived = Vec::new();
@@ -690,14 +698,22 @@ impl WahaClient {
                         let page = self
                             .overview_page(account_id, session, 200, scan_offset, None)
                             .await?;
-                        let n = page.len();
-                        archived.extend(page.into_iter().filter(|c| c.is_archived));
+                        let n = page.items.len();
+                        archived.extend(page.items.into_iter().filter(|c| c.is_archived));
                         scan_offset += n;
                         if n < 200 || archived.len() >= offset + capped {
                             break;
                         }
                     }
-                    return Ok(archived.into_iter().skip(offset).take(capped).collect());
+                    let total = archived.len();
+                    let items: Vec<Chat> =
+                        archived.into_iter().skip(offset).take(capped).collect();
+                    let has_more = offset + items.len() < total;
+                    return Ok(Page {
+                        items,
+                        total: Some(total),
+                        has_more,
+                    });
                 }
                 _ => {
                     return self
@@ -717,7 +733,7 @@ impl WahaClient {
         limit: usize,
         offset: usize,
         filter: Option<&str>,
-    ) -> Result<Vec<Chat>, WahaClientError> {
+    ) -> Result<Page<Chat>, WahaClientError> {
         let _permit = self
             .limiter
             .acquire()
@@ -742,7 +758,7 @@ impl WahaClient {
             .into_iter()
             .map(|d| d.into_domain(account_id))
             .collect();
-        let (total, has_more) = page_meta(&headers, items.len(), capped);
+        let (total, has_more) = page_meta(&headers, items.len(), limit);
         Ok(Page {
             items,
             total,
@@ -760,9 +776,10 @@ impl WahaClient {
     ) -> Result<Vec<Chat>, WahaClientError> {
         let session = validate_session_name(session)?;
         if !self.is_official_waha() {
-            return self
+            return Ok(self
                 .overview_page(account_id, session, 200, 0, Some("channel"))
-                .await;
+                .await?
+                .items);
         }
         let value = self
             .get_json_value(&["api", session, "channels"], &[])
@@ -3164,13 +3181,13 @@ mod tests {
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
         c.edit_message("default", "628@c.us", "M1", "baru").await.unwrap();
         let req = rx.await.unwrap();
-        assert!(req.starts_with("PUT /api/default/chats/628@c.us/messages/M1 "), "req: {req}");
+        assert!(req.starts_with("PUT /api/default/chats/628%40c.us/messages/M1 "), "req: {req}");
         assert!(req.contains("\"text\":\"baru\""), "req: {req}");
         // delete-for-me embedded saja; remote jujur error tanpa request
         let (url, rx) = spawn_capture_mock().await;
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
         c.delete_message_for_me("default", "628@c.us", "M1", false).await.unwrap();
-        assert!(rx.await.unwrap().starts_with("POST /api/default/chats/628@c.us/messages/M1/delete-for-me "));
+        assert!(rx.await.unwrap().starts_with("POST /api/default/chats/628%40c.us/messages/M1/delete-for-me "));
         assert!(c.delete_message_for_me("default", "628@c.us", "M1", true).await.is_err());
         // forward remote format false_<chatId>_<id>
         let (url, rx) = spawn_capture_mock().await;
@@ -3184,7 +3201,7 @@ mod tests {
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();
         c.pin_message("default", "628@c.us", "M1", Some(604800)).await.unwrap();
         let req = rx.await.unwrap();
-        assert!(req.starts_with("POST /api/default/chats/628@c.us/messages/M1/pin "), "req: {req}");
+        assert!(req.starts_with("POST /api/default/chats/628%40c.us/messages/M1/pin "), "req: {req}");
         assert!(req.contains("604800"), "req: {req}");
         let (url, rx) = spawn_capture_mock().await;
         let c = WahaClient::new(&url, ConnectionKind::Local, "k".into(), None).unwrap();

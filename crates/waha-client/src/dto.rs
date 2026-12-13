@@ -1020,11 +1020,20 @@ pub fn parse_group_metadata(value: &Value, fallback_jid: &str) -> GroupMetadata 
                     .map(|s| s.to_string())
                     .or_else(|| format_phone_from_jid(&jid))
                     .unwrap_or_default();
+                let is_super_admin = matches!(admin_field, Some("superadmin"))
+                    || matches!(role_field, Some("SUPERADMIN") | Some("superadmin"))
+                    || item
+                        .get("isSuperAdmin")
+                        .or_else(|| item.get("is_super_admin"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                 members.push(GroupMember {
                     jid,
                     name,
                     phone,
                     is_admin,
+                    is_super_admin,
+                    error: 0,
                 });
             }
         }
@@ -1054,6 +1063,9 @@ pub fn parse_group_metadata(value: &Value, fallback_jid: &str) -> GroupMetadata 
             .get("can_add_group")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        // Field admin/komunitas baru: WAHA resmi tidak melaporkannya di
+        // respons ini -> default jujur (false/kosong), bukan karangan.
+        ..Default::default()
     }
 }
 

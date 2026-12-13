@@ -2996,10 +2996,6 @@ func (e *Engine) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		mime:      mime,
 		filename:  req.Filename,
 		durationS: int64(voiceSeconds),
-		msgType:   msgType,
-		body:      body,
-		mime:      mime,
-		filename:  req.Filename,
 		// Proto kiriman baru wajib tersimpan agar bisa diteruskan asli.
 		protoB64: subMessageProtoB64(waMsg),
 	}, resp.Timestamp.Unix(), -1, -1, -1, 0)
