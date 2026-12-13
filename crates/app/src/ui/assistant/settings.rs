@@ -6,8 +6,10 @@ use wahadesk_assistant::{all_tool_specs, ProviderKind, ScopeKind, ToolCategory, 
 pub enum AssistantSettingsAction {
     None,
     ToggleAssistantEnabled(bool),
+    ToggleProviderEnabled(bool),
     SaveProviderConfig,
     TestProviderConnection,
+    ClearProviderApiKey,
     SetToolMode { tool_name: String, mode: ToolMode },
     ToggleMcpServer(bool),
     ExportAuditLog,
@@ -15,7 +17,7 @@ pub enum AssistantSettingsAction {
     DisableAndClearHistory,
 }
 
-/// L18, L19, L20 & F9-U03: Complete Assistant Settings panel rendered inside Settings › Asisten AI.
+/// L18, L19, L20 & F9-U03: Complete Assistant Settings panel rendered inside Settings - Asisten AI.
 pub fn render_assistant_settings(
     ui: &mut egui::Ui,
     state: &mut AssistantUiState,
@@ -24,10 +26,14 @@ pub fn render_assistant_settings(
 ) -> AssistantSettingsAction {
     let mut action = AssistantSettingsAction::None;
 
-    ui.label(rich_bold("Asisten WahaDesk (lokal eksperimental)", 20.0, TEXT_BRIGHT));
+    ui.label(rich_bold(
+        "Asisten WahaDesk (eksperimental)",
+        20.0,
+        TEXT_BRIGHT,
+    ));
     ui.add_space(4.0);
     ui.label(rich_regular(
-        "Konfigurasi provider OpenAI/Anthropic dapat disimpan, tetapi provider belum tersambung untuk chat: jawaban saat ini hanya ringkasan lokal pesan belum dibaca. Default nonaktif.",
+        "Ringkasan chat memakai provider OpenAI-compatible/Anthropic-compatible yang Anda konfigurasi di bawah bila asisten aktif, provider aktif, dan API key tersimpan (runtime lokal seperti Ollama boleh tanpa key). Tanpa itu, ringkasan dibuat lokal. Default asisten nonaktif; isi chat hanya dikirim ke provider setelah konfirmasi privasi.",
         12.5,
         TEXT_SECONDARY,
     ));
@@ -35,7 +41,7 @@ pub fn render_assistant_settings(
 
     let mut enabled = assistant_flag;
     if ui
-        .checkbox(&mut enabled, "Aktifkan asisten lokal eksperimental")
+        .checkbox(&mut enabled, "Aktifkan asisten eksperimental")
         .changed()
     {
         action = AssistantSettingsAction::ToggleAssistantEnabled(enabled);
@@ -76,6 +82,17 @@ pub fn render_assistant_settings(
 
     match state.subtab {
         AssistantSettingsSubtab::Provider => {
+            let mut provider_on = state.provider_enabled;
+            if ui
+                .checkbox(
+                    &mut provider_on,
+                    "Gunakan provider ini untuk ringkasan chat (nonaktif = ringkasan lokal)",
+                )
+                .changed()
+            {
+                action = AssistantSettingsAction::ToggleProviderEnabled(provider_on);
+            }
+            ui.add_space(8.0);
             ui.label(rich_semibold("Format Penyedia", 13.5, TEXT_BRIGHT));
             ui.horizontal(|ui| {
                 ui.selectable_value(
@@ -96,18 +113,20 @@ pub fn render_assistant_settings(
                     .hint_text("https://api.openai.com/v1 atau http://127.0.0.1:11434/v1")
                     .desired_width(480.0),
             );
-            match state.provider_cfg.resolved_endpoint_url() {
+            let url_ok = match state.provider_cfg.resolved_endpoint_url() {
                 Ok(url) => {
                     ui.label(rich_regular(
                         format!("URL akhir: {url}"),
                         11.5,
                         ACCENT_GREEN,
                     ));
+                    true
                 }
                 Err(e) => {
                     ui.label(rich_regular(e.to_string(), 11.5, ACCENT_DANGER));
+                    false
                 }
-            }
+            };
             ui.add_space(8.0);
             ui.label(rich_medium(
                 "Nama Model (dinamis, tidak di-hardcode)",
@@ -119,18 +138,38 @@ pub fn render_assistant_settings(
                     .hint_text("Contoh: gpt-4o-mini, claude-sonnet-4-6, qwen2.5:7b")
                     .desired_width(480.0),
             );
+            let model_ok = !state.provider_cfg.model.trim().is_empty();
+            if !model_ok {
+                ui.label(rich_regular("Nama model wajib diisi.", 11.5, ACCENT_DANGER));
+            }
             ui.add_space(8.0);
             ui.label(rich_medium(
-                "API Key (disimpan di Windows Credential Manager, tidak pernah di SQLite)",
+                "API Key (disimpan di Windows Credential Manager, tidak pernah di SQLite/log)",
                 12.5,
                 TEXT_PRIMARY,
             ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.provider_api_key_draft)
                     .password(true)
-                    .hint_text("Masukkan API key penyedia (opsional untuk Ollama lokal)")
+                    .hint_text(if state.provider_has_saved_key {
+                        "API key sudah tersimpan; kosongkan untuk mempertahankan, isi untuk mengganti"
+                    } else {
+                        "Masukkan API key penyedia (opsional untuk Ollama lokal)"
+                    })
                     .desired_width(480.0),
             );
+            if state.provider_has_saved_key {
+                ui.horizontal(|ui| {
+                    ui.label(rich_regular(
+                        "Status: API key tersimpan di Windows Credential Manager.",
+                        11.5,
+                        ACCENT_GREEN,
+                    ));
+                    if ui.small_button("Hapus API key").clicked() {
+                        action = AssistantSettingsAction::ClearProviderApiKey;
+                    }
+                });
+            }
             ui.add_space(8.0);
             egui::Frame::new()
                 .fill(BG_DOC_CARD)
@@ -153,17 +192,28 @@ pub fn render_assistant_settings(
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
-                        state.provider_consent_accepted,
+                        state.provider_consent_accepted && url_ok && model_ok,
                         egui::Button::new("Simpan Penyedia"),
                     )
                     .clicked()
                 {
                     action = AssistantSettingsAction::SaveProviderConfig;
                 }
-                if ui.button("Tes Koneksi (Auth + Stream + Tool)").clicked() {
+                if ui
+                    .add_enabled(
+                        url_ok && model_ok,
+                        egui::Button::new("Tes Koneksi (GET /models + probe chat)"),
+                    )
+                    .clicked()
+                {
                     action = AssistantSettingsAction::TestProviderConnection;
                 }
             });
+            ui.label(rich_regular(
+                "Tes koneksi hanya berjalan saat tombol ditekan dan tidak mengirim isi chat, hanya GET /models dan probe chat kecil.",
+                11.5,
+                TEXT_SECONDARY,
+            ));
             if let Some(ref st) = state.provider_test_status {
                 ui.add_space(6.0);
                 ui.label(rich_regular(st, 12.0, ACCENT_BLUE));
@@ -171,7 +221,7 @@ pub fn render_assistant_settings(
         }
         AssistantSettingsSubtab::Tools => {
             ui.label(rich_regular(
-                "Alat yang berstatus 'Mati' tidak dikirim ke model sama sekali (F9-S09). Setelah sesi membaca isi chat, semua alat tulis tetap memerlukan konfirmasi manusia walau diatur ke Otomatis (F9-S02).",
+                "Alat yang berstatus 'Mati' tidak dikirim ke model sama sekali (F9-S09). Setelah sesi membaca isi chat, semua alat tulis tetap memerlukan konfirmasi manusia walau diatur ke Otomatis (F9-S02). Jalur ringkasan chat tidak menawarkan alat apa pun ke model.",
                 12.0,
                 TEXT_SECONDARY,
             ));
@@ -192,7 +242,7 @@ pub fn render_assistant_settings(
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(rich_semibold(
-                                    format!("{} · {}", spec.id, spec.name),
+                                    format!("{} - {}", spec.id, spec.name),
                                     13.0,
                                     if is_write { ACCENT_DANGER } else { TEXT_BRIGHT },
                                 ));
@@ -246,8 +296,11 @@ pub fn render_assistant_settings(
             );
             ui.label(rich_regular(
                 format!(
-                    "Batas kirim aktif: maksimum {} pesan/menit dan {} pesan/hari (tanpa broadcast).",
-                    state.policy.max_sends_per_minute, state.policy.max_sends_per_day
+                    "Batas kirim aktif: maksimum {} pesan/menit dan {} pesan/hari (tanpa broadcast). Ringkasan provider dibatasi {} pesan / {} karakter per permintaan.",
+                    state.policy.max_sends_per_minute,
+                    state.policy.max_sends_per_day,
+                    wahadesk_assistant::MAX_SUMMARY_MESSAGES,
+                    wahadesk_assistant::MAX_SUMMARY_CHARS,
                 ),
                 12.0,
                 TEXT_SECONDARY,

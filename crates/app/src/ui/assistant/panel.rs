@@ -1,14 +1,22 @@
 use crate::theme::*;
 use crate::ui::assistant::approval::{render_approval_card, ApprovalCardAction};
 use crate::ui::assistant::tool_card::{extract_message_citations, render_tool_card};
-use crate::ui::assistant::AssistantUiState;
+use crate::ui::assistant::{AssistantUiState, SummaryScope};
 use crate::ui::icons::{icon_button, inline_icon, Icon};
 use eframe::egui;
 use wahadesk_assistant::neutralize_auto_loaded_images;
 
 pub enum AssistantPanelAction {
     None,
-    SendPrompt(String),
+    SendPrompt {
+        prompt: String,
+        scope: SummaryScope,
+    },
+    /// Pengguna menyetujui pengiriman isi chat ke provider (sekali per sesi).
+    ConfirmProviderSummary,
+    /// Pengguna memilih ringkasan lokal untuk permintaan yang tertunda.
+    UseLocalSummary,
+    CancelPendingSummary,
     CancelStream,
     NewSession,
     SelectSession(usize),
@@ -27,20 +35,39 @@ pub enum AssistantPanelAction {
     OpenSettings,
 }
 
-const SUGGESTION_CHIPS: &[(&str, &str)] = &[
-    ("U1: Ringkas belum dibaca", "Ringkas semua pesan yang belum dibaca lintas chat, urut prioritas tanpa menandai terbaca."),
-    ("U2: Menunggu balasan", "Siapa saja yang sedang menunggu balasan saya? Buatkan draf balasan untuk mereka."),
-    ("U3: Cari info penting", "Kapan Budi mengirim invoice atau informasi pembayaran? Sertakan sumber pesannya."),
-    ("U4: Ringkas grup aktif", "Ringkas obrolan grup yang sedang aktif: keputusan, pertanyaan terbuka, tugas, dan tenggat."),
+const SUGGESTION_CHIPS: &[(&str, &str, Option<SummaryScope>)] = &[
+    (
+        "U1: Ringkas belum dibaca",
+        "Ringkas semua pesan yang belum dibaca lintas chat, urut prioritas tanpa menandai terbaca.",
+        Some(SummaryScope::Unread),
+    ),
+    (
+        "U2: Menunggu balasan",
+        "Siapa saja yang sedang menunggu balasan saya? Buatkan draf balasan untuk mereka.",
+        None,
+    ),
+    (
+        "U3: Cari info penting",
+        "Kapan Budi mengirim invoice atau informasi pembayaran? Sertakan sumber pesannya.",
+        None,
+    ),
+    (
+        "U4: Ringkas grup aktif",
+        "Ringkas obrolan grup yang sedang aktif: keputusan, pertanyaan terbuka, tugas, dan tenggat.",
+        Some(SummaryScope::ActiveChat),
+    ),
 ];
 
 /// L21 & F9-U01: Dedicated Assistant View (Col 2 sessions + Col 3 conversation, tool cards,
-/// approval cards, U1–U4 suggestion chips, and global Kill Switch).
+/// approval cards, U1-U4 suggestion chips, and global Kill Switch).
+/// Ringkasan memakai provider AI bila terkonfigurasi+aktif (dengan
+/// konfirmasi privasi sekali per sesi), selain itu ringkasan lokal.
 pub fn render_assistant_view(
     ctx: &egui::Context,
     state: &mut AssistantUiState,
 ) -> AssistantPanelAction {
     let mut action = AssistantPanelAction::None;
+    let provider_usable = state.provider_usable();
 
     // Col 2: Assistant Sessions Sidebar (412px)
     egui::SidePanel::left("wahadesk_assistant_sessions")
@@ -64,7 +91,11 @@ pub fn render_assistant_view(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         inline_icon(ui, Icon::Assistant, 20.0, ACCENT_BLUE);
-                        ui.label(rich_bold("Asisten WahaDesk (lokal eksperimental)", 18.0, TEXT_BRIGHT));
+                        ui.label(rich_bold(
+                            "Asisten WahaDesk (eksperimental)",
+                            18.0,
+                            TEXT_BRIGHT,
+                        ));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
@@ -154,21 +185,22 @@ pub fn render_assistant_view(
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(0.0))
         .show(ctx, |ui| {
-            // Header
+            // Header: sumber ringkasan dinyatakan apa adanya.
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(22, 14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(rich_semibold(
-                            "Mode lokal eksperimental (provider AI belum tersambung untuk chat)".to_string()
-                                + &format!(
-                                " - konfigurasi: {} · {}",
-                                state.provider_cfg.name, state.provider_cfg.model
-                            ),
-                            15.0,
-                            TEXT_BRIGHT,
-                        ));
+                        let mode_label = if provider_usable {
+                            format!(
+                                "Ringkasan lewat {} (eksperimental)",
+                                state.provider_source_label()
+                            )
+                        } else {
+                            "Mode lokal eksperimental (provider AI nonaktif/belum terkonfigurasi)"
+                                .to_string()
+                        };
+                        ui.label(rich_semibold(mode_label, 15.0, TEXT_BRIGHT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if state.policy.session_tainted {
                                 egui::Frame::new()
@@ -216,36 +248,42 @@ pub fn render_assistant_view(
                                     ));
                                     ui.add_space(6.0);
                                     ui.label(rich_regular(
-                                        "Provider AI belum tersambung untuk chat: jawaban saat ini hanya ringkasan lokal pesan belum dibaca. Chat terkunci dan pesan sekali lihat dikecualikan.",
+                                        if provider_usable {
+                                            "Ringkasan dibuat oleh provider AI yang Anda konfigurasi; isi chat dalam cakupan dikirim ke provider itu setelah konfirmasi privasi. Chat terkunci dan pesan sekali lihat dikecualikan."
+                                        } else {
+                                            "Provider AI nonaktif/belum terkonfigurasi: jawaban saat ini hanya ringkasan lokal pesan belum dibaca/chat aktif. Chat terkunci dan pesan sekali lihat dikecualikan."
+                                        },
                                         12.5,
                                         TEXT_SECONDARY,
                                     ));
                                     ui.add_space(18.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        for (chip_idx, &(chip_lbl, prompt)) in
-                                            SUGGESTION_CHIPS.iter().enumerate()
-                                        {
+                                        for &(chip_lbl, prompt, scope) in SUGGESTION_CHIPS {
                                             let chip_resp = ui.add_enabled(
-                                                chip_idx == 0,
-
-                                                    egui::Button::new(rich_medium(
-                                                        chip_lbl,
-                                                        12.5,
-                                                        ACTIVE_PILL_TEXT,
-                                                    ))
-                                                    .fill(ACTIVE_PILL_BG)
-                                                    .corner_radius(egui::CornerRadius::same(16)),
-                                                );
-                                            let chip_resp = if chip_idx == 0 {
+                                                scope.is_some(),
+                                                egui::Button::new(rich_medium(
+                                                    chip_lbl,
+                                                    12.5,
+                                                    ACTIVE_PILL_TEXT,
+                                                ))
+                                                .fill(ACTIVE_PILL_BG)
+                                                .corner_radius(egui::CornerRadius::same(16)),
+                                            );
+                                            let chip_resp = if scope.is_some() {
                                                 chip_resp
                                             } else {
                                                 chip_resp.on_disabled_hover_text(
-                                                    "Belum didukung jawaban lokal saat ini",
+                                                    "Belum didukung saat ini",
                                                 )
                                             };
                                             if chip_resp.clicked() {
-                                                action =
-                                                    AssistantPanelAction::SendPrompt(prompt.into());
+                                                if let Some(scope) = scope {
+                                                    action =
+                                                        AssistantPanelAction::SendPrompt {
+                                                            prompt: prompt.into(),
+                                                            scope,
+                                                        };
+                                                }
                                             }
                                         }
                                     });
@@ -268,6 +306,14 @@ pub fn render_assistant_view(
                                         .inner_margin(egui::Margin::symmetric(14, 10))
                                         .show(ui, |ui| {
                                             ui.set_max_width(680.0);
+                                            if let Some(label) = &m.source_label {
+                                                ui.label(rich_medium(
+                                                    label,
+                                                    11.0,
+                                                    ACCENT_BLUE,
+                                                ));
+                                                ui.add_space(4.0);
+                                            }
                                             ui.add(
                                                 egui::Label::new(rich_regular(
                                                     &safe_text,
@@ -303,6 +349,18 @@ pub fn render_assistant_view(
                                         });
                                     ui.add_space(10.0);
                                 }
+                            }
+
+                            if state.summary_in_flight.is_some() {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(rich_regular(
+                                        "Meminta ringkasan ke provider AI...",
+                                        12.5,
+                                        TEXT_SECONDARY,
+                                    ));
+                                });
+                                ui.add_space(10.0);
                             }
 
                             // Pending F9-S03 Approval Cards
@@ -344,21 +402,69 @@ pub fn render_assistant_view(
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut state.input_draft)
                                         .frame(false)
-                                        .hint_text("Minta ringkasan lokal pesan belum dibaca...")
+                                        .hint_text(if provider_usable {
+                                            "Minta ringkasan pesan belum dibaca (provider AI)..."
+                                        } else {
+                                            "Minta ringkasan lokal pesan belum dibaca..."
+                                        })
                                         .desired_width((ui.available_width() - 90.0).max(160.0)),
                                 );
                                 let enter = edit.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 if (enter || ui.button("Kirim").clicked())
                                     && !state.input_draft.trim().is_empty()
+                                    && state.summary_in_flight.is_none()
                                 {
                                     let p = std::mem::take(&mut state.input_draft);
-                                    action = AssistantPanelAction::SendPrompt(p);
+                                    action = AssistantPanelAction::SendPrompt {
+                                        prompt: p,
+                                        scope: SummaryScope::Unread,
+                                    };
                                 }
                             });
                         });
                 });
         });
+
+    // Konfirmasi privasi sekali per sesi sebelum isi chat dikirim ke
+    // provider. Pengguna selalu bisa memilih ringkasan lokal.
+    if let Some(pending) = state.pending_summary.clone() {
+        egui::Window::new("Kirim isi chat ke provider AI?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(rich_regular(
+                    state.provider_cfg.consent_notice(),
+                    12.5,
+                    TEXT_PRIMARY,
+                ));
+                ui.add_space(6.0);
+                ui.label(rich_regular(
+                    format!(
+                        "Cakupan kali ini: {} (maksimum {} pesan / {} karakter). Persetujuan ini berlaku untuk sesi aplikasi ini; ringkasan berikutnya dalam sesi yang sama tidak ditanya lagi.",
+                        pending.scope.label(),
+                        wahadesk_assistant::MAX_SUMMARY_MESSAGES,
+                        wahadesk_assistant::MAX_SUMMARY_CHARS,
+                    ),
+                    12.5,
+                    TEXT_SECONDARY,
+                ));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Kirim ke provider").clicked() {
+                        action = AssistantPanelAction::ConfirmProviderSummary;
+                    }
+                    if ui.button("Pakai ringkasan lokal").clicked() {
+                        action = AssistantPanelAction::UseLocalSummary;
+                    }
+                    if ui.button("Batal").clicked() {
+                        action = AssistantPanelAction::CancelPendingSummary;
+                    }
+                });
+            });
+    }
 
     action
 }

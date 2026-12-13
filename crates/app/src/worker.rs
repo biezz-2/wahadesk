@@ -1,3 +1,4 @@
+use crate::assistant_summary::{load_saved_assistant_provider, summarize_chat_via_provider};
 use crate::embedded_engine::{EmbeddedEngine, EMBEDDED_ACCOUNT_ID, EMBEDDED_INSTANCE_ID};
 use chrono::Utc;
 use eframe::egui;
@@ -492,6 +493,23 @@ pub enum AppCommand {
     ClearAssistantHistory {
         account_id: String,
     },
+    /// Muat konfigurasi provider tersimpan + status ada/tidaknya API key
+    /// di OS Keyring (nilai key tidak pernah dikirim ke UI).
+    LoadAssistantProvider,
+    ClearAssistantProviderApiKey {
+        secret_ref: String,
+    },
+    /// Ringkasan chat lewat provider AI terkonfigurasi. Worker membaca
+    /// konteks dari cache lokal (chat terkunci/sekali lihat dikecualikan),
+    /// membatasi jumlah pesan/karakter, lalu POST ke provider.
+    SummarizeChatWithProvider {
+        account_id: String,
+        session_id: String,
+        prompt: String,
+        scope: crate::ui::assistant::SummaryScope,
+        chat_id: Option<String>,
+        redact: bool,
+    },
     // F10 Calls commands
     LoadCalls {
         account_id: String,
@@ -556,6 +574,20 @@ impl std::fmt::Debug for AppCommand {
             _ => f.write_str("AppCommand(..)"),
         }
     }
+}
+
+/// Hasil permintaan ringkasan provider. `NotConfigured` membuat UI jatuh
+/// ke ringkasan lokal berlabel jujur; `Failed` ditampilkan apa adanya.
+#[derive(Debug, Clone)]
+pub enum AssistantSummaryOutcome {
+    Provider {
+        text: String,
+        source_label: String,
+        included_messages: usize,
+        truncated: bool,
+    },
+    NotConfigured(String),
+    Failed(String),
 }
 
 #[derive(Debug)]
@@ -728,6 +760,14 @@ pub enum AppEvent {
         value: Option<String>,
     },
     AssistantProviderTested(String),
+    AssistantProviderLoaded {
+        config: Option<wahadesk_assistant::ProviderConfig>,
+        has_saved_key: bool,
+    },
+    AssistantSummaryReady {
+        session_id: String,
+        outcome: AssistantSummaryOutcome,
+    },
     AssistantAuditLoaded(Vec<wahadesk_storage::AiAuditRecord>),
     CallsLoaded(Vec<wahadesk_storage::CallRecord>),
     StatusNotice(String),
@@ -3593,6 +3633,25 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 config,
                                 api_key_opt,
                             } => {
+                                if let Err(e) =
+                                    wahadesk_assistant::validate_provider_url(&config.base_url)
+                                {
+                                    emit(AppEvent::Error(format!(
+                                        "Konfigurasi provider tidak disimpan: {e}"
+                                    )));
+                                    continue;
+                                }
+                                if config.model.trim().is_empty() {
+                                    emit(AppEvent::Error(
+                                        "Konfigurasi provider tidak disimpan: nama model kosong."
+                                            .into(),
+                                    ));
+                                    continue;
+                                }
+                                let key_supplied = api_key_opt
+                                    .as_deref()
+                                    .map(|s| !s.trim().is_empty())
+                                    .unwrap_or(false);
                                 if let Some(key) = api_key_opt.filter(|s| !s.trim().is_empty()) {
                                     if let Err(e) = wahadesk_assistant::store_provider_api_key(
                                         &config.secret_ref,
@@ -3611,15 +3670,31 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                     base_url: config.base_url.clone(),
                                     model: config.model.clone(),
                                     secret_ref: config.secret_ref.clone(),
-                                    supports_tools: true,
+                                    // Belum teruji sampai tes koneksi berhasil;
+                                    // jangan klaim dukungan tool lebih dulu.
+                                    supports_tools: false,
                                     consented_at: Some(Utc::now().timestamp()),
                                     created_at: Utc::now().timestamp(),
                                 };
                                 match storage.upsert_ai_provider(&rec).await {
-                                    Ok(()) => emit(AppEvent::StatusNotice(
-                                        "Penyedia Asisten AI tersimpan aman (API key di OS Keyring)."
-                                            .into(),
-                                    )),
+                                    Ok(()) => {
+                                        emit(AppEvent::StatusNotice(
+                                            "Penyedia Asisten AI tersimpan aman (API key di Windows Credential Manager)."
+                                                .into(),
+                                        ));
+                                        let mut saved_cfg = config.clone();
+                                        saved_cfg.consented_at = rec.consented_at;
+                                        let has_saved_key = key_supplied
+                                            || wahadesk_assistant::load_provider_api_key(
+                                                &config.secret_ref,
+                                            )
+                                            .map(|s| !s.is_empty())
+                                            .unwrap_or(false);
+                                        emit(AppEvent::AssistantProviderLoaded {
+                                            config: Some(saved_cfg),
+                                            has_saved_key,
+                                        });
+                                    }
                                     Err(e) => emit(AppEvent::Error(e.to_string())),
                                 }
                             }
@@ -3682,6 +3757,62 @@ pub fn spawn_worker(ctx: egui::Context, db_path: PathBuf) -> WorkerHandle {
                                 emit(AppEvent::StatusNotice(
                                     "Riwayat percakapan asisten dihapus.".into(),
                                 ));
+                            }
+                            AppCommand::LoadAssistantProvider => {
+                                let (config, has_saved_key) =
+                                    load_saved_assistant_provider(&storage).await;
+                                emit(AppEvent::AssistantProviderLoaded {
+                                    config,
+                                    has_saved_key,
+                                });
+                            }
+                            AppCommand::ClearAssistantProviderApiKey { secret_ref } => {
+                                match wahadesk_assistant::delete_provider_api_key(&secret_ref) {
+                                    Ok(()) => {
+                                        emit(AppEvent::StatusNotice(
+                                            "API key provider dihapus dari Windows Credential Manager."
+                                                .into(),
+                                        ));
+                                        let (config, has_saved_key) =
+                                            load_saved_assistant_provider(&storage).await;
+                                        emit(AppEvent::AssistantProviderLoaded {
+                                            config,
+                                            has_saved_key,
+                                        });
+                                    }
+                                    Err(e) => emit(AppEvent::Error(format!(
+                                        "Gagal menghapus API key provider: {e}"
+                                    ))),
+                                }
+                            }
+                            AppCommand::SummarizeChatWithProvider {
+                                account_id,
+                                session_id,
+                                prompt,
+                                scope,
+                                chat_id,
+                                redact,
+                            } => {
+                                let storage_bg = storage.clone();
+                                let evt_bg = evt_tx.clone();
+                                let ctx_bg = ctx.clone();
+                                tokio::spawn(async move {
+                                    let outcome = summarize_chat_via_provider(
+                                        &storage_bg,
+                                        &account_id,
+                                        &session_id,
+                                        &prompt,
+                                        scope,
+                                        chat_id.as_deref(),
+                                        redact,
+                                    )
+                                    .await;
+                                    let _ = evt_bg.send(AppEvent::AssistantSummaryReady {
+                                        session_id,
+                                        outcome,
+                                    });
+                                    ctx_bg.request_repaint();
+                                });
                             }
                             AppCommand::LoadCalls { account_id } => {
                                 match storage.list_calls(&account_id, 100).await {

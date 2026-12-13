@@ -1311,9 +1311,21 @@ impl WahaDeskApp {
                                                     if self.feature_flags.assistant
                                                         && ui.small_button("Ringkas").clicked()
                                                     {
+                                                        // Akses field langsung (bukan
+                                                        // method) agar tidak bentrok
+                                                        // borrow pesan yang sedang
+                                                        // dirender.
+                                                        self.assistant_ui.queued_summary = Some(
+                                                            crate::ui::assistant::PendingSummary {
+                                                                prompt: "Ringkas obrolan ini: keputusan, pertanyaan terbuka, tugas, dan tenggat.".into(),
+                                                                scope: crate::ui::assistant::SummaryScope::ActiveChat,
+                                                                chat_id: self.selected_chat_id.clone(),
+                                                            },
+                                                        );
                                                         self.nav_tab =
                                                             crate::ui::NavTab::Assistant;
                                                     }
+
                                                 });
                                             });
                                     });

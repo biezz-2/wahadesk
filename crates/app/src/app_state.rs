@@ -1237,11 +1237,13 @@ impl WahaDeskApp {
             },
             NavTab::Settings => {
                 self.send_cmd(AppCommand::LoadSecurityEvents);
+                self.send_cmd(AppCommand::LoadAssistantProvider);
                 if let Some(acc_id) = acc_id {
                     self.send_cmd(AppCommand::LoadAssistantAudit { account_id: acc_id });
                 }
             }
             NavTab::Assistant => {
+                self.send_cmd(AppCommand::LoadAssistantProvider);
                 if let Some(acc_id) = acc_id {
                     self.send_cmd(AppCommand::LoadAssistantAudit { account_id: acc_id });
                 }
@@ -1282,6 +1284,9 @@ impl WahaDeskApp {
             "assistant_enabled" => {
                 self.feature_flags.assistant = on;
                 self.assistant_ui.policy.assistant_enabled = on;
+            }
+            "assistant_provider_enabled" => {
+                self.assistant_ui.provider_enabled = on;
             }
             "assistant_mcp_server" => self.feature_flags.assistant_mcp_server = on,
             _ => {}
@@ -1764,6 +1769,9 @@ impl WahaDeskApp {
                 | AppCommand::LoadAssistantAudit { .. }
                 | AppCommand::ClearAssistantAudit { .. }
                 | AppCommand::ClearAssistantHistory { .. }
+                | AppCommand::LoadAssistantProvider
+                | AppCommand::ClearAssistantProviderApiKey { .. }
+                | AppCommand::SummarizeChatWithProvider { .. }
                 | AppCommand::LoadCalls { .. } => {}
                 AppCommand::SaveCallRecord { record } => {
                     self.calls_ui.history.insert(0, record);
@@ -1874,12 +1882,14 @@ impl WahaDeskApp {
                         "calls_video",
                         "calls_group",
                         "assistant_enabled",
+                        "assistant_provider_enabled",
                         "assistant_mcp_server",
                         "motion_preference",
                         "ui_zoom",
                     ] {
                         self.send_cmd(AppCommand::LoadSetting { key: key.into() });
                     }
+                    self.send_cmd(AppCommand::LoadAssistantProvider);
                 }
                 AppEvent::ConnectionTested(res) => {
                     self.last_test_result = Some(res);
@@ -2908,6 +2918,7 @@ impl WahaDeskApp {
                             | "calls_video"
                             | "calls_group"
                             | "assistant_enabled"
+                            | "assistant_provider_enabled"
                             | "assistant_mcp_server"
                     ) {
                         if let Some(v) = value.as_deref() {
@@ -2936,6 +2947,31 @@ impl WahaDeskApp {
                 }
                 AppEvent::AssistantProviderTested(msg) => {
                     self.assistant_ui.provider_test_status = Some(msg);
+                }
+                AppEvent::AssistantProviderLoaded {
+                    config,
+                    has_saved_key,
+                } => {
+                    self.assistant_ui.provider_has_saved_key = has_saved_key;
+                    match config {
+                        Some(cfg) => {
+                            // Konfigurasi tersimpan adalah sumber kebenaran
+                            // untuk label sumber dan kelayakan provider.
+                            self.assistant_ui.provider_consent_accepted =
+                                cfg.consented_at.is_some();
+                            self.assistant_ui.provider_cfg = cfg;
+                            self.assistant_ui.provider_config_saved = true;
+                        }
+                        None => {
+                            self.assistant_ui.provider_config_saved = false;
+                        }
+                    }
+                }
+                AppEvent::AssistantSummaryReady {
+                    session_id,
+                    outcome,
+                } => {
+                    self.handle_assistant_summary_outcome(session_id, outcome);
                 }
                 AppEvent::AssistantAuditLoaded(rows) => {
                     self.assistant_ui.audit_log = rows;
@@ -3457,9 +3493,7 @@ impl WahaDeskApp {
                 }
             }
             ChatMenuAction::AskAssistantAboutChat => {
-                if self.feature_flags.assistant {
-                    self.nav_tab = NavTab::Assistant;
-                }
+                self.request_chat_summary(target_id.clone());
             }
             ChatMenuAction::CloseChat => {
                 // Hanya menutup bila sasaran memang chat yang sedang terbuka.
@@ -3761,9 +3795,28 @@ impl WahaDeskApp {
                     self.assistant_ui.policy.kill_switch_active = false;
                 }
                 self.banner_info = Some(if on {
-                    "Asisten lokal eksperimental diaktifkan (jawaban ringkasan lokal; provider AI belum tersambung untuk chat).".into()
+                    if self.assistant_ui.provider_usable() {
+                        "Asisten eksperimental diaktifkan (ringkasan lewat provider AI terkonfigurasi, dengan konfirmasi privasi sekali per sesi).".into()
+                    } else {
+                        "Asisten lokal eksperimental diaktifkan (ringkasan lokal; provider AI nonaktif/belum terkonfigurasi).".into()
+                    }
                 } else {
                     "Asisten AI dinonaktifkan.".into()
+                });
+            }
+            AssistantSettingsAction::ToggleProviderEnabled(on) => {
+                self.assistant_ui.provider_enabled = on;
+                self.save_bool_setting("assistant_provider_enabled", on);
+                self.banner_info = Some(if on {
+                    "Provider AI diaktifkan untuk ringkasan chat.".into()
+                } else {
+                    "Provider AI dinonaktifkan; ringkasan kembali lokal.".into()
+                });
+            }
+            AssistantSettingsAction::ClearProviderApiKey => {
+                self.assistant_ui.provider_api_key_draft.clear();
+                self.send_cmd(AppCommand::ClearAssistantProviderApiKey {
+                    secret_ref: self.assistant_ui.provider_cfg.secret_ref.clone(),
                 });
             }
             AssistantSettingsAction::SaveProviderConfig => {
@@ -3787,7 +3840,7 @@ impl WahaDeskApp {
                     Some(self.assistant_ui.provider_api_key_draft.clone())
                 };
                 self.assistant_ui.provider_test_status =
-                    Some("Menguji autentikasi, streaming, dan tool calling...".into());
+                    Some("Menguji GET /models, streaming, dan tool calling (tanpa isi chat)...".into());
                 self.send_cmd(AppCommand::TestAssistantProvider {
                     config: self.assistant_ui.provider_cfg.clone(),
                     api_key_opt: key_opt,
@@ -3858,6 +3911,9 @@ impl WahaDeskApp {
                 }];
                 self.assistant_ui.active_session_idx = 0;
                 self.assistant_ui.pending_approvals.clear();
+                self.assistant_ui.pending_summary = None;
+                self.assistant_ui.queued_summary = None;
+                self.assistant_ui.provider_session_consented = false;
                 if let Some(acc_id) = self.selected_account_id.clone() {
                     self.send_cmd(AppCommand::ClearAssistantHistory { account_id: acc_id });
                 }
@@ -3868,64 +3924,247 @@ impl WahaDeskApp {
         }
     }
 
+    /// Tombol "Ringkas" di percakapan / menu chat: antrekan ringkasan
+    /// chat sasaran lalu buka tab Asisten (konfirmasi privasi tetap
+    /// berlaku sebelum isi chat dikirim ke provider).
+    pub(crate) fn request_chat_summary(&mut self, chat_id: Option<String>) {
+        if !self.feature_flags.assistant {
+            self.banner_info = Some(
+                "Aktifkan Asisten AI di Setelan terlebih dahulu untuk memakai ringkasan."
+                    .into(),
+            );
+            return;
+        }
+        self.assistant_ui.queued_summary = Some(crate::ui::assistant::PendingSummary {
+            prompt: "Ringkas obrolan ini: keputusan, pertanyaan terbuka, tugas, dan tenggat."
+                .into(),
+            scope: crate::ui::assistant::SummaryScope::ActiveChat,
+            chat_id: chat_id.or_else(|| self.selected_chat_id.clone()),
+        });
+        self.nav_tab = NavTab::Assistant;
+        self.send_cmd(AppCommand::LoadAssistantProvider);
+    }
+
+    fn start_summary_request(&mut self, pending: crate::ui::assistant::PendingSummary) {
+        if self.assistant_ui.summary_in_flight.is_some() {
+            self.banner_info =
+                Some("Ringkasan provider sebelumnya masih berjalan; tunggu sebentar.".into());
+            return;
+        }
+        if self.assistant_ui.provider_usable() && !self.assistant_ui.provider_session_consented {
+            // Konfirmasi privasi sekali per sesi sebelum isi chat pertama
+            // kali dikirim ke provider.
+            self.assistant_ui.pending_summary = Some(pending);
+            return;
+        }
+        let use_provider = self.assistant_ui.provider_usable();
+        self.dispatch_summary(pending, use_provider);
+    }
+
+    fn dispatch_summary(
+        &mut self,
+        pending: crate::ui::assistant::PendingSummary,
+        use_provider: bool,
+    ) {
+        self.assistant_ui.last_summary = Some(pending.clone());
+        let session_id = {
+            let idx = self.assistant_ui.active_session_idx;
+            let Some(sess) = self.assistant_ui.sessions.get_mut(idx) else {
+                return;
+            };
+            if sess.messages.is_empty() {
+                sess.title = crate::ui::helpers::truncate_preview(&pending.prompt, 26);
+            }
+            sess.messages.push(crate::ui::assistant::UiAssistantMessage {
+                is_user: true,
+                text: pending.prompt.clone(),
+                tool_cards: Vec::new(),
+                source_label: None,
+            });
+            sess.id.clone()
+        };
+        if use_provider {
+            if let Some(acc_id) = self.selected_account_id.clone() {
+                self.assistant_ui.summary_in_flight = Some(session_id.clone());
+                self.assistant_ui.streaming_in_flight = true;
+                self.send_cmd(AppCommand::SummarizeChatWithProvider {
+                    account_id: acc_id,
+                    session_id,
+                    prompt: pending.prompt.clone(),
+                    scope: pending.scope,
+                    chat_id: pending
+                        .chat_id
+                        .clone()
+                        .or_else(|| self.selected_chat_id.clone()),
+                    redact: self.assistant_ui.policy.redaction_enabled,
+                });
+                return;
+            }
+            self.push_local_summary(
+                &pending,
+                Some("Tidak ada akun terpilih untuk membaca cache chat; berikut ringkasan lokal dari data yang termuat:"),
+            );
+            return;
+        }
+        self.push_local_summary(&pending, None);
+    }
+
+    fn local_summary_text(&self, pending: &crate::ui::assistant::PendingSummary) -> String {
+        use crate::ui::assistant::SummaryScope;
+        match pending.scope {
+            SummaryScope::Unread => crate::ui::assistant::local_unread_summary(&self.chats),
+            SummaryScope::ActiveChat => {
+                let target = pending
+                    .chat_id
+                    .clone()
+                    .or_else(|| self.selected_chat_id.clone());
+                let chat_name = target
+                    .as_deref()
+                    .and_then(|cid| self.chats.iter().find(|c| c.chat_id == cid))
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "chat aktif".to_string());
+                if target.is_some() && target == self.selected_chat_id {
+                    crate::ui::assistant::local_active_chat_summary(&chat_name, &self.messages)
+                } else {
+                    format!(
+                        "Pesan chat \"{chat_name}\" belum termuat di panel percakapan, jadi ringkasan lokal tidak bisa dibuat dari sini. Buka chat itu lalu coba lagi, atau aktifkan provider AI agar ringkasan dibaca dari cache lokal."
+                    )
+                }
+            }
+        }
+    }
+
+    fn push_local_summary(
+        &mut self,
+        pending: &crate::ui::assistant::PendingSummary,
+        prefix_note: Option<&str>,
+    ) {
+        let local = self.local_summary_text(pending);
+        let text = match prefix_note {
+            Some(note) => format!("{note}\n\n{local}"),
+            None => local,
+        };
+        self.assistant_ui.policy.mark_tainted(true);
+        let idx = self.assistant_ui.active_session_idx;
+        if let Some(sess) = self.assistant_ui.sessions.get_mut(idx) {
+            sess.messages.push(crate::ui::assistant::UiAssistantMessage {
+                is_user: false,
+                text,
+                tool_cards: vec![crate::ui::assistant::UiAssistantToolCard {
+                    tool_name: "ringkasan_lokal".into(),
+                    summary: "Dibuat lokal tanpa provider AI (chat terkunci dikecualikan, tidak menandai terbaca)".into(),
+                    is_error: false,
+                }],
+                source_label: Some("Ringkasan lokal (tanpa provider AI)".into()),
+            });
+        }
+    }
+
+    fn handle_assistant_summary_outcome(
+        &mut self,
+        session_id: String,
+        outcome: crate::worker::AssistantSummaryOutcome,
+    ) {
+        if self.assistant_ui.summary_in_flight.as_deref() == Some(session_id.as_str()) {
+            self.assistant_ui.summary_in_flight = None;
+            self.assistant_ui.streaming_in_flight = false;
+        }
+        use crate::worker::AssistantSummaryOutcome;
+        let pending = self.assistant_ui.last_summary.clone();
+        // Arahkan balasan ke sesi asal permintaan, bukan sesi yang sedang
+        // dibuka bila pengguna berpindah sesi saat menunggu.
+        if let Some(pos) = self
+            .assistant_ui
+            .sessions
+            .iter()
+            .position(|s| s.id == session_id)
+        {
+            self.assistant_ui.active_session_idx = pos;
+        }
+        match outcome {
+            AssistantSummaryOutcome::Provider {
+                text,
+                source_label,
+                included_messages,
+                truncated,
+            } => {
+                self.assistant_ui.policy.mark_tainted(true);
+                let mut text = text;
+                if truncated {
+                    text.push_str(
+                        "\n\n(Catatan: konteks dibatasi, sebagian pesan tidak ikut diringkas.)",
+                    );
+                }
+                let idx = self.assistant_ui.active_session_idx;
+                if let Some(sess) = self.assistant_ui.sessions.get_mut(idx) {
+                    sess.messages.push(crate::ui::assistant::UiAssistantMessage {
+                        is_user: false,
+                        text,
+                        tool_cards: vec![crate::ui::assistant::UiAssistantToolCard {
+                            tool_name: "ringkasan_provider".into(),
+                            summary: format!(
+                                "{included_messages} pesan diringkas (chat terkunci/sekali lihat dikecualikan, tidak menandai terbaca)"
+                            ),
+                            is_error: false,
+                        }],
+                        source_label: Some(source_label),
+                    });
+                }
+            }
+            AssistantSummaryOutcome::NotConfigured(msg) => {
+                if let Some(pending) = pending {
+                    self.push_local_summary(
+                        &pending,
+                        Some(&format!(
+                            "Provider AI belum siap ({msg}) Berikut ringkasan lokal:"
+                        )),
+                    );
+                } else {
+                    self.banner_error = Some(msg);
+                }
+            }
+            AssistantSummaryOutcome::Failed(msg) => {
+                // Galat provider ditampilkan apa adanya, lalu ringkasan
+                // lokal menyusul dengan label yang jelas.
+                if let Some(pending) = pending {
+                    self.push_local_summary(
+                        &pending,
+                        Some(&format!("{msg}\n\nSebagai gantinya, berikut ringkasan lokal:")),
+                    );
+                } else {
+                    self.banner_error = Some(msg);
+                }
+            }
+        }
+    }
+
     fn render_assistant_tab(&mut self, ctx: &egui::Context) {
         let now_secs = ctx.input(|i| i.time);
         let focused = ctx.input(|i| i.focused);
+        if let Some(queued) = self.assistant_ui.queued_summary.take() {
+            self.start_summary_request(queued);
+        }
         match crate::ui::assistant::panel::render_assistant_view(ctx, &mut self.assistant_ui) {
-            crate::ui::assistant::panel::AssistantPanelAction::SendPrompt(prompt) => {
-                if let Some(sess) = self
-                    .assistant_ui
-                    .sessions
-                    .get_mut(self.assistant_ui.active_session_idx)
-                {
-                    if sess.messages.is_empty() {
-                        sess.title = crate::ui::helpers::truncate_preview(&prompt, 26);
-                    }
-                    sess.messages
-                        .push(crate::ui::assistant::UiAssistantMessage {
-                            is_user: true,
-                            text: prompt.clone(),
-                            tool_cards: Vec::new(),
-                        });
-                    // Local responsive summary/citation preview using active chats/messages (never touches locked chats!)
-                    let mut unread_lines = Vec::new();
-                    for c in self
-                        .chats
-                        .iter()
-                        .filter(|c| !c.is_locked && !c.is_archived && c.unread_count > 0)
-                        .take(5)
-                    {
-                        unread_lines.push(format!(
-                            "- {} ({} belum dibaca): {}",
-                            c.name,
-                            c.unread_count,
-                            c.last_message_preview.as_deref().unwrap_or("")
-                        ));
-                    }
-                    // Tanpa sitasi palsu: ringkasan lokal ini tidak
-                    // menautkan pesan sumber tertentu.
-                    let reply = if unread_lines.is_empty() {
-                        "Jawaban lokal eksperimental (provider AI belum tersambung untuk chat): tidak ditemukan pesan belum dibaca dalam cakupan.".to_string()
-                    } else {
-                        format!(
-                            "Jawaban lokal eksperimental (provider AI belum tersambung untuk chat; prompt apa pun saat ini hanya diringkas dari pesan belum dibaca, tidak menandai terbaca, chat terkunci dikecualikan):\n{}",
-                            unread_lines.join("\n")
-                        )
-                    };
-                    self.assistant_ui.policy.mark_tainted(true);
-                    sess.messages
-                        .push(crate::ui::assistant::UiAssistantMessage {
-                            is_user: false,
-                            text: reply,
-                            tool_cards: vec![crate::ui::assistant::UiAssistantToolCard {
-                                tool_name: "ringkasan_lokal_belum_dibaca".into(),
-                                summary:
-                                    "Dibaca tanpa menandai terbaca (chat terkunci dikecualikan)"
-                                        .into(),
-                                is_error: false,
-                            }],
-                        });
+            crate::ui::assistant::panel::AssistantPanelAction::SendPrompt { prompt, scope } => {
+                self.start_summary_request(crate::ui::assistant::PendingSummary {
+                    prompt,
+                    scope,
+                    chat_id: self.selected_chat_id.clone(),
+                });
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::ConfirmProviderSummary => {
+                self.assistant_ui.provider_session_consented = true;
+                if let Some(pending) = self.assistant_ui.pending_summary.take() {
+                    self.dispatch_summary(pending, true);
                 }
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::UseLocalSummary => {
+                if let Some(pending) = self.assistant_ui.pending_summary.take() {
+                    self.dispatch_summary(pending, false);
+                }
+            }
+            crate::ui::assistant::panel::AssistantPanelAction::CancelPendingSummary => {
+                self.assistant_ui.pending_summary = None;
             }
             crate::ui::assistant::panel::AssistantPanelAction::CancelStream => {
                 self.assistant_ui.streaming_in_flight = false;
@@ -3990,6 +4229,9 @@ impl WahaDeskApp {
                 self.assistant_ui.policy.trigger_kill_switch();
                 self.assistant_ui.streaming_in_flight = false;
                 self.assistant_ui.pending_approvals.clear();
+                self.assistant_ui.pending_summary = None;
+                self.assistant_ui.queued_summary = None;
+                self.assistant_ui.provider_session_consented = false;
                 self.nav_tab = NavTab::Chats;
                 self.banner_info =
                     Some("Kill Switch diaktifkan: Asisten dihentikan segera.".into());

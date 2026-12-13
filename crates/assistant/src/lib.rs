@@ -2,6 +2,7 @@ pub mod agent;
 pub mod policy;
 pub mod provider;
 pub mod redact;
+pub mod summary;
 pub mod tools;
 
 pub use agent::{
@@ -13,11 +14,15 @@ pub use policy::{
     SecurityPolicyEngine, ToolCategory, ToolMode, ToolSpec,
 };
 pub use provider::{
-    build_provider, load_provider_api_key, store_provider_api_key, test_provider_connection,
-    validate_provider_url, AnthropicProvider, BoxFuture, ChatMessage, ChatRole,
-    ConnectionCheckReport, OpenAiProvider, Provider, ProviderConfig, ProviderError, ProviderKind,
-    ProviderSecret, StreamDelta, ToolCallRequest, ToolDefinition, TurnRequest, TurnResponse,
-    ANTHROPIC_API_VERSION,
+    build_provider, delete_provider_api_key, is_loopback_provider_url, load_provider_api_key,
+    store_provider_api_key, test_provider_connection, validate_provider_url, AnthropicProvider,
+    BoxFuture, ChatMessage, ChatRole, ConnectionCheckReport, OpenAiProvider, Provider,
+    ProviderConfig, ProviderError, ProviderKind, ProviderSecret, StreamDelta, ToolCallRequest,
+    ToolDefinition, TurnRequest, TurnResponse, ANTHROPIC_API_VERSION,
+};
+pub use summary::{
+    build_summary_transcript, summarize_chat_with_provider, SummaryTranscript,
+    MAX_SUMMARY_CHARS, MAX_SUMMARY_MESSAGES, MAX_SUMMARY_MESSAGE_CHARS,
 };
 pub use redact::{
     detect_hidden_characters, neutralize_auto_loaded_images, redact_sensitive_for_llm,
@@ -372,7 +377,13 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         ));
-        let (base, _) = spawn_mock_http_server(vec![chat_only_sse]).await;
+        // Tes koneksi kini GET /models dulu, baru probe chat.
+        let models_json = http_status(
+            200,
+            "OK",
+            "{\"data\":[{\"id\":\"local-llama\"},{\"id\":\"model-lain\"}]}",
+        );
+        let (base, _) = spawn_mock_http_server(vec![models_json, chat_only_sse]).await;
         let cfg = ProviderConfig {
             id: "oa-chat-only".into(),
             name: "ChatOnly".into(),
@@ -704,5 +715,95 @@ mod tests {
         let audits = storage.list_ai_audit("acc-sec", 10).await.unwrap();
         assert_eq!(audits.len(), 2);
         assert!(audits.iter().any(|a| a.decision == "needs_approval"));
+    }
+
+    #[test]
+    fn provider_url_rejects_credentials_and_query_and_validate_for_use() {
+        assert!(matches!(
+            validate_provider_url("https://user:pass@api.example.com/v1"),
+            Err(ProviderError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            validate_provider_url("https://api.example.com/v1?api_key=abc"),
+            Err(ProviderError::InvalidUrl(_))
+        ));
+        assert!(is_loopback_provider_url("http://127.0.0.1:11434/v1"));
+        assert!(!is_loopback_provider_url("https://api.openai.com/v1"));
+
+        let mut cfg = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: "https://api.example.com/v1".into(),
+            model: "m1".into(),
+            secret_ref: "ref".into(),
+            max_tokens: None,
+            timeout_secs: 30,
+            consented_at: Some(1),
+        };
+        // Remote tanpa key: belum terkonfigurasi.
+        assert!(cfg.validate_for_use(&ProviderSecret::default()).is_err());
+        assert!(cfg
+            .validate_for_use(&ProviderSecret::new("sk-uji"))
+            .is_ok());
+        // Tanpa persetujuan: tidak boleh dipakai walau ada key.
+        cfg.consented_at = None;
+        assert!(cfg
+            .validate_for_use(&ProviderSecret::new("sk-uji"))
+            .is_err());
+        // Loopback lokal boleh tanpa key (Ollama), tetap wajib persetujuan.
+        cfg.base_url = "http://127.0.0.1:11434/v1".into();
+        cfg.consented_at = Some(1);
+        assert!(cfg.validate_for_use(&ProviderSecret::default()).is_ok());
+        // Model kosong: belum terkonfigurasi.
+        cfg.model = "  ".into();
+        assert!(cfg.validate_for_use(&ProviderSecret::default()).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_connection_models_401_fails_and_404_falls_back_to_chat_probe() {
+        let cfg = |base: String| ProviderConfig {
+            id: "tc".into(),
+            name: "TC".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: format!("{base}/v1"),
+            model: "m1".into(),
+            secret_ref: "ref".into(),
+            max_tokens: None,
+            timeout_secs: 15,
+            consented_at: Some(1),
+        };
+        // 401 di /models: galat auth jujur, probe chat tidak dicoba.
+        let (base, captured) = spawn_mock_http_server(vec![http_status(
+            401,
+            "Unauthorized",
+            "{\"error\":{\"message\":\"bad key\"}}",
+        )])
+        .await;
+        let provider =
+            OpenAiProvider::new(cfg(base), ProviderSecret::new("sk-uji")).unwrap();
+        let err = test_provider_connection(&provider).await.unwrap_err();
+        assert!(matches!(err, ProviderError::ApiStatus { status: 401, .. }));
+        assert_eq!(captured.lock().await.len(), 1);
+        assert!(captured.lock().await[0].contains("GET /v1/models"));
+
+        // 404 di /models: fallback probe chat completion kecil.
+        let sse = sse_http_ok(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ));
+        let (base, captured) = spawn_mock_http_server(vec![
+            http_status(404, "Not Found", "{\"error\":\"no models\"}"),
+            sse,
+        ])
+        .await;
+        let provider =
+            OpenAiProvider::new(cfg(base), ProviderSecret::new("sk-uji")).unwrap();
+        let report = test_provider_connection(&provider).await.unwrap();
+        assert!(report.auth_ok);
+        assert!(report.message.contains("/models tidak tersedia"));
+        let reqs = captured.lock().await;
+        assert!(reqs[0].contains("GET /v1/models"));
+        assert!(reqs[1].contains("POST /v1/chat/completions"));
     }
 }
