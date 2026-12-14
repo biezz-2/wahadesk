@@ -1,0 +1,52 @@
+{
+  "reference": "docs/golden/08_status_daftar.png",
+  "actual": "shots/08_status_daftar.png",
+  "width": 1440,
+  "height": 900,
+  "tolerance": 8,
+  "regions_scaled": false,
+  "regions": {
+    "rail": {
+      "pixels": 57600,
+      "mae": 0.0,
+      "similarity_pct": 100.0,
+      "exact_pct": 100.0,
+      "within_pct": 100.0
+    },
+    "sidebar": {
+      "pixels": 370800,
+      "mae": 0.0,
+      "similarity_pct": 100.0,
+      "exact_pct": 100.0,
+      "within_pct": 100.0
+    },
+    "header": {
+      "pixels": 61696,
+      "mae": 0.0,
+      "similarity_pct": 100.0,
+      "exact_pct": 100.0,
+      "within_pct": 100.0
+    },
+    "kanvas": {
+      "pixels": 740352,
+      "mae": 0.0,
+      "similarity_pct": 100.0,
+      "exact_pct": 100.0,
+      "within_pct": 100.0
+    },
+    "composer": {
+      "pixels": 65552,
+      "mae": 0.0,
+      "similarity_pct": 100.0,
+      "exact_pct": 100.0,
+      "within_pct": 100.0
+    },
+    "keseluruhan": {
+      "pixels": 1296000,
+      "mae": 0.0,
+      "similarity_pct": 100.0,
+      "exact_pct": 100.0,
+      "within_pct": 100.0
+    }
+  }
+}

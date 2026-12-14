@@ -1,0 +1,52 @@
+{
+  "reference": "docs/golden/17_saluran.png",
+  "actual": "shots/channels.png",
+  "width": 1440,
+  "height": 900,
+  "tolerance": 8,
+  "regions_scaled": false,
+  "regions": {
+    "rail": {
+      "pixels": 57600,
+      "mae": 7.196,
+      "similarity_pct": 97.178,
+      "exact_pct": 85.003,
+      "within_pct": 88.896
+    },
+    "sidebar": {
+      "pixels": 370800,
+      "mae": 6.846,
+      "similarity_pct": 97.315,
+      "exact_pct": 83.287,
+      "within_pct": 89.544
+    },
+    "header": {
+      "pixels": 61696,
+      "mae": 9.231,
+      "similarity_pct": 96.38,
+      "exact_pct": 86.009,
+      "within_pct": 87.447
+    },
+    "kanvas": {
+      "pixels": 740352,
+      "mae": 10.77,
+      "similarity_pct": 95.776,
+      "exact_pct": 51.295,
+      "within_pct": 58.362
+    },
+    "composer": {
+      "pixels": 65552,
+      "mae": 8.017,
+      "similarity_pct": 96.856,
+      "exact_pct": 49.26,
+      "within_pct": 58.532
+    },
+    "keseluruhan": {
+      "pixels": 1296000,
+      "mae": 9.276,
+      "similarity_pct": 96.362,
+      "exact_pct": 63.496,
+      "within_pct": 70.034
+    }
+  }
+}
