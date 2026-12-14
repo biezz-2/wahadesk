@@ -79,7 +79,7 @@ func TestResolveChatNamePriorityAndLID(t *testing.T) {
 	}
 	eng.recordLIDMapping(sr, testLID, testPN)
 	eng.upsertContactNames(sr.name, testPN, contactNames{
-		Full: "Joko Contoh", First: "Budi", Business: "Budi Shop", Push: "budi~",
+		Full: "Joko Contoh", First: "Joko", Business: "Joko Shop", Push: "joko~",
 	})
 	if got := eng.resolveChatName(sr, testLID, "621234567890123"); got != "Joko Contoh" {
 		t.Fatalf("saved name via LID = %q, want Joko Contoh", got)
@@ -89,15 +89,15 @@ func TestResolveChatNamePriorityAndLID(t *testing.T) {
 	}
 
 	eng2, sr2 := newTestEngine(t)
-	eng2.upsertContactNames(sr2.name, testPN, contactNames{Business: "Budi Shop", Push: "budi~"})
-	if got := eng2.resolveChatName(sr2, testPN, ""); got != "Budi Shop" {
+	eng2.upsertContactNames(sr2.name, testPN, contactNames{Business: "Joko Shop", Push: "joko~"})
+	if got := eng2.resolveChatName(sr2, testPN, ""); got != "Joko Shop" {
 		t.Fatalf("business>push = %q", got)
 	}
 	if got := eng2.resolveChatName(sr2, testPN, "Nama Konversasi"); got != "Nama Konversasi" {
 		t.Fatalf("real fallback>business = %q", got)
 	}
-	eng2.upsertContactNames(sr2.name, testPN, contactNames{First: "Budi"})
-	if got := eng2.resolveChatName(sr2, testPN, "Nama Konversasi"); got != "Budi" {
+	eng2.upsertContactNames(sr2.name, testPN, contactNames{First: "Joko"})
+	if got := eng2.resolveChatName(sr2, testPN, "Nama Konversasi"); got != "Joko" {
 		t.Fatalf("first>fallback = %q", got)
 	}
 

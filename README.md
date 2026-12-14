@@ -90,9 +90,9 @@ Release terbaru untuk Windows x64 ada di
 - Animasi ala WhatsApp (ease-out, menu konteks dari titik klik), responsif
   satu panel di bawah 900 px, zoom UI `Ctrl +/−/0`.
 - Aksesibilitas AccessKit dan *reduced-motion* (setting + deteksi Windows).
-- Bukti visual terukur terhadap desain: kemiripan 94–98% pada layar utama
-  (render headless di [`shots/`](shots), golden desain di
-  [`docs/golden/`](docs/golden)).
+- Bukti visual render headless di [`shots/`](shots) dengan golden desain di
+  [`docs/golden/`](docs/golden); data demo memakai nama contoh generik
+  (disanitasi 2026-12-14).
 
 ## Cara menjalankan
 
@@ -170,7 +170,7 @@ yang boleh menyentuh jaringan dan keyring:
 | [`docs/SECURITY_STORAGE.md`](docs/SECURITY_STORAGE.md) | Keamanan penyimpanan lokal |
 | [`docs/COMMUNITY_CHANNEL_RELATIONS.md`](docs/COMMUNITY_CHANNEL_RELATIONS.md) | Relasi komunitas–saluran dan batasnya |
 | [`docs/ADR_F10_CALLS.md`](docs/ADR_F10_CALLS.md) | Keputusan arsitektur panggilan |
-| [`docs/golden/`](docs/golden) | Golden desain 22 layar (login s.d. chat baru) |
+| [`docs/golden/`](docs/golden) | Golden desain 19 layar (login s.d. profil; disanitasi 2026-12-14) |
 
 Riwayat pengembangan per fase tersedia sebagai branch
 (`feat/f0-baseline` … `feat/f11-hardening-release`, `feat/be-*`, `feat/rem-*`,

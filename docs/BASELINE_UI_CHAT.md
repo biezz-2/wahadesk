@@ -27,7 +27,7 @@ Catatan penting:
   (atau jalankan di monitor 100%). Harness mencetak ukuran PNG aktual
   ke konsol: `[wahadesk-screenshot] tersimpan: <path> (<W>x<H> px)`.
 - Data demo layar 03 disamakan dengan desain FigCraft: grup **Grup Demo Komunitas**
-  (terpilih, komunitas), pesan Andi Contoh (quote Gi) 19.52 → Gi 19.55 →
+  (terpilih, komunitas), pesan Andi Contoh (quote Rani) 19.52 → Gi 19.55 →
   banner "1 pesan belum dibaca" → Muh (quote Andi) 19.57, dan daftar
   chat sidebar: Grup Pengembang Demo, @pengguna_demo (Anda), Grup Demo Komunitas, Project
   Showcase, Komunitas Kafe Demo, Grup Demo Komunitas #2, #KomunitasKota Demo,

@@ -49,7 +49,7 @@ impl DemoScreen {
         match raw.trim().to_ascii_lowercase().as_str() {
             "01" | "login" | "01_login" => Some(Self::Login),
             "02" | "filter_grup" | "02_chat_filter_grup" => Some(Self::FilterGrup),
-            "03" | "chat" | "grup_demo" | "03_chat_grup_demo" => Some(Self::Chat),
+            "03" | "chat" | "03_chat_grup_demo" => Some(Self::Chat),
             "04" | "info_grup" | "group_info" | "04_info_grup" => Some(Self::InfoGrup),
             "05" | "loading" | "05_loading_sinkronisasi" => Some(Self::Loading),
             "06" | "komunitas" | "communities" | "06_komunitas" => Some(Self::Komunitas),
@@ -697,9 +697,9 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
 
     let mut messages_by_chat: HashMap<String, Vec<Message>> = HashMap::new();
 
-    // Layar 03 FigCraft: Andi (quote Gi) 19.52 -> Gi 19.55 ->
+    // Layar 03 FigCraft: Andi (quote Rani) 19.52 -> Rani 19.55 ->
     // banner "1 pesan belum dibaca" (chat_initial_unread = 1 di app_state,
-    // banner tampil sebelum pesan terakhir) -> Muh (quote Andi) 19.57.
+    // banner tampil sebelum pesan terakhir) -> Dedi (quote Andi) 19.57.
     messages_by_chat.insert(
         chat_grup_demo.clone(),
         vec![
@@ -721,7 +721,7 @@ pub(crate) fn build_demo_snapshot() -> DemoSnapshot {
                 sender_phone: Some("+62 800-0000-0002".to_string()),
                 // Pesan asli Gi berada di luar rentang tampil layar 03.
                 quoted_id: None,
-                quoted_sender: Some("~ Gi".to_string()),
+                quoted_sender: Some("~ Rani".to_string()),
                 quoted_body: Some(
                     "Kalau build release pakai egui + Rust biasanya binary-nya berapa MB?"
                         .to_string(),
@@ -1517,7 +1517,7 @@ mod tests {
             .collect();
         assert_eq!(times, vec![(19, 52), (19, 55), (19, 57)]);
         assert!(snap.messages[0].body.contains("strip symbols"));
-        assert_eq!(snap.messages[0].quoted_sender.as_deref(), Some("~ Gi"));
+        assert_eq!(snap.messages[0].quoted_sender.as_deref(), Some("~ Rani"));
         assert!(snap.messages[2].body.contains("wajib bikin issue"));
         assert_eq!(
             snap.messages[2].quoted_sender.as_deref(),

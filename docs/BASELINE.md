@@ -65,7 +65,7 @@ Seluruh perintah dijalankan pada snapshot pra-F0 (`a221b54`) sebelum perubahan k
 
 - Design tokens + 16 definisi layar + 16 path SVG vektor diekspor ke `docs/design-tokens.json` (`20.646` bytes).
 - 16 golden screenshots (`1440×900` PNG) diekspor ke `docs/golden/01_login.png` s.d. `docs/golden/16_media_hub_tautan.png` (lihat catatan `OQ-01` di `docs/OPEN_QUESTIONS.md`).
-- Golden tambahan 17-22 (Saluran, Panggilan, Asisten, Setelan, Profil, Chat baru; 1440x900) dibuat 2026-12-13 di dokumen FigCraft terpisah `whatsapp-web-ui-golden-tambahan` (dokumen live `whatsapp-web-ui` yang dirty tidak disentuh/disimpan) dan diekspor ke `docs/golden/17_saluran.png` s.d. `docs/golden/22_chat_baru.png`. Data contoh fiktif; rail mengikuti urutan app terkini (Chat-Panggilan-Status-Saluran-Komunitas-Asisten), bukan urutan rail lama di dokumen asal.
+- Golden tambahan 17-22 (Saluran, Panggilan, Asisten, Setelan, Profil, Chat baru; 1440x900) dibuat 2026-12-13 di dokumen FigCraft terpisah `whatsapp-web-ui-golden-tambahan` (dokumen live `whatsapp-web-ui` yang dirty tidak disentuh/disimpan) dan diekspor ke `docs/golden/17_saluran.png` s.d. `docs/golden/22_chat_baru.png`. Data contoh saat itu ternyata sama dengan isi WhatsApp pemilik (lihat catatan sanitasi di bawah); rail mengikuti urutan app terkini (Chat-Panggilan-Status-Saluran-Komunitas-Asisten), bukan urutan rail lama di dokumen asal.
 
 ---
 
@@ -103,3 +103,5 @@ Seluruh perintah dijalankan pada snapshot pra-F0 (`a221b54`) sebelum perubahan k
 | `cd engine\wahadesk-engine; go test ./...` | `0` | `? wahadesk-engine [no test files]` |
 | `cd engine\wahadesk-engine; go vet ./...` | `0` | Bersih |
 | `cd engine\wahadesk-engine; go build -o ..\..\target\debug\wahadesk-engine.exe .` | `0` | Binary engine berhasil di-build |
+
+- Catatan sanitasi 2026-12-14: nama grup/orang pada data demo lama ternyata sama dengan isi WhatsApp pemilik, bukan fiktif. Seluruh nama demo diganti nama contoh generik (mis. Grup Demo Komunitas, Andi Contoh, @pengguna_demo) di kode demo, dokumen, spesifikasi UI, dan dokumen FigCraft; screenshot `shots/` dan golden layar 02-04, 06-16 dirender ulang dari data demo tersanitasi, dan golden 18/19/22 yang memuat nama lama dihapus. Angka kemiripan visual sebelum tanggal ini adalah catatan historis terhadap golden lama.

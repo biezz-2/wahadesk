@@ -57,9 +57,8 @@ diff visual terhadap golden ada di `shots/*.png` + `shots/*.diff.json`
 | 21 Profil | Tampil profil/nomor kanonis (identitas LID<->PN; digit `@lid` tidak pernah diformat sebagai nomor telepon) | `@lid` tanpa nomor PN diketahui tampil sebagai penanda jujur, bukan nomor karangan | Ubah foto/nama profil: sebagian/belum lengkap |
 | 22 Chat baru | Daftar kontak, cari, klik membuka/membuat chat, kirim pesan dari menu kontak/anggota grup; buat grup dari alur ini (mock/unit-verified, belum live) | Tanpa cek nomor terdaftar di WhatsApp sebelum membuat chat | — |
 
-Golden 17-22 (Saluran, Panggilan, Asisten, Setelan, Profil, Chat baru)
-ditambahkan pada build ini di `docs/golden/17_saluran.png` sampai
-`22_chat_baru.png`, melengkapi golden 01-16.
+Golden 17-22 ditambahkan pada build ini; sejak sanitasi 2026-12-14 golden
+18/19/22 dihapus karena memuat nama lama, tersisa 01-17, 20, 21.
 
 ## Backend dan infrastruktur build ini
 
@@ -76,7 +75,7 @@ ditambahkan pada build ini di `docs/golden/17_saluran.png` sampai
 | WAHA Remote | Adapter endpoint resmi WAHA + capability per engine (`docs/WAHA_REMOTE_MAPPING.md`); fitur tanpa endpoint resmi (mis. komunitas, hapus-untuk-saya) jujur nonaktif per capability, kegagalan dilaporkan banner, bukan senyap — mock HTTP-verified, belum live |
 | Encoding chatId | `@` pada chatId di-percent-encode (`%40`) di path endpoint WAHA, dengan test |
 | Screenshot headless | Harness screenshot demo headless CPU menghasilkan PNG (`--demo-screen`, `--window`, `--screenshot`) tanpa sesi desktop interaktif; bukti PNG + diff golden di `shots/` |
-| Golden FigCraft | 01-22 lengkap (17-22 baru pada build ini) |
+| Golden FigCraft | 01-17, 20, 21 (18/19/22 dihapus saat sanitasi nama demo 2026-12-14) |
 | Installer | Inno Setup (`packaging/wahadesk.iss`, `scripts/build-installer.ps1`); `scripts/build-release.ps1` membangun release + staging + `SHA256SUMS.txt` lalu mendelegasikan installer ke `dist/installer/` bila ISCC tersedia. Installer tidak dijalankan untuk memasang app selama finalisasi |
 
 ## Diff visual terhadap golden (data demo, 1440x900)
@@ -178,3 +177,5 @@ FigCraft dengan data demo, bukan bukti fungsi live.
    mengalir ke daftar chat, timeout per komunitas + error parsial
    dilaporkan. Batas jujur: relasi grup->channel harfiah tidak ada di
    protokol whatsmeow; channel tetap baris is_channel terpisah.
+
+Catatan sanitasi 2026-12-14: nama grup/orang pada data demo lama ternyata sama dengan isi WhatsApp pemilik, bukan fiktif. Seluruh nama demo diganti nama contoh generik (mis. Grup Demo Komunitas, Andi Contoh, @pengguna_demo) di kode demo, dokumen, spesifikasi UI, dan dokumen FigCraft; screenshot `shots/` dan golden layar 02-04, 06-16 dirender ulang dari data demo tersanitasi, dan golden 18/19/22 yang memuat nama lama dihapus. Angka kemiripan visual sebelum tanggal ini adalah catatan historis terhadap golden lama.
