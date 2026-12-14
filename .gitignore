@@ -8,3 +8,4 @@ deploy/local/.env
 media/
 /dist
 .vs/
+*.log
