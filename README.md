@@ -217,3 +217,52 @@ WahaDesk adalah proyek independen dan **tidak berafiliasi dengan WhatsApp LLC
 atau Meta**. WhatsApp adalah merek dagang pemiliknya. Gunakan sesuai ketentuan
 layanan WhatsApp dan risiko sendiri; otomatisasi atau penggunaan yang melanggar
 ketentuan dapat berakibat pembatasan akun.
+
+## Kredit & atribusi pihak ketiga
+
+Untuk transparansi: WahaDesk tidak dibangun dari nol. Berikut komponen
+pihak ketiga utama yang dipakai, siapa pembuatnya, dan lisensinya.
+Daftar dependensi lengkap (termasuk transitif) ada di `Cargo.lock` untuk
+Rust dan `engine/wahadesk-engine/go.mod` untuk Go — lisensi masing-masing
+komponen tetap berlaku dan tidak digantikan oleh lisensi MIT proyek ini.
+
+### Backend & engine WhatsApp
+
+| Komponen | Pembuat / sumber | Peran di WahaDesk | Lisensi |
+| --- | --- | --- | --- |
+| [whatsmeow](https://github.com/tulir/whatsmeow) (`go.mau.fi/whatsmeow`) | Tulir Asokan / mautrix | Library protokol WhatsApp Web multidevice di engine tertanam `wahadesk-engine` | MPL-2.0 |
+| [libsignal](https://github.com/mautrix/go-libsignal) (`go.mau.fi/libsignal`) | mautrix | Protokol Signal untuk enkripsi ujung-ke-ujung (dependensi whatsmeow) | MPL-2.0 |
+| [WAHA](https://github.com/devlikeapro/waha) | devlikeapro | API HTTP WhatsApp untuk mode WAHA Local/Remote; WahaDesk hanya kliennya, kode WAHA tidak dibundel | Apache-2.0 |
+| [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) | Jan Mercl / modernc | Driver SQLite murni Go untuk penyimpanan sesi engine | BSD-3-Clause |
+| [gorilla/websocket](https://github.com/gorilla/websocket) | Gorilla Web Toolkit | WebSocket di engine tertanam | BSD-2-Clause |
+| [protobuf](https://github.com/protocolbuffers/protobuf-go) (`google.golang.org/protobuf`) | Google | Serialisasi pesan protokol WhatsApp | BSD-3-Clause |
+| [zerolog](https://github.com/rs/zerolog), [go.mau.fi/util](https://github.com/mautrix/go-util), dan modul Go lain di `go.mod` | Penulis masing-masing | Logging dan utilitas engine | MIT / MPL-2.0, sesuai modulnya |
+
+### Antarmuka, emoji & aset
+
+| Komponen | Pembuat / sumber | Peran di WahaDesk | Lisensi |
+| --- | --- | --- | --- |
+| [egui / eframe](https://github.com/emilk/egui) | Emil Ernerfeldt | Toolkit UI native (immediate mode) dan shell jendelanya | MIT atau Apache-2.0 |
+| [Twemoji](https://github.com/jdecked/twemoji) | Twitter, Inc. dan kontributor (fork komunitas jdecked) | Grafik emoji berwarna di emoji picker — **bukan** emoji resmi WhatsApp | CC BY 4.0 (grafik) |
+| Font bawaan egui (Ubuntu Light, Noto Emoji) | Canonical / Google | Font antarmuka dan fallback emoji monokrom | UFL / SIL OFL |
+| Wallpaper doodle & ikon antarmuka | Dibuat sendiri di proyek ini (digambar prosedural di kode) | Latar chat dan ikon rail/toolbar, terinspirasi tampilan WhatsApp Web tanpa menyalin aset WhatsApp | MIT (bagian proyek ini) |
+
+### Library Rust utama
+
+Seluruhnya dari crates.io, umumnya berlisensi MIT dan/atau Apache-2.0
+sesuai metadata crate masing-masing:
+
+- **Async & jaringan**: [Tokio](https://tokio.rs) (runtime), [reqwest](https://github.com/seanmonstar/reqwest) (HTTP, TLS rustls), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) (WebSocket), futures-util, url.
+- **Data & penyimpanan**: [sqlx](https://github.com/launchbadge/sqlx) + SQLite (cache lokal), [serde](https://serde.rs) / serde_json (serialisasi), chrono (waktu), uuid, base64, sha2.
+- **Keamanan**: [argon2](https://github.com/RustCrypto/password-hashes) (hash PIN aplikasi), [keyring](https://github.com/open-source-cooperative/keyring-rs) (Windows Credential Manager / OS keyring untuk API key).
+- **Media & UI pendukung**: [image](https://github.com/image-rs/image) (PNG/JPEG/WebP/GIF), opus-pure (encoder/decoder Opus murni Rust untuk voice note OGG/Opus), [qrcode](https://github.com/kennytm/qrcode-rust) (QR login), [rfd](https://github.com/PolyMeilex/rfd) (dialog berkas), directories, open.
+- **Platform & logging**: [windows](https://github.com/microsoft/windows-rs) (WinRT toast notification, oleh Microsoft), tracing / tracing-subscriber, thiserror, rand.
+
+### Perkakas build & distribusi
+
+- [Rust](https://www.rust-lang.org) dan [Go](https://go.dev) — bahasa dan toolchain.
+- [Inno Setup](https://jrsoftware.org/isinfo.php) — pembuat installer Windows.
+- [GitHub](https://github.com) — hosting kode dan release.
+
+Terima kasih kepada semua penulis dan kontributor proyek-proyek di atas.
+Jika ada atribusi yang keliru atau kurang, buka issue dan akan diperbaiki.
